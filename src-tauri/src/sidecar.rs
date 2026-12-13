@@ -70,16 +70,16 @@ pub fn resolve_sidecar_binary() -> Result<PathBuf, SidecarError> {
 }
 
 fn build_ipc_endpoint() -> String {
-    let id = Uuid::new_v4();
+    let short_id = &Uuid::new_v4().simple().to_string()[..8];
     let pid = std::process::id();
     #[cfg(windows)]
     {
-        format!(r"\\.\pipe\drawtool-{pid}-{id}")
+        format!(r"\\.\pipe\dt-{pid}-{short_id}")
     }
     #[cfg(unix)]
     {
         std::env::temp_dir()
-            .join(format!("drawtool-{pid}-{id}.sock"))
+            .join(format!("dt-{pid}-{short_id}.sock"))
             .to_string_lossy()
             .into_owned()
     }
