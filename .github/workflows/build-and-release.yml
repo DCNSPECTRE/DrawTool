@@ -86,7 +86,7 @@ jobs:
 
       - name: Build Tauri Bundle (macOS ARM64)
         working-directory: src-tauri
-        run: pnpm --dir ../frontend exec tauri build --ci --target aarch64-apple-darwin --no-sign
+        run: ../frontend/node_modules/.bin/tauri build --ci --target aarch64-apple-darwin --no-sign
 
       - name: Upload macOS ARM64 Artifacts
         uses: actions/upload-artifact@v4
@@ -171,7 +171,7 @@ jobs:
       - name: Build Tauri Bundle (Windows x64)
         shell: pwsh
         working-directory: src-tauri
-        run: pnpm --dir ../frontend exec tauri build --ci --target x86_64-pc-windows-msvc --no-sign
+        run: "& ..\\frontend\\node_modules\\.bin\\tauri.cmd build --ci --target x86_64-pc-windows-msvc --no-sign"
 
       - name: Upload Windows x64 Artifacts
         uses: actions/upload-artifact@v4
