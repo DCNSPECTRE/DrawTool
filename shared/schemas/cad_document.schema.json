@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://drawtool.dcnspectre.com/schemas/cad_document.schema.json",
+  "title": "DrawTool CAD Document Schema",
+  "description": "Portable CAD project metadata stored in SQLite .edraw files and TypeScript Zustand document state.",
+  "type": "object",
+  "required": ["schemaVersion", "projectName", "units", "layers", "sheets", "views"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "projectName": { "type": "string" },
+    "units": { "type": "string", "const": "mm" },
+    "sourceModelPath": { "type": ["string", "null"] },
+    "sourceSha256": { "type": ["string", "null"] },
+    "cachePath": { "type": ["string", "null"] },
+    "layers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "name", "visible", "frozen", "locked", "lineweightMm", "linetype", "plottable"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 0 },
+          "name": { "type": "string" },
+          "visible": { "type": "boolean" },
+          "frozen": { "type": "boolean" },
+          "locked": { "type": "boolean" },
+          "colorOverrideRgba": { "type": ["integer", "null"] },
+          "lineweightMm": { "type": "number", "minimum": 0.05 },
+          "linetype": { "type": "string", "enum": ["Continuous", "Hidden", "Center", "Phantom", "Section"] },
+          "plottable": { "type": "boolean" },
+          "sourceRgbMatch": { "type": ["integer", "null"] }
+        }
+      }
+    },
+    "sheets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "number", "name", "paperStandard", "widthMm", "heightMm"],
+        "properties": {
+          "id": { "type": "string" },
+          "number": { "type": "string" },
+          "name": { "type": "string" },
+          "paperStandard": { "type": "string" },
+          "widthMm": { "type": "number", "exclusiveMinimum": 0 },
+          "heightMm": { "type": "number", "exclusiveMinimum": 0 }
+        }
+      }
+    },
+    "views": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "sheetId", "kind", "projectionTier", "scale"],
+        "properties": {
+          "id": { "type": "integer" },
+          "sheetId": { "type": "string" },
+          "kind": { "type": "string" },
+          "projectionTier": { "type": "string", "enum": ["FastPreview", "HlrPoly", "HlrExact"] },
+          "scale": { "type": "number", "exclusiveMinimum": 0 }
+        }
+      }
+    }
+  }
+}

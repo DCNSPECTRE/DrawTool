@@ -1,0 +1,35 @@
+# Build outputs & dependencies
+node_modules/
+dist/
+dist-ssr/
+target/
+engine/build/
+engine/out/
+vcpkg_installed/
+.pytest_cache/
+__pycache__/
+*.pyc
+*.pyo
+
+# Native Tauri sidecars and staged runtime dynamic libs (rebuilt per platform)
+src-tauri/binaries/cad-engine*
+!src-tauri/binaries/.gitkeep
+src-tauri/resources/libs/*.dylib
+src-tauri/resources/libs/*.dll
+src-tauri/resources/libs/*.so*
+!src-tauri/resources/libs/.keep
+src-tauri/gen/
+
+# Local caches & temporary CAD exports
+*.edrawcache
+*.ed2d
+*.tmp
+
+# IDE & OS metadata
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json

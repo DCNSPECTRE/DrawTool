@@ -1,0 +1,13 @@
+{
+  "autodeskProduct": "Fusion",
+  "type": "addin",
+  "id": "com.dcnspectre.drawtool.fusion-export",
+  "author": "DCNSPECTRE",
+  "description": {
+    "": "Export active Autodesk Fusion assembly to STEP AP242 + JSON metadata and open in DrawTool."
+  },
+  "version": "0.1.0",
+  "runOnStartup": true,
+  "supportedOS": "windows|mac",
+  "editEnabled": true
+}
