@@ -3,7 +3,11 @@
   "name": "drawtool-cad-engine",
   "version-string": "0.1.0",
   "dependencies": [
-    "opencascade",
+    {
+      "name": "opencascade",
+      "default-features": false,
+      "features": ["tbb", "rapidjson"]
+    },
     "tbb",
     "nlohmann-json",
     "flatbuffers"

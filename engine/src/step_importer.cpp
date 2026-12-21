@@ -37,13 +37,28 @@ namespace {
 class Sha256 {
  public:
   void update(const uint8_t* data, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-      block_[block_len_++] = data[i];
+    size_t offset = 0;
+    if (block_len_ > 0) {
+      const size_t fill = std::min(64 - block_len_, len);
+      std::memcpy(block_ + block_len_, data, fill);
+      block_len_ += fill;
+      offset += fill;
       if (block_len_ == 64) {
         compress();
         bit_len_ += 512;
         block_len_ = 0;
       }
+    }
+    while (len - offset >= 64) {
+      std::memcpy(block_, data + offset, 64);
+      compress();
+      bit_len_ += 512;
+      offset += 64;
+    }
+    const size_t rem = len - offset;
+    if (rem > 0) {
+      std::memcpy(block_, data + offset, rem);
+      block_len_ = rem;
     }
   }
 
@@ -167,7 +182,7 @@ std::string resolveLabelLayer(const Handle(XCAFDoc_LayerTool)& layer_tool,
                               const TDF_Label& label,
                               const std::string& fallback_layer) {
   if (layer_tool.IsNull()) return fallback_layer;
-  Handle(TColStd_HSequenceOfExtendedString) layers = layer_tool->GetLayers(label);
+  auto layers = layer_tool->GetLayers(label);
   if (!layers.IsNull() && layers->Length() > 0) {
     TCollection_AsciiString ascii(layers->Value(1));
     if (ascii.Length() > 0) {
@@ -275,6 +290,16 @@ class XcafTraverser {
     proto.proto_id = id;
     proto.shape_key = key;
     proto.shape = shape;
+
+    Bnd_Box local_box;
+    BRepBndLib::Add(shape, local_box, Standard_False);
+    if (!local_box.IsVoid()) {
+      Standard_Real xmin, ymin, zmin, xmax, ymax, zmax;
+      local_box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+      proto.local_bbox.expand(xmin, ymin, zmin);
+      proto.local_bbox.expand(xmax, ymax, zmax);
+    }
+
     scene_.protos.push_back(std::move(proto));
     proto_map_[key] = id;
     return id;
@@ -368,17 +393,26 @@ class XcafTraverser {
     inst.rgba = rgba;
     inst.layer_id = internLayer(layer);
     inst.matrix = trsfToRowMajor(current_trsf);
-    scene_.instances.push_back(std::move(inst));
 
-    TopoDS_Shape world_shape = unlocated_shape.Moved(TopLoc_Location(current_trsf));
-    Bnd_Box box;
-    BRepBndLib::AddOptimal(world_shape, box, Standard_False, Standard_False);
-    if (!box.IsVoid()) {
-      Standard_Real xmin, ymin, zmin, xmax, ymax, zmax;
-      box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
-      scene_.bbox.expand(xmin, ymin, zmin);
-      scene_.bbox.expand(xmax, ymax, zmax);
+    const BBox3D& lb = scene_.protos[proto_id].local_bbox;
+    if (lb.valid) {
+      const double* m = inst.matrix.data();
+      for (int ix = 0; ix < 2; ++ix) {
+        const double x = ix ? lb.max[0] : lb.min[0];
+        for (int iy = 0; iy < 2; ++iy) {
+          const double y = iy ? lb.max[1] : lb.min[1];
+          for (int iz = 0; iz < 2; ++iz) {
+            const double z = iz ? lb.max[2] : lb.min[2];
+            scene_.bbox.expand(
+                m[0] * x + m[1] * y + m[2] * z + m[3],
+                m[4] * x + m[5] * y + m[6] * z + m[7],
+                m[8] * x + m[9] * y + m[10] * z + m[11]);
+          }
+        }
+      }
     }
+
+    scene_.instances.push_back(std::move(inst));
   }
 
   Handle(XCAFDoc_ShapeTool) shape_tool_;
@@ -398,7 +432,7 @@ bool computeFileSha256(const std::filesystem::path& path,
   std::ifstream ifs(path, std::ios::binary);
   if (!ifs.is_open()) return false;
   Sha256 hasher;
-  std::array<uint8_t, 65536> buf{};
+  std::vector<uint8_t> buf(262144);
   while (ifs) {
     ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     std::streamsize got = ifs.gcount();
@@ -423,8 +457,11 @@ ImportResult populateSceneFromXcafDoc(const Handle(TDocStd_Document)& doc,
     return res;
   }
 
-  if (!computeFileSha256(options.source_path, res.scene.source_sha256,
-                         res.scene.source_sha256_hex)) {
+  if (options.precomputed_sha256.has_value() && !options.precomputed_sha256_hex.empty()) {
+    res.scene.source_sha256 = *options.precomputed_sha256;
+    res.scene.source_sha256_hex = options.precomputed_sha256_hex;
+  } else if (!computeFileSha256(options.source_path, res.scene.source_sha256,
+                                res.scene.source_sha256_hex)) {
     res.error_message = "Failed to hash input model file";
     return res;
   }
@@ -473,7 +510,7 @@ class StepImporter final : public IModelImporter {
     reader.SetColorMode(Standard_True);
     reader.SetNameMode(Standard_True);
     reader.SetLayerMode(Standard_True);
-    reader.SetPropsMode(Standard_True);
+    reader.SetPropsMode(Standard_False);
 
     const std::string path_str = options.source_path.string();
     IFSelect_ReturnStatus status = reader.ReadFile(path_str.c_str());

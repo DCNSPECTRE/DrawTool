@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import { geometryStore } from "@/engine/geometryStore";
@@ -8,7 +9,13 @@ import {
   isTauriRuntime,
 } from "@/bridge/tauriBridge";
 
+function waitNextFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
 export function Toolbar() {
+  const [isBusy, setIsBusy] = useState(false);
+
   const activeTool = useViewportStore((s) => s.activeTool);
   const snapEnabled = useViewportStore((s) => s.snapEnabled);
   const measured = useViewportStore((s) => s.measuredDistanceMm);
@@ -20,6 +27,7 @@ export function Toolbar() {
   const redo = useDocumentStore((s) => s.redo);
   const undoCount = useDocumentStore((s) => s.undoStack.length);
   const redoCount = useDocumentStore((s) => s.redoStack.length);
+  const cachePath = useDocumentStore((s) => s.doc.cachePath);
   const activeView = useDocumentStore((s) =>
     s.doc.views.find((v) => v.id === s.doc.activeViewId)
   );
@@ -27,6 +35,7 @@ export function Toolbar() {
   const setLoadedModelInfo = useDocumentStore((s) => s.setLoadedModelInfo);
 
   const handleOpenModel = async () => {
+    if (isBusy) return;
     if (!isTauriRuntime()) {
       geometryStore.loadDemoFacilityFloorplan();
       setStatus("Loaded built-in 48m x 24m Facility Demo (WebGL2 browser preview)");
@@ -35,28 +44,83 @@ export function Toolbar() {
     try {
       const selected = await openModelDialog();
       if (!selected) return;
+
+      setIsBusy(true);
       setStatus(`Importing ${selected}...`);
+      await waitNextFrame();
+
+      const tImport0 = performance.now();
       const summary = await importModelFile(selected);
+      const importMs = summary.elapsedMs ?? performance.now() - tImport0;
+
       setLoadedModelInfo({
         sourceModelPath: selected,
         cachePath: summary.cachePath,
         sourceSha256: summary.sourceSha256,
         xcafNodes: summary.nodes,
       });
+
       if (activeView) {
+        setStatus(
+          `Projecting ${summary.instanceCount.toLocaleString()} instances (${(importMs / 1000).toFixed(2)}s import)...`
+        );
+        await waitNextFrame();
+
+        const tProj0 = performance.now();
         const buf = await projectViewBinary({
           cachePath: summary.cachePath,
           viewId: activeView.id,
           viewMatrix: activeView.viewMatrix,
           zCut: activeView.zCut,
         });
-        geometryStore.loadFromEd2dBuffer(buf);
+        const projMs = performance.now() - tProj0;
+
+        const tDec0 = performance.now();
+        const snap = geometryStore.loadFromEd2dBuffer(buf);
+        const decMs = performance.now() - tDec0;
+
         setStatus(
-          `Loaded ${summary.instanceCount} instances (${summary.protoCount} protos) -> ${geometryStore.getSnapshot().segmentCount} 2D segments`
+          `Loaded ${summary.instanceCount.toLocaleString()} inst / ${summary.protoCount.toLocaleString()} protos -> ${snap.segmentCount.toLocaleString()} segs (import ${(importMs / 1000).toFixed(2)}s, project ${(projMs / 1000).toFixed(2)}s, decode ${decMs.toFixed(0)}ms)`
         );
       }
     } catch (err) {
       setStatus(`Open error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleToggleZCut = async (enabled: boolean) => {
+    if (!activeView) return;
+    updateZCutPlane(activeView.id, { enabled });
+    if (!isTauriRuntime() || !cachePath || isBusy) return;
+
+    try {
+      setIsBusy(true);
+      setStatus(enabled ? "Applying Z-Cut projection..." : "Projecting full model...");
+      await waitNextFrame();
+
+      const nextZCut = { ...activeView.zCut, enabled };
+      const tProj0 = performance.now();
+      const buf = await projectViewBinary({
+        cachePath,
+        viewId: activeView.id,
+        viewMatrix: activeView.viewMatrix,
+        zCut: nextZCut,
+      });
+      const projMs = performance.now() - tProj0;
+
+      const tDec0 = performance.now();
+      const snap = geometryStore.loadFromEd2dBuffer(buf);
+      const decMs = performance.now() - tDec0;
+
+      setStatus(
+        `${enabled ? "Z-Cut" : "Full view"} -> ${snap.segmentCount.toLocaleString()} segs (project ${(projMs / 1000).toFixed(2)}s, decode ${decMs.toFixed(0)}ms)`
+      );
+    } catch (err) {
+      setStatus(`Re-projection error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsBusy(false);
     }
   };
 
@@ -74,8 +138,12 @@ export function Toolbar() {
     <header className="toolbar">
       <div className="toolbar-group">
         <span className="brand-badge">DrawTool</span>
-        <button className="btn primary" onClick={handleOpenModel}>
-          {isTauriRuntime() ? "Open 3D Model…" : "Reload Demo Layout"}
+        <button className="btn primary" disabled={isBusy} onClick={handleOpenModel}>
+          {isBusy
+            ? "Working…"
+            : isTauriRuntime()
+            ? "Open 3D Model…"
+            : "Reload Demo Layout"}
         </button>
         <button className="btn" onClick={handleFitView}>
           Fit View
@@ -123,10 +191,11 @@ export function Toolbar() {
           <label className="zcut-toggle">
             <input
               type="checkbox"
+              disabled={isBusy}
               checked={activeView.zCut.enabled}
-              onChange={(e) =>
-                updateZCutPlane(activeView.id, { enabled: e.target.checked })
-              }
+              onChange={(e) => {
+                void handleToggleZCut(e.target.checked);
+              }}
             />
             <span>Z-Cut ({activeView.zCut.zMinMm}..{activeView.zCut.zMaxMm} mm)</span>
           </label>

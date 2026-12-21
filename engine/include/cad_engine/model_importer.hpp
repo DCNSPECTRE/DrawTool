@@ -14,6 +14,8 @@ namespace drawtool {
 struct ImportOptions {
   std::filesystem::path source_path;
   std::optional<std::filesystem::path> meta_json_path;
+  std::optional<std::array<uint8_t, 32>> precomputed_sha256;
+  std::string precomputed_sha256_hex;
   double linear_deflection = 0.5;
   double angular_deflection = 0.5;
   std::function<void(float percent, const std::string& message)> on_progress;

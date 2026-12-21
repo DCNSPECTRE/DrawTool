@@ -1,25 +1,24 @@
 #include "cad_engine/cache_io.hpp"
 
 #include <BRepAdaptor_Curve.hxx>
-#include <BRepMesh_IncrementalMesh.hxx>
 #include <BRep_Tool.hxx>
 #include <GCPnts_TangentialDeflection.hxx>
 #include <GeomAbs_CurveType.hxx>
-#include <IMeshTools_Parameters.hxx>
-#include <Poly_Triangulation.hxx>
+#include <Standard_Failure.hxx>
 #include <TopExp.hxx>
-#include <TopExp_Explorer.hxx>
-#include <TopLoc_Location.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
-#include <TopoDS_Face.hxx>
+#include <gp_Circ.hxx>
+#include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -27,30 +26,36 @@
 namespace drawtool {
 namespace {
 
+inline format::Edge3DRecord makeEdgeRecord(const gp_Pnt& p0, const gp_Pnt& p1) {
+  format::Edge3DRecord rec{};
+  rec.p0[0] = p0.X();
+  rec.p0[1] = p0.Y();
+  rec.p0[2] = p0.Z();
+  rec.p1[0] = p1.X();
+  rec.p1[1] = p1.Y();
+  rec.p1[2] = p1.Z();
+  rec.flags = 0;
+  rec.reserved = 0;
+  return rec;
+}
+
 void extractPrototypeGeometry(ShapeProtoData& proto,
                               const CacheWriteOptions& options) {
   if (proto.shape.IsNull()) return;
+  proto.triangle_count = 0;
 
-  IMeshTools_Parameters mesh_params;
-  mesh_params.Deflection = options.linear_deflection;
-  mesh_params.Angle = options.angular_deflection;
-  mesh_params.Relative = Standard_False;
-  mesh_params.InParallel = Standard_True;
-
-  BRepMesh_IncrementalMesh mesher(proto.shape, mesh_params);
-  (void)mesher;
-
-  uint32_t tri_total = 0;
-  for (TopExp_Explorer face_exp(proto.shape, TopAbs_FACE); face_exp.More();
-       face_exp.Next()) {
-    TopLoc_Location loc;
-    Handle(Poly_Triangulation) tri =
-        BRep_Tool::Triangulation(TopoDS::Face(face_exp.Current()), loc);
-    if (!tri.IsNull()) {
-      tri_total += static_cast<uint32_t>(tri->NbTriangles());
-    }
+  double proto_diag = 1000.0;
+  if (proto.local_bbox.valid) {
+    const double dx = proto.local_bbox.max[0] - proto.local_bbox.min[0];
+    const double dy = proto.local_bbox.max[1] - proto.local_bbox.min[1];
+    const double dz = proto.local_bbox.max[2] - proto.local_bbox.min[2];
+    const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (d > 1e-3) proto_diag = d;
   }
-  proto.triangle_count = tri_total;
+
+  const double lin_def = std::clamp(
+      std::max(options.linear_deflection, proto_diag * 0.002), 0.5, 5.0);
+  const double ang_def = std::max(options.angular_deflection, 0.35);
 
   // Deduplicate shared edges per B-Rep solid prototype
   TopTools_IndexedMapOfShape unique_edges;
@@ -63,41 +68,76 @@ void extractPrototypeGeometry(ShapeProtoData& proto,
     const TopoDS_Edge& edge = TopoDS::Edge(unique_edges(idx));
     if (BRep_Tool::Degenerated(edge)) continue;
 
-    BRepAdaptor_Curve curve(edge);
-    const GeomAbs_CurveType curve_type = curve.GetType();
+    try {
+      BRepAdaptor_Curve curve(edge);
+      const GeomAbs_CurveType curve_type = curve.GetType();
 
-    if (curve_type == GeomAbs_Line) {
-      const gp_Pnt p0 = curve.Value(curve.FirstParameter());
-      const gp_Pnt p1 = curve.Value(curve.LastParameter());
-      format::Edge3DRecord rec{};
-      rec.p0[0] = p0.X();
-      rec.p0[1] = p0.Y();
-      rec.p0[2] = p0.Z();
-      rec.p1[0] = p1.X();
-      rec.p1[1] = p1.Y();
-      rec.p1[2] = p1.Z();
-      rec.flags = 0;
-      rec.reserved = 0;
-      proto.edges.push_back(rec);
-    } else {
-      GCPnts_TangentialDeflection tess(
-          curve, options.angular_deflection * 0.25,
-          std::max(options.linear_deflection * 0.5, 0.05), 2);
-      const Standard_Integer npts = tess.NbPoints();
-      for (Standard_Integer j = 1; j < npts; ++j) {
-        const gp_Pnt p0 = tess.Value(j);
-        const gp_Pnt p1 = tess.Value(j + 1);
-        format::Edge3DRecord rec{};
-        rec.p0[0] = p0.X();
-        rec.p0[1] = p0.Y();
-        rec.p0[2] = p0.Z();
-        rec.p1[0] = p1.X();
-        rec.p1[1] = p1.Y();
-        rec.p1[2] = p1.Z();
-        rec.flags = 0;
-        rec.reserved = 0;
-        proto.edges.push_back(rec);
+      if (curve_type == GeomAbs_Line) {
+        const gp_Pnt p0 = curve.Value(curve.FirstParameter());
+        const gp_Pnt p1 = curve.Value(curve.LastParameter());
+        const double dx = p1.X() - p0.X();
+        const double dy = p1.Y() - p0.Y();
+        const double dz = p1.Z() - p0.Z();
+        if ((dx * dx + dy * dy + dz * dz) < 1e-4) continue;
+        proto.edges.push_back(makeEdgeRecord(p0, p1));
+      } else if (curve_type == GeomAbs_Circle) {
+        const gp_Circ circ = curve.Circle();
+        const double radius = circ.Radius();
+        const double first = curve.FirstParameter();
+        const double last = curve.LastParameter();
+        const double span = std::abs(last - first);
+        if (span < 1e-6 || radius < 1e-3) continue;
+
+        const int max_segs = radius < 2.0 ? 8 : 24;
+        const int segs = std::clamp(static_cast<int>(std::ceil(span / ang_def)), 2, max_segs);
+        const gp_Pnt center = circ.Location();
+        const gp_Dir xdir = circ.XAxis().Direction();
+        const gp_Dir ydir = circ.YAxis().Direction();
+
+        const double c0 = std::cos(first);
+        const double s0 = std::sin(first);
+        gp_Pnt prev(
+            center.X() + radius * (c0 * xdir.X() + s0 * ydir.X()),
+            center.Y() + radius * (c0 * xdir.Y() + s0 * ydir.Y()),
+            center.Z() + radius * (c0 * xdir.Z() + s0 * ydir.Z()));
+        const double step = (last - first) / static_cast<double>(segs);
+        for (int s = 1; s <= segs; ++s) {
+          const double t = (s == segs) ? last : (first + step * static_cast<double>(s));
+          const double ct = std::cos(t);
+          const double st = std::sin(t);
+          gp_Pnt curr(
+              center.X() + radius * (ct * xdir.X() + st * ydir.X()),
+              center.Y() + radius * (ct * xdir.Y() + st * ydir.Y()),
+              center.Z() + radius * (ct * xdir.Z() + st * ydir.Z()));
+          proto.edges.push_back(makeEdgeRecord(prev, curr));
+          prev = curr;
+        }
+      } else {
+        GCPnts_TangentialDeflection tess(curve, ang_def, lin_def, 2);
+        const Standard_Integer npts = tess.NbPoints();
+        if (npts < 2) continue;
+
+        constexpr int kMaxSegs = 32;
+        if (npts <= kMaxSegs + 1) {
+          for (Standard_Integer j = 1; j < npts; ++j) {
+            proto.edges.push_back(makeEdgeRecord(tess.Value(j), tess.Value(j + 1)));
+          }
+        } else {
+          gp_Pnt prev = tess.Value(1);
+          for (int s = 1; s <= kMaxSegs; ++s) {
+            const Standard_Integer pt_idx =
+                (s == kMaxSegs)
+                    ? npts
+                    : (1 + static_cast<Standard_Integer>(
+                               (static_cast<int64_t>(s) * (npts - 1)) / kMaxSegs));
+            const gp_Pnt curr = tess.Value(pt_idx);
+            proto.edges.push_back(makeEdgeRecord(prev, curr));
+            prev = curr;
+          }
+        }
       }
+    } catch (const Standard_Failure&) {
+      continue;
     }
   }
 }
@@ -115,7 +155,8 @@ void writeZeroPadding(std::ofstream& ofs, uint64_t count) {
 
 CacheWriteResult writeSceneCache(XcafScene& scene,
                                  const std::filesystem::path& cache_path,
-                                 const CacheWriteOptions& options) {
+                                 const CacheWriteOptions& options,
+                                 CachedScene* out_cached_scene) {
   CacheWriteResult result;
 
   if (!scene.protos.empty()) {
@@ -149,9 +190,15 @@ CacheWriteResult writeSceneCache(XcafScene& scene,
     node_records.push_back(rec);
   }
 
+  size_t total_edge_reserve = 0;
+  for (const auto& proto : scene.protos) {
+    total_edge_reserve += proto.edges.size();
+  }
+
   std::vector<format::ShapeProtoRecord> proto_records;
   proto_records.reserve(scene.protos.size());
   std::vector<format::Edge3DRecord> flat_edges;
+  flat_edges.reserve(total_edge_reserve);
 
   for (const auto& proto : scene.protos) {
     format::ShapeProtoRecord rec{};
@@ -280,6 +327,15 @@ CacheWriteResult writeSceneCache(XcafScene& scene,
     result.error_message =
         "Failed to finalize .edrawcache rename: " + ec.message();
     return result;
+  }
+
+  if (out_cached_scene != nullptr) {
+    out_cached_scene->header = header;
+    out_cached_scene->string_table = std::move(string_table);
+    out_cached_scene->nodes = std::move(node_records);
+    out_cached_scene->protos = std::move(proto_records);
+    out_cached_scene->instances = std::move(instance_records);
+    out_cached_scene->edges = std::move(flat_edges);
   }
 
   result.ok = true;

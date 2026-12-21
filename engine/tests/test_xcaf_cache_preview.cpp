@@ -4,6 +4,7 @@
 #include "cad_engine/vector_exporter.hpp"
 
 #include <BRepPrimAPI_MakeBox.hxx>
+#include <BRepPrimAPI_MakeCylinder.hxx>
 #include <Interface_Static.hxx>
 #include <Quantity_Color.hxx>
 #include <Quantity_TypeOfColor.hxx>
@@ -21,12 +22,21 @@
 #include <gp_Vec.hxx>
 
 #include <atomic>
-#include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::cerr << "CHECK FAILED at " << __FILE__ << ":" << __LINE__ << ": " \
+                << #cond << "\n";                                            \
+      std::exit(1);                                                          \
+    }                                                                        \
+  } while (0)
 
 namespace {
 
@@ -42,29 +52,36 @@ std::filesystem::path createTestStepAssembly(const std::filesystem::path& dir) {
   Handle(XCAFDoc_ShapeTool) shape_tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
   Handle(XCAFDoc_ColorTool) color_tool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
 
-  // 1) Shared column prototype (300 x 300 x 4000 mm)
-  TopoDS_Shape column_shape = BRepPrimAPI_MakeBox(300.0, 300.0, 4000.0).Shape();
+  // 1) Shared cylindrical column prototype (radius 150 mm, height 4000 mm) to test circle tessellation
+  TopoDS_Shape column_shape = BRepPrimAPI_MakeCylinder(150.0, 4000.0).Shape();
   TDF_Label col_proto = shape_tool->AddShape(column_shape, Standard_False);
-  TDataStd_Name::Set(col_proto, TCollection_ExtendedString("SteelColumn_W300"));
+  TDataStd_Name::Set(col_proto, TCollection_ExtendedString("SteelColumn_C300"));
   Quantity_Color steel_blue(0.15, 0.45, 0.85, Quantity_TOC_sRGB);
   color_tool->SetColor(col_proto, steel_blue, XCAFDoc_ColorGen);
 
-  // 2) Floor slab prototype (10000 x 6000 x 200 mm)
+  // 2) Floor slab prototype (10000 x 6000 x 200 mm) at z=0..200
   TopoDS_Shape slab_shape = BRepPrimAPI_MakeBox(10000.0, 6000.0, 200.0).Shape();
   TDF_Label slab_proto = shape_tool->AddShape(slab_shape, Standard_False);
   TDataStd_Name::Set(slab_proto, TCollection_ExtendedString("ConcreteSlab"));
   Quantity_Color slab_grey(0.60, 0.62, 0.65, Quantity_TOC_sRGB);
   color_tool->SetColor(slab_proto, slab_grey, XCAFDoc_ColorGen);
 
-  // 3) Root assembly referencing 4 column instances + 1 slab instance
+  // 3) Mezzanine girder prototype (8700 x 300 x 200 mm) placed at z=1400..1600
+  TopoDS_Shape girder_shape = BRepPrimAPI_MakeBox(8700.0, 300.0, 200.0).Shape();
+  TDF_Label girder_proto = shape_tool->AddShape(girder_shape, Standard_False);
+  TDataStd_Name::Set(girder_proto, TCollection_ExtendedString("MezzanineGirder"));
+  Quantity_Color girder_amber(0.90, 0.55, 0.15, Quantity_TOC_sRGB);
+  color_tool->SetColor(girder_proto, girder_amber, XCAFDoc_ColorGen);
+
+  // 4) Root assembly referencing 4 column instances + 1 slab + 1 mezzanine girder (6 instances, 3 protos)
   TDF_Label root_asm = shape_tool->NewShape();
   TDataStd_Name::Set(root_asm, TCollection_ExtendedString("FacilityBay_01"));
 
   const double col_xy[4][2] = {
-      {500.0, 500.0},
-      {9200.0, 500.0},
-      {500.0, 5200.0},
-      {9200.0, 5200.0},
+      {650.0, 650.0},
+      {9350.0, 650.0},
+      {650.0, 5350.0},
+      {9350.0, 5350.0},
   };
   for (int i = 0; i < 4; ++i) {
     gp_Trsf t;
@@ -77,13 +94,19 @@ std::filesystem::path createTestStepAssembly(const std::filesystem::path& dir) {
     TDF_Label slab_comp = shape_tool->AddComponent(root_asm, slab_proto, TopLoc_Location(t));
     TDataStd_Name::Set(slab_comp, TCollection_ExtendedString("Slab_Base"));
   }
+  {
+    gp_Trsf t;
+    t.SetTranslation(gp_Vec(650.0, 2850.0, 1400.0));
+    TDF_Label girder_comp = shape_tool->AddComponent(root_asm, girder_proto, TopLoc_Location(t));
+    TDataStd_Name::Set(girder_comp, TCollection_ExtendedString("Girder_Mid"));
+  }
   shape_tool->UpdateAssemblies();
 
   STEPCAFControl_Writer writer;
   writer.SetColorMode(Standard_True);
   writer.SetNameMode(Standard_True);
-  assert(writer.Transfer(doc, STEPControl_AsIs));
-  assert(writer.Write(step_path.string().c_str()) == IFSelect_RetDone);
+  CHECK(writer.Transfer(doc, STEPControl_AsIs));
+  CHECK(writer.Write(step_path.string().c_str()) == IFSelect_RetDone);
 
   app->Close(doc);
   return step_path;
@@ -104,44 +127,55 @@ int main() {
   std::filesystem::remove_all(work_dir);
 
   const auto step_path = createTestStepAssembly(work_dir);
-  assert(std::filesystem::exists(step_path));
+  CHECK(std::filesystem::exists(step_path));
 
-  // 1) Import STEP with XCAF instancing & RGB preservation
+  // 1) Import STEP with XCAF instancing & RGB preservation (and precomputed SHA-256)
+  std::array<uint8_t, 32> sha_bytes{};
+  std::string sha_hex;
+  CHECK(drawtool::computeFileSha256(step_path, sha_bytes, sha_hex));
+  CHECK(sha_hex.size() == 64);
+
   drawtool::ImporterRegistry registry;
   drawtool::ImportOptions import_opts;
   import_opts.source_path = step_path;
+  import_opts.precomputed_sha256 = sha_bytes;
+  import_opts.precomputed_sha256_hex = sha_hex;
   auto imported = registry.importFile(import_opts);
-  assert(imported.ok);
-  assert(imported.scene.protos.size() == 2);
-  assert(imported.scene.instances.size() == 5);
-  assert(imported.scene.bbox.valid);
-  assert(imported.scene.bbox.max[0] >= 9999.0);
-  assert(imported.scene.bbox.max[2] >= 4199.0);
+  CHECK(imported.ok);
+  CHECK(imported.scene.protos.size() == 3);
+  CHECK(imported.scene.instances.size() == 6);
+  CHECK(imported.scene.bbox.valid);
+  CHECK(imported.scene.bbox.max[0] >= 9999.0);
+  CHECK(imported.scene.bbox.max[2] >= 4199.0);
 
-  // 2) Write & reload .edrawcache
+  // 2) Write .edrawcache populating in-memory CachedScene, and also verify disk reload parity
   const auto cache_path = work_dir / "facility_bay.edrawcache";
-  auto written = drawtool::writeSceneCache(imported.scene, cache_path);
-  assert(written.ok);
-  assert(written.total_edges >= 24);
+  drawtool::CachedScene in_mem_cached;
+  auto written = drawtool::writeSceneCache(imported.scene, cache_path, {}, &in_mem_cached);
+  CHECK(written.ok);
+  CHECK(written.total_edges >= 36);
+  CHECK(in_mem_cached.protos.size() == 3);
+  CHECK(in_mem_cached.instances.size() == 6);
+  CHECK(in_mem_cached.edges.size() == written.total_edges);
 
   auto reloaded = drawtool::readSceneCache(cache_path);
-  assert(reloaded.ok);
-  assert(reloaded.scene.protos.size() == 2);
-  assert(reloaded.scene.instances.size() == 5);
-  assert(reloaded.scene.edges.size() == written.total_edges);
+  CHECK(reloaded.ok);
+  CHECK(reloaded.scene.protos.size() == in_mem_cached.protos.size());
+  CHECK(reloaded.scene.instances.size() == in_mem_cached.instances.size());
+  CHECK(reloaded.scene.edges.size() == in_mem_cached.edges.size());
 
-  // 3) FastPreview Top Projection -> ED2D
+  // 3) FastPreview Top Projection -> ED2D (verifies vertical-duplicate deduplication + curved cylinder)
   std::atomic<bool> cancel{false};
   drawtool::ProjectionOptions top_opts;
   top_opts.view_id = 1;
   top_opts.tier = drawtool::ProjectionTier::FastPreview;
   const auto ed2d_top = work_dir / "top_view.ed2d";
-  auto proj_top = drawtool::projectSceneToEd2d(reloaded.scene, top_opts, ed2d_top, cancel);
-  assert(proj_top.ok);
-  assert(proj_top.segment_count > 0);
-  assert(proj_top.bbox_2d_mm[2] >= 9999.0);
+  auto proj_top = drawtool::projectSceneToEd2d(in_mem_cached, top_opts, ed2d_top, cancel);
+  CHECK(proj_top.ok);
+  CHECK(proj_top.segment_count > 0);
+  CHECK(proj_top.bbox_2d_mm[2] >= 9999.0);
 
-  // 4) Z-elevation horizontal floorplan cut plane (z_min=1000..z_max=2000 cuts columns, omits slab)
+  // 4) Z-elevation horizontal floorplan cut plane (z_min=1000..z_max=2000 hits girder + cuts columns, omits slab)
   drawtool::ProjectionOptions cut_opts;
   cut_opts.view_id = 2;
   cut_opts.z_cut.enabled = true;
@@ -149,29 +183,30 @@ int main() {
   cut_opts.z_cut.z_max_mm = 2000.0;
   const auto ed2d_cut = work_dir / "floorplan_cut.ed2d";
   auto proj_cut = drawtool::projectSceneToEd2d(reloaded.scene, cut_opts, ed2d_cut, cancel);
-  assert(proj_cut.ok);
-  assert(proj_cut.segment_count > 0);
-  assert(proj_cut.segment_count < proj_top.segment_count);
+  CHECK(proj_cut.ok);
+  CHECK(proj_cut.segment_count > 0);
+  CHECK(proj_cut.segment_count < proj_top.segment_count);
 
   // 5) Zero-GPL DXF R2010, SVG, and PDF exports
   const auto dxf_path = work_dir / "top_view.dxf";
   const auto svg_path = work_dir / "top_view.svg";
   const auto pdf_path = work_dir / "top_view.pdf";
 
-  assert(drawtool::exportEd2dToVector(ed2d_top, drawtool::VectorFormat::Dxf, dxf_path).ok);
-  assert(drawtool::exportEd2dToVector(ed2d_top, drawtool::VectorFormat::Svg, svg_path).ok);
-  assert(drawtool::exportEd2dToVector(ed2d_top, drawtool::VectorFormat::Pdf, pdf_path).ok);
+  CHECK(drawtool::exportEd2dToVector(ed2d_top, drawtool::VectorFormat::Dxf, dxf_path).ok);
+  CHECK(drawtool::exportEd2dToVector(ed2d_top, drawtool::VectorFormat::Svg, svg_path).ok);
+  CHECK(drawtool::exportEd2dToVector(ed2d_top, drawtool::VectorFormat::Pdf, pdf_path).ok);
 
   const std::string dxf_text = slurp(dxf_path);
   const std::string svg_text = slurp(svg_path);
   const std::string pdf_text = slurp(pdf_path);
-  assert(dxf_text.find("AC1024") != std::string::npos);
-  assert(dxf_text.find("420\n") != std::string::npos);
-  assert(svg_text.find("<svg") != std::string::npos);
-  assert(pdf_text.find("%PDF-1.4") == 0);
+  CHECK(dxf_text.find("AC1024") != std::string::npos);
+  CHECK(dxf_text.find("420\n") != std::string::npos);
+  CHECK(svg_text.find("<svg") != std::string::npos);
+  CHECK(pdf_text.find("%PDF-1.4") == 0);
 
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()
             << " instances=" << reloaded.scene.instances.size()
+            << " total_edges=" << written.total_edges
             << " top_segments=" << proj_top.segment_count
             << " zcut_segments=" << proj_cut.segment_count << "\n";
 

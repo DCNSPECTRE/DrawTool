@@ -15,6 +15,7 @@ export interface ImportedModelSummary {
   edgeCount: number;
   bboxMm: number[];
   nodes: XcafTreeNode[];
+  elapsedMs?: number;
 }
 
 export interface LaunchPayload {

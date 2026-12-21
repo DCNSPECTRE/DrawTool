@@ -7,6 +7,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   frontend-and-python-checks:
     name: Frontend & Fusion Add-In Checks (Ubuntu)
@@ -92,9 +96,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: drawtool-macos-arm64
-          path: |
-            src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-            src-tauri/target/aarch64-apple-darwin/release/bundle/macos/*.app
+          path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
 
   build-windows-x64:
     name: Build Windows x64 (.msi / .exe)
@@ -122,20 +124,50 @@ jobs:
         with:
           arch: x64
 
-      - name: Setup vcpkg Cache & Build cad-engine (windows-x64)
-        uses: lukka/run-vcpkg@v11
+      - name: Restore vcpkg Binary Cache
+        id: vcpkg-bin-cache
+        uses: actions/cache/restore@v4
         with:
-          vcpkgDirectory: ${{ github.workspace }}/vcpkg
-          vcpkgGitCommitId: 9eec002df1cd109f8f104cd966a763daf9751489
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+          key: vcpkg-win-x64-rel-${{ hashFiles('engine/vcpkg.json', 'engine/triplets/x64-windows-release.cmake') }}
+          restore-keys: vcpkg-win-x64-rel-
 
-      - name: Configure, Build & Test cad-engine (windows-x64)
+      - name: Bootstrap Pinned vcpkg
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${{ github.workspace }}/vcpkg/.git")) {
+            git init "${{ github.workspace }}/vcpkg"
+            git -C "${{ github.workspace }}/vcpkg" remote add origin https://github.com/microsoft/vcpkg.git
+          }
+          git -C "${{ github.workspace }}/vcpkg" fetch --depth 1 origin 9eec002df1cd109f8f104cd966a763daf9751489
+          git -C "${{ github.workspace }}/vcpkg" checkout --force FETCH_HEAD
+          & "${{ github.workspace }}/vcpkg/bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Configure cad-engine & Install vcpkg Dependencies (windows-x64)
+        id: configure-engine
         shell: pwsh
         env:
           VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+          VCPKG_BINARY_SOURCES: clear;files,${{ runner.temp }}/vcpkg-binary-cache,readwrite
         run: |
+          New-Item -ItemType Directory -Force -Path "${{ runner.temp }}/vcpkg-binary-cache" | Out-Null
           cmake --preset windows-x64 -S engine
+
+      - name: Save vcpkg Binary Archives
+        if: steps.configure-engine.outcome == 'success' && steps.vcpkg-bin-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-binary-cache
+          key: ${{ steps.vcpkg-bin-cache.outputs.cache-primary-key }}
+
+      - name: Build & Test cad-engine (windows-x64)
+        shell: pwsh
+        run: |
           cmake --build engine/build/windows-x64 --parallel
           foreach ($vcpkgBin in @(
+            "engine/build/windows-x64/vcpkg_installed/x64-windows-release/bin",
+            "engine/vcpkg_installed/x64-windows-release/bin",
             "engine/build/windows-x64/vcpkg_installed/x64-windows/bin",
             "engine/vcpkg_installed/x64-windows/bin"
           )) {
@@ -151,6 +183,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path src-tauri/binaries, src-tauri/resources/libs | Out-Null
           Copy-Item -Force engine/build/windows-x64/cad-engine.exe src-tauri/binaries/cad-engine-x86_64-pc-windows-msvc.exe
           foreach ($vcpkgBin in @(
+            "engine/build/windows-x64/vcpkg_installed/x64-windows-release/bin",
+            "engine/vcpkg_installed/x64-windows-release/bin",
             "engine/build/windows-x64/vcpkg_installed/x64-windows/bin",
             "engine/vcpkg_installed/x64-windows/bin"
           )) {

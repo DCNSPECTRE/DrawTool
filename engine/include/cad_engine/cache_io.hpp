@@ -28,7 +28,8 @@ struct CacheReadResult {
 // an aligned EDRW v1 .edrawcache file atomically.
 CacheWriteResult writeSceneCache(XcafScene& scene,
                                  const std::filesystem::path& cache_path,
-                                 const CacheWriteOptions& options = {});
+                                 const CacheWriteOptions& options = {},
+                                 CachedScene* out_cached_scene = nullptr);
 
 // Reads and validates an EDRW v1 .edrawcache file into memory.
 CacheReadResult readSceneCache(const std::filesystem::path& cache_path);

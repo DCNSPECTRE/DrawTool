@@ -110,12 +110,55 @@ body,
   border-right: 1px solid #30363d;
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .panel {
   border-bottom: 1px solid #21262d;
   padding: 8px;
+}
+
+.tree-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tree-filter {
+  width: 100%;
+  background: #0d1117;
+  color: #e6edf3;
+  border: 1px solid #30363d;
+  border-radius: 4px;
+  padding: 4px 7px;
+  margin-bottom: 6px;
+  font-size: 11px;
+}
+
+.tree-filter:focus {
+  outline: none;
+  border-color: #38bdf8;
+}
+
+.tree-viewport {
+  flex: 1;
+  min-height: 120px;
+  overflow-y: auto;
+  position: relative;
+}
+
+.tree-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.tree-item-virt {
+  position: absolute;
+  left: 0;
+  right: 0;
+  padding-right: 6px;
 }
 
 .panel-header {

@@ -230,53 +230,88 @@ int runIpcServer(const std::string& endpoint) {
         opts.linear_deflection = req->linear_deflection();
         opts.angular_deflection = req->angular_deflection();
 
+        if (!std::filesystem::exists(opts.source_path)) {
+          sendError(transport, req_id, -3,
+                    "Model file does not exist: " + opts.source_path.string());
+          break;
+        }
+
+        std::array<uint8_t, 32> sha_bytes{};
+        std::string sha_hex;
+        if (!computeFileSha256(opts.source_path, sha_bytes, sha_hex)) {
+          sendError(transport, req_id, -3, "Failed to hash input model file");
+          break;
+        }
+
+        std::string cache_stem = sha_hex + "_v2";
+        if (opts.meta_json_path.has_value() && !opts.meta_json_path->empty() &&
+            std::filesystem::exists(*opts.meta_json_path)) {
+          std::array<uint8_t, 32> meta_bytes{};
+          std::string meta_hex;
+          if (computeFileSha256(*opts.meta_json_path, meta_bytes, meta_hex) &&
+              meta_hex.size() >= 8) {
+            cache_stem += "_" + meta_hex.substr(0, 8);
+          }
+        }
+
+        const std::filesystem::path cache_dir(req->cache_dir()->str());
+        const std::filesystem::path cache_path =
+            cache_dir / (cache_stem + ".edrawcache");
+        const std::string cache_path_str = cache_path.string();
+
+        auto sendLoadedFromCached = [&](const CachedScene& scene_ref) {
+          const auto& h = scene_ref.header;
+          std::vector<double> bbox_vec{h.bbox_min[0], h.bbox_min[1], h.bbox_min[2],
+                                       h.bbox_max[0], h.bbox_max[1], h.bbox_max[2]};
+          flatbuffers::FlatBufferBuilder fbb(1024);
+          auto loaded = ipc::CreateModelLoadedResponseDirect(
+              fbb, cache_path_str.c_str(), sha_hex.c_str(), h.node_count,
+              h.proto_count, h.instance_count, h.edge_count, &bbox_vec);
+          auto env = ipc::CreateIpcMessage(
+              fbb, req_id, ipc::IpcBody_ModelLoadedResponse, loaded.Union());
+          fbb.Finish(env);
+          transport.writeFrame(fbb.GetBufferPointer(), fbb.GetSize());
+        };
+
+        if (auto it = state.loaded_caches.find(cache_path_str);
+            it != state.loaded_caches.end()) {
+          sendLoadedFromCached(it->second);
+          break;
+        }
+
+        if (std::filesystem::exists(cache_path)) {
+          auto cached = readSceneCache(cache_path);
+          if (cached.ok) {
+            auto [it, _] =
+                state.loaded_caches.insert_or_assign(cache_path_str, std::move(cached.scene));
+            sendLoadedFromCached(it->second);
+            break;
+          }
+        }
+
+        opts.precomputed_sha256 = sha_bytes;
+        opts.precomputed_sha256_hex = sha_hex;
+
         auto imported = state.registry.importFile(opts);
         if (!imported.ok) {
           sendError(transport, req_id, -3, imported.error_message);
           break;
         }
 
-        const std::filesystem::path cache_dir(req->cache_dir()->str());
-        const std::filesystem::path cache_path =
-            cache_dir / (imported.scene.source_sha256_hex + ".edrawcache");
-
         CacheWriteOptions cw;
         cw.linear_deflection = opts.linear_deflection;
         cw.angular_deflection = opts.angular_deflection;
 
-        auto written = writeSceneCache(imported.scene, cache_path, cw);
+        CachedScene cached_scene;
+        auto written = writeSceneCache(imported.scene, cache_path, cw, &cached_scene);
         if (!written.ok) {
           sendError(transport, req_id, -4, written.error_message);
           break;
         }
 
-        auto cached = readSceneCache(cache_path);
-        if (!cached.ok) {
-          sendError(transport, req_id, -5, cached.error_message);
-          break;
-        }
-
-        const std::string cache_path_str = cache_path.string();
-        state.loaded_caches[cache_path_str] = std::move(cached.scene);
-
-        std::vector<double> bbox_vec{
-            imported.scene.bbox.min[0], imported.scene.bbox.min[1],
-            imported.scene.bbox.min[2], imported.scene.bbox.max[0],
-            imported.scene.bbox.max[1], imported.scene.bbox.max[2],
-        };
-
-        flatbuffers::FlatBufferBuilder fbb(1024);
-        auto loaded = ipc::CreateModelLoadedResponseDirect(
-            fbb, cache_path_str.c_str(),
-            imported.scene.source_sha256_hex.c_str(),
-            static_cast<uint32_t>(imported.scene.nodes.size()),
-            static_cast<uint32_t>(imported.scene.protos.size()),
-            static_cast<uint32_t>(imported.scene.instances.size()),
-            written.total_edges, &bbox_vec);
-        auto env = ipc::CreateIpcMessage(
-            fbb, req_id, ipc::IpcBody_ModelLoadedResponse, loaded.Union());
-        fbb.Finish(env);
-        transport.writeFrame(fbb.GetBufferPointer(), fbb.GetSize());
+        auto [it, _] =
+            state.loaded_caches.insert_or_assign(cache_path_str, std::move(cached_scene));
+        sendLoadedFromCached(it->second);
         break;
       }
 

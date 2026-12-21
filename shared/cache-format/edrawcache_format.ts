@@ -13,6 +13,8 @@ export const STYLE_FLAG_SECTION_CUT = 1 << 2;
 export const STYLE_LINEWEIGHT_SHIFT = 8;
 export const STYLE_LINEWEIGHT_MASK = 0xff << STYLE_LINEWEIGHT_SHIFT;
 
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
 export interface DecodedProjection2D {
   viewId: number;
   segmentCount: number;
@@ -78,17 +80,35 @@ export function decodeProjection2DBuffer(buffer: ArrayBuffer): DecodedProjection
   const entityIds = new Uint32Array(segmentCount);
   const styleFlags = new Uint32Array(segmentCount);
 
-  for (let i = 0; i < segmentCount; i++) {
-    const base = PROJ2D_HEADER_BYTES + i * SEGMENT_2D_RECORD_BYTES;
-    const c = i * 4;
-    coordsMm[c] = view.getFloat64(base, true);
-    coordsMm[c + 1] = view.getFloat64(base + 8, true);
-    coordsMm[c + 2] = view.getFloat64(base + 16, true);
-    coordsMm[c + 3] = view.getFloat64(base + 24, true);
-    rgba[i] = view.getUint32(base + 32, true);
-    layerIds[i] = view.getUint32(base + 36, true);
-    entityIds[i] = view.getUint32(base + 40, true);
-    styleFlags[i] = view.getUint32(base + 44, true);
+  if (IS_LITTLE_ENDIAN) {
+    const f64View = new Float64Array(buffer, PROJ2D_HEADER_BYTES, segmentCount * 6);
+    const u32View = new Uint32Array(buffer, PROJ2D_HEADER_BYTES, segmentCount * 12);
+    for (let i = 0; i < segmentCount; i++) {
+      const f = i * 6;
+      const u = i * 12;
+      const c = i * 4;
+      coordsMm[c] = f64View[f];
+      coordsMm[c + 1] = f64View[f + 1];
+      coordsMm[c + 2] = f64View[f + 2];
+      coordsMm[c + 3] = f64View[f + 3];
+      rgba[i] = u32View[u + 8];
+      layerIds[i] = u32View[u + 9];
+      entityIds[i] = u32View[u + 10];
+      styleFlags[i] = u32View[u + 11];
+    }
+  } else {
+    for (let i = 0; i < segmentCount; i++) {
+      const base = PROJ2D_HEADER_BYTES + i * SEGMENT_2D_RECORD_BYTES;
+      const c = i * 4;
+      coordsMm[c] = view.getFloat64(base, true);
+      coordsMm[c + 1] = view.getFloat64(base + 8, true);
+      coordsMm[c + 2] = view.getFloat64(base + 16, true);
+      coordsMm[c + 3] = view.getFloat64(base + 24, true);
+      rgba[i] = view.getUint32(base + 32, true);
+      layerIds[i] = view.getUint32(base + 36, true);
+      entityIds[i] = view.getUint32(base + 40, true);
+      styleFlags[i] = view.getUint32(base + 44, true);
+    }
   }
 
   return {

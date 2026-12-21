@@ -24,27 +24,6 @@ struct XcafNodeData {
   std::string bom_material;
 };
 
-struct ShapeProtoData {
-  uint32_t proto_id = 0;
-  std::string shape_key;
-  TopoDS_Shape shape;
-  uint32_t triangle_count = 0;
-  std::vector<format::Edge3DRecord> edges;
-};
-
-struct SceneInstanceData {
-  uint32_t proto_id = 0;
-  uint32_t node_id = 0;
-  uint32_t rgba = 0xFFD0D5DDu;
-  uint32_t layer_id = 0;
-  std::array<double, 16> matrix{
-      1.0, 0.0, 0.0, 0.0,
-      0.0, 1.0, 0.0, 0.0,
-      0.0, 0.0, 1.0, 0.0,
-      0.0, 0.0, 0.0, 1.0,
-  };
-};
-
 struct BBox3D {
   double min[3]{0.0, 0.0, 0.0};
   double max[3]{0.0, 0.0, 0.0};
@@ -65,6 +44,28 @@ struct BBox3D {
     if (y > max[1]) max[1] = y;
     if (z > max[2]) max[2] = z;
   }
+};
+
+struct ShapeProtoData {
+  uint32_t proto_id = 0;
+  std::string shape_key;
+  TopoDS_Shape shape;
+  uint32_t triangle_count = 0;
+  BBox3D local_bbox;
+  std::vector<format::Edge3DRecord> edges;
+};
+
+struct SceneInstanceData {
+  uint32_t proto_id = 0;
+  uint32_t node_id = 0;
+  uint32_t rgba = 0xFFD0D5DDu;
+  uint32_t layer_id = 0;
+  std::array<double, 16> matrix{
+      1.0, 0.0, 0.0, 0.0,
+      0.0, 1.0, 0.0, 0.0,
+      0.0, 0.0, 1.0, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+  };
 };
 
 struct XcafScene {

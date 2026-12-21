@@ -4,6 +4,8 @@ use crate::project_db::ProjectDb;
 use crate::sidecar::SidecarManager;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 use tauri::ipc::Response;
 use tauri::{AppHandle, Manager, State};
 
@@ -18,6 +20,7 @@ pub struct ImportedModelDto {
     pub edge_count: u32,
     pub bbox_mm: Vec<f64>,
     pub nodes: Vec<XcafNodeDto>,
+    pub elapsed_ms: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,45 +42,58 @@ fn resolve_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-pub fn engine_ping(sidecar: State<'_, SidecarManager>) -> Result<EnginePongInfo, String> {
-    sidecar.ping().map_err(|e| e.to_string())
+pub async fn engine_ping(
+    sidecar: State<'_, Arc<SidecarManager>>,
+) -> Result<EnginePongInfo, String> {
+    let sidecar = sidecar.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || sidecar.ping().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn import_3d_model(
+pub async fn import_3d_model(
     app: AppHandle,
-    sidecar: State<'_, SidecarManager>,
+    sidecar: State<'_, Arc<SidecarManager>>,
     source_path: String,
     meta_json_path: Option<String>,
 ) -> Result<ImportedModelDto, String> {
-    let cache_dir = resolve_cache_dir(&app)?;
-    let info = sidecar
-        .import_model(
-            &source_path,
-            meta_json_path.as_deref(),
-            &cache_dir.to_string_lossy(),
-        )
-        .map_err(|e| e.to_string())?;
+    let sidecar = sidecar.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let started = Instant::now();
+        let cache_dir = resolve_cache_dir(&app)?;
+        let info = sidecar
+            .import_model(
+                &source_path,
+                meta_json_path.as_deref(),
+                &cache_dir.to_string_lossy(),
+            )
+            .map_err(|e| e.to_string())?;
 
-    let nodes = read_xcaf_tree_from_cache(PathBuf::from(&info.cache_path).as_path())
-        .map_err(|e| e.to_string())?;
+        let nodes = read_xcaf_tree_from_cache(PathBuf::from(&info.cache_path).as_path())
+            .map_err(|e| e.to_string())?;
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    Ok(ImportedModelDto {
-        cache_path: info.cache_path,
-        source_sha256: info.source_sha256,
-        node_count: info.node_count,
-        proto_count: info.proto_count,
-        instance_count: info.instance_count,
-        edge_count: info.edge_count,
-        bbox_mm: info.bbox_mm,
-        nodes,
+        Ok(ImportedModelDto {
+            cache_path: info.cache_path,
+            source_sha256: info.source_sha256,
+            node_count: info.node_count,
+            proto_count: info.proto_count,
+            instance_count: info.instance_count,
+            edge_count: info.edge_count,
+            bbox_mm: info.bbox_mm,
+            nodes,
+            elapsed_ms,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn project_view_binary(
+pub async fn project_view_binary(
     app: AppHandle,
-    sidecar: State<'_, SidecarManager>,
+    sidecar: State<'_, Arc<SidecarManager>>,
     cache_path: String,
     view_id: u32,
     view_matrix: Vec<f64>,
@@ -85,22 +101,27 @@ pub fn project_view_binary(
     z_min_mm: f64,
     z_max_mm: f64,
 ) -> Result<Response, String> {
-    let cache_dir = resolve_cache_dir(&app)?;
-    let ed2d_path = cache_dir.join(format!("view_{view_id}.ed2d"));
-    let _proj = sidecar
-        .project_view(
-            &cache_path,
-            view_id,
-            &view_matrix,
-            z_cut_enabled,
-            z_min_mm,
-            z_max_mm,
-            &ed2d_path.to_string_lossy(),
-        )
-        .map_err(|e| e.to_string())?;
+    let sidecar = sidecar.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache_dir = resolve_cache_dir(&app)?;
+        let ed2d_path = cache_dir.join(format!("view_{view_id}.ed2d"));
+        let _proj = sidecar
+            .project_view(
+                &cache_path,
+                view_id,
+                &view_matrix,
+                z_cut_enabled,
+                z_min_mm,
+                z_max_mm,
+                &ed2d_path.to_string_lossy(),
+            )
+            .map_err(|e| e.to_string())?;
 
-    let bytes = read_ed2d_bytes_mmap(&ed2d_path).map_err(|e| e.to_string())?;
-    Ok(Response::new(bytes))
+        let bytes = read_ed2d_bytes_mmap(&ed2d_path).map_err(|e| e.to_string())?;
+        Ok(Response::new(bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -124,13 +145,18 @@ pub fn open_edraw_project(project_path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn export_vector(
-    sidecar: State<'_, SidecarManager>,
+pub async fn export_vector(
+    sidecar: State<'_, Arc<SidecarManager>>,
     ed2d_path: String,
     format: String,
     output_path: String,
 ) -> Result<EngineExportInfo, String> {
-    sidecar
-        .export_vector(&ed2d_path, &format, &output_path)
-        .map_err(|e| e.to_string())
+    let sidecar = sidecar.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        sidecar
+            .export_vector(&ed2d_path, &format, &output_path)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

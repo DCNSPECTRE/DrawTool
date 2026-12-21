@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 namespace drawtool {
@@ -24,6 +26,56 @@ inline Point3D transformPoint(const double m[16], double x, double y, double z) 
       m[4] * x + m[5] * y + m[6] * z + m[7],
       m[8] * x + m[9] * y + m[10] * z + m[11],
   };
+}
+
+inline void multiplyMatrix4x4(const double a[16], const double b[16], double out[16]) {
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      out[r * 4 + c] =
+          a[r * 4 + 0] * b[0 * 4 + c] +
+          a[r * 4 + 1] * b[1 * 4 + c] +
+          a[r * 4 + 2] * b[2 * 4 + c] +
+          a[r * 4 + 3] * b[3 * 4 + c];
+    }
+  }
+}
+
+struct QuantizedSegKey {
+  int64_t x0, y0, x1, y1;
+
+  bool operator==(const QuantizedSegKey& other) const noexcept {
+    return x0 == other.x0 && y0 == other.y0 && x1 == other.x1 && y1 == other.y1;
+  }
+};
+
+struct QuantizedSegKeyHash {
+  size_t operator()(const QuantizedSegKey& k) const noexcept {
+    auto mix = [](uint64_t v) -> uint64_t {
+      v ^= v >> 30u;
+      v *= 0xbf58476d1ce4e5b9ULL;
+      v ^= v >> 27u;
+      v *= 0x94d049bb133111ebULL;
+      v ^= v >> 31u;
+      return v;
+    };
+    uint64_t h = mix(static_cast<uint64_t>(k.x0));
+    h ^= mix(static_cast<uint64_t>(k.y0) + 0x9e3779b97f4a7c15ULL);
+    h ^= mix(static_cast<uint64_t>(k.x1) + 0x517cc1b727220a95ULL);
+    h ^= mix(static_cast<uint64_t>(k.y1) + 0x2545f4914f6cdd1dULL);
+    return static_cast<size_t>(h);
+  }
+};
+
+inline QuantizedSegKey makeQuantizedKey(double x0, double y0, double x1, double y1) {
+  int64_t qx0 = static_cast<int64_t>(std::llround(x0 * 20.0));
+  int64_t qy0 = static_cast<int64_t>(std::llround(y0 * 20.0));
+  int64_t qx1 = static_cast<int64_t>(std::llround(x1 * 20.0));
+  int64_t qy1 = static_cast<int64_t>(std::llround(y1 * 20.0));
+  if (qx1 < qx0 || (qx1 == qx0 && qy1 < qy0)) {
+    std::swap(qx0, qx1);
+    std::swap(qy0, qy1);
+  }
+  return {qx0, qy0, qx1, qy1};
 }
 
 // Clips a 3D world-space segment against [z_min, z_max].
@@ -94,9 +146,11 @@ class FastPreviewProjector final : public IProjector {
 
     const size_t n_inst = scene.instances.size();
     std::vector<std::vector<format::Segment2DRecord>> per_instance(n_inst);
+    const double* view_mat = options.view_matrix.data();
 
     tbb::parallel_for(tbb::blocked_range<size_t>(0, n_inst),
                       [&](const tbb::blocked_range<size_t>& range) {
+                        std::unordered_set<QuantizedSegKey, QuantizedSegKeyHash> seen;
                         for (size_t idx = range.begin(); idx != range.end(); ++idx) {
                           if (cancel_flag.load(std::memory_order_relaxed)) return;
                           const auto& inst = scene.instances[idx];
@@ -105,32 +159,47 @@ class FastPreviewProjector final : public IProjector {
 
                           auto& out = per_instance[idx];
                           out.reserve(proto.edge_count);
+                          seen.clear();
+                          if (proto.edge_count > 0) {
+                            seen.reserve(proto.edge_count);
+                          }
+
+                          double combined[16]{};
+                          if (!options.z_cut.enabled) {
+                            multiplyMatrix4x4(view_mat, inst.matrix, combined);
+                          }
 
                           const uint32_t end_edge = proto.edge_start + proto.edge_count;
                           for (uint32_t e = proto.edge_start;
                                e < end_edge && e < scene.edges.size(); ++e) {
                             const auto& edge = scene.edges[e];
-                            Point3D w0 = transformPoint(inst.matrix, edge.p0[0],
-                                                        edge.p0[1], edge.p0[2]);
-                            Point3D w1 = transformPoint(inst.matrix, edge.p1[0],
-                                                        edge.p1[1], edge.p1[2]);
-
+                            Point3D v0{};
+                            Point3D v1{};
                             bool cut_clipped = false;
+
                             if (options.z_cut.enabled) {
+                              Point3D w0 = transformPoint(inst.matrix, edge.p0[0],
+                                                          edge.p0[1], edge.p0[2]);
+                              Point3D w1 = transformPoint(inst.matrix, edge.p1[0],
+                                                          edge.p1[1], edge.p1[2]);
                               if (!clipSegmentZ(w0, w1, options.z_cut.z_min_mm,
                                                 options.z_cut.z_max_mm, cut_clipped)) {
                                 continue;
                               }
+                              v0 = transformPoint(view_mat, w0.x, w0.y, w0.z);
+                              v1 = transformPoint(view_mat, w1.x, w1.y, w1.z);
+                            } else {
+                              v0 = transformPoint(combined, edge.p0[0], edge.p0[1], edge.p0[2]);
+                              v1 = transformPoint(combined, edge.p1[0], edge.p1[1], edge.p1[2]);
                             }
-
-                            const Point3D v0 =
-                                transformPoint(options.view_matrix.data(), w0.x, w0.y, w0.z);
-                            const Point3D v1 =
-                                transformPoint(options.view_matrix.data(), w1.x, w1.y, w1.z);
 
                             const double dx = v1.x - v0.x;
                             const double dy = v1.y - v0.y;
-                            if ((dx * dx + dy * dy) < 1e-10) {
+                            if ((dx * dx + dy * dy) < 1e-4) {
+                              continue;
+                            }
+
+                            if (!seen.insert(makeQuantizedKey(v0.x, v0.y, v1.x, v1.y)).second) {
                               continue;
                             }
 

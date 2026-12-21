@@ -11,6 +11,7 @@ mod sidecar;
 
 use crate::deep_link::{parse_cli_args, parse_edraw_uri};
 use crate::sidecar::SidecarManager;
+use std::sync::Arc;
 use tauri::Emitter;
 use tauri_plugin_deep_link::DeepLinkExt;
 
@@ -21,7 +22,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_deep_link::init())
-        .manage(SidecarManager::new())
+        .manage(Arc::new(SidecarManager::new()))
         .setup(|app| {
             let handle = app.handle().clone();
 
