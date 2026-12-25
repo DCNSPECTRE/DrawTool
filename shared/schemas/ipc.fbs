@@ -39,6 +39,18 @@ table ProjectViewRequest {
   view_matrix: [double];
   z_cut: ZCutPlane;
   output_ed2d_path: string (required);
+  source_path: string;
+  meta_json_path: string;
+  hidden_node_ids: [uint32];
+  section_kind: uint8 = 0;
+  cutting_polyline: [double];
+  section_parent_matrix: [double];
+  section_flip: bool = false;
+  section_depth_mm: double = 0.0;
+  detail_clip: [double];
+  break_axis: uint8 = 0;
+  break_intervals: [double];
+  break_gap_mm: double = 5.0;
 }
 
 table CancelJobRequest {
@@ -49,6 +61,7 @@ table ExportVectorRequest {
   ed2d_path: string (required);
   format: ExportFormat = Dxf;
   output_path: string (required);
+  overlay_json: string;
 }
 
 table ShutdownRequest {}
@@ -81,6 +94,8 @@ table ProjectionReadyResponse {
   segment_count: uint32;
   bbox_2d_mm: [double];
   elapsed_ms: double;
+  cut_loops_json: string;
+  cancelled: bool = false;
 }
 
 table VectorExportedResponse {

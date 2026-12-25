@@ -12,24 +12,23 @@
     "sourceModelPath": { "type": ["string", "null"] },
     "sourceSha256": { "type": ["string", "null"] },
     "cachePath": { "type": ["string", "null"] },
+    "edrawProjectPath": { "type": ["string", "null"] },
+    "author": { "type": "string" },
+    "revision": { "type": "string" },
+    "documentDateIso": { "type": "string" },
+    "activeSheetId": { "type": "string" },
+    "activeViewId": { "type": "integer" },
     "layers": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": ["id", "name", "visible", "frozen", "locked", "lineweightMm", "linetype", "plottable"],
-        "properties": {
-          "id": { "type": "integer", "minimum": 0 },
-          "name": { "type": "string" },
-          "visible": { "type": "boolean" },
-          "frozen": { "type": "boolean" },
-          "locked": { "type": "boolean" },
-          "colorOverrideRgba": { "type": ["integer", "null"] },
-          "lineweightMm": { "type": "number", "minimum": 0.05 },
-          "linetype": { "type": "string", "enum": ["Continuous", "Hidden", "Center", "Phantom", "Section"] },
-          "plottable": { "type": "boolean" },
-          "sourceRgbMatch": { "type": ["integer", "null"] }
+      "oneOf": [
+        {
+          "type": "array",
+          "items": { "$ref": "#/$defs/LayerEntry" }
+        },
+        {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/LayerEntry" }
         }
-      }
+      ]
     },
     "sheets": {
       "type": "array",
@@ -40,9 +39,18 @@
           "id": { "type": "string" },
           "number": { "type": "string" },
           "name": { "type": "string" },
-          "paperStandard": { "type": "string" },
+          "paperStandard": {
+            "type": "string",
+            "enum": [
+              "ISO_A0", "ISO_A1", "ISO_A2", "ISO_A3", "ISO_A4",
+              "ANSI_A", "ANSI_B", "ANSI_C", "ANSI_D", "ANSI_E",
+              "ARCH_A", "ARCH_B", "ARCH_C", "ARCH_D", "ARCH_E",
+              "CUSTOM_ROLL"
+            ]
+          },
           "widthMm": { "type": "number", "exclusiveMinimum": 0 },
-          "heightMm": { "type": "number", "exclusiveMinimum": 0 }
+          "heightMm": { "type": "number", "exclusiveMinimum": 0 },
+          "titleBlock": { "$ref": "#/$defs/TitleBlockTemplate" }
         }
       }
     },
@@ -54,10 +62,337 @@
         "properties": {
           "id": { "type": "integer" },
           "sheetId": { "type": "string" },
-          "kind": { "type": "string" },
+          "name": { "type": "string" },
+          "label": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "orthographic", "isometric", "dimetric", "trimetric", "auxiliary",
+              "section_full", "section_half", "section_offset", "broken_out",
+              "detail", "break"
+            ]
+          },
+          "orientation": {
+            "type": "string",
+            "enum": ["top", "front", "back", "left", "right", "isometric", "dimetric", "trimetric", "custom"]
+          },
           "projectionTier": { "type": "string", "enum": ["FastPreview", "HlrPoly", "HlrExact"] },
-          "scale": { "type": "number", "exclusiveMinimum": 0 }
+          "scale": { "type": "number", "exclusiveMinimum": 0 },
+          "originMm": { "$ref": "#/$defs/Point2DMm" },
+          "viewMatrix": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 16,
+            "maxItems": 16
+          },
+          "zCut": { "$ref": "#/$defs/ZCutPlaneConfig" },
+          "ed2dPath": { "type": ["string", "null"] },
+          "cuttingPlanePolyline": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/Point2DMm" }
+          },
+          "parentViewId": { "type": ["integer", "null"] },
+          "detailRadiusMm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+          "detailCenterMm": {
+            "oneOf": [{ "$ref": "#/$defs/Point2DMm" }, { "type": "null" }]
+          },
+          "sectionFlip": { "type": "boolean" },
+          "sectionDepthMm": { "type": ["number", "null"] },
+          "cutLoops": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/CutSectionLoop" }
+          },
+          "breakGapMm": { "type": ["number", "null"], "minimum": 0 },
+          "breakAxis": { "type": ["string", "null"], "enum": ["x", "y", null] },
+          "breakIntervals": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/BreakInterval" }
+          },
+          "hiddenNodeIds": {
+            "type": "array",
+            "items": { "type": "integer", "minimum": 0 },
+            "uniqueItems": true
+          }
         }
+      }
+    },
+    "xcafNodes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/XcafTreeNode" }
+    },
+    "hiddenNodeIds": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 0 },
+      "uniqueItems": true
+    },
+    "dimensions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/DimensionEntity" }
+    },
+    "sketchEntities": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/SketchEntity" }
+    },
+    "hatches": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/HatchRegion" }
+    },
+    "bomTables": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/BomTable" }
+    },
+    "bomOverrides": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/BomOverride" }
+    },
+    "balloons": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/BalloonCallout" }
+    },
+    "revisionTables": { "type": "array", "items": { "type": "object" } },
+    "holeTables": { "type": "array", "items": { "type": "object" } },
+    "gdtFrames": { "type": "array", "items": { "type": "object" } },
+    "datumTags": { "type": "array", "items": { "type": "object" } },
+    "surfaceFinishes": { "type": "array", "items": { "type": "object" } },
+    "weldSymbols": { "type": "array", "items": { "type": "object" } },
+    "symbolBlocks": { "type": "array", "items": { "type": "object" } },
+    "symbolInstances": { "type": "array", "items": { "type": "object" } }
+  },
+  "$defs": {
+    "Point2DMm": {
+      "type": "object",
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" }
+      }
+    },
+    "LayerEntry": {
+      "type": "object",
+      "required": ["id", "name", "visible", "frozen", "locked", "lineweightMm", "linetype", "plottable"],
+      "properties": {
+        "id": { "type": "integer", "minimum": 0 },
+        "name": { "type": "string" },
+        "visible": { "type": "boolean" },
+        "frozen": { "type": "boolean" },
+        "locked": { "type": "boolean" },
+        "colorOverrideRgba": { "type": ["integer", "null"] },
+        "lineweightMm": { "type": "number", "minimum": 0.05 },
+        "linetype": { "type": "string", "enum": ["Continuous", "Hidden", "Center", "Phantom", "Section"] },
+        "plottable": { "type": "boolean" },
+        "sourceRgbMatch": { "type": ["integer", "null"] },
+        "description": { "type": "string" },
+        "autoGenerated": { "type": "boolean" }
+      }
+    },
+    "ZCutPlaneConfig": {
+      "type": "object",
+      "required": ["enabled", "zMinMm", "zMaxMm"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "zMinMm": { "type": "number" },
+        "zMaxMm": { "type": "number" },
+        "cutFillHatchPattern": { "type": "string", "enum": ["ANSI31", "SOLID", "CROSS"] },
+        "cutFillRgba": { "type": "integer" }
+      }
+    },
+    "BreakInterval": {
+      "type": "object",
+      "required": ["startMm", "endMm"],
+      "properties": {
+        "startMm": { "type": "number" },
+        "endMm": { "type": "number" }
+      }
+    },
+    "CutSectionLoop": {
+      "type": "object",
+      "required": ["nodeId", "points"],
+      "properties": {
+        "nodeId": { "type": "integer", "minimum": 0 },
+        "rgba": { "type": "integer" },
+        "points": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "$ref": "#/$defs/Point2DMm" },
+              { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+            ]
+          }
+        }
+      }
+    },
+    "TitleBlockField": {
+      "type": "object",
+      "required": ["key", "templateText", "xMm", "yMm", "fontSizeMm"],
+      "properties": {
+        "key": { "type": "string" },
+        "templateText": { "type": "string" },
+        "xMm": { "type": "number" },
+        "yMm": { "type": "number" },
+        "fontSizeMm": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "TitleBlockTemplate": {
+      "type": "object",
+      "required": ["id", "name", "borderZoneGrid", "zoneColumns", "zoneRows", "fields"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "borderZoneGrid": { "type": "boolean" },
+        "zoneColumns": { "type": "integer", "minimum": 1 },
+        "zoneRows": { "type": "integer", "minimum": 1 },
+        "vectorLogoPaths": { "type": "array", "items": { "type": "string" } },
+        "fields": { "type": "array", "items": { "$ref": "#/$defs/TitleBlockField" } }
+      }
+    },
+    "XcafTreeNode": {
+      "type": "object",
+      "required": ["nodeId", "parentId", "name", "layer", "rgba", "isAssembly", "suppressed", "instanceCount"],
+      "properties": {
+        "nodeId": { "type": "integer", "minimum": 0 },
+        "parentId": { "type": ["integer", "null"] },
+        "name": { "type": "string" },
+        "layer": { "type": "string" },
+        "rgba": { "type": "integer" },
+        "isAssembly": { "type": "boolean" },
+        "suppressed": { "type": "boolean" },
+        "instanceCount": { "type": "integer", "minimum": 0 },
+        "fullPath": { "type": "string" },
+        "partNumber": { "type": "string" },
+        "description": { "type": "string" },
+        "material": { "type": "string" },
+        "massKg": { "type": "number" },
+        "customProperties": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "DimensionEntity": {
+      "type": "object",
+      "required": ["id", "viewId", "layerId", "kind", "anchorsMm", "textPositionMm", "measuredValueMm"],
+      "properties": {
+        "id": { "type": "string" },
+        "viewId": { "type": "integer" },
+        "sheetId": { "type": "string" },
+        "layerId": { "type": "integer", "minimum": 0 },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "linear", "baseline", "chain", "ordinate", "angular",
+            "radial", "diameter", "arc_length", "hole_callout"
+          ]
+        },
+        "anchorsMm": { "type": "array", "items": { "$ref": "#/$defs/Point2DMm" } },
+        "textPositionMm": { "$ref": "#/$defs/Point2DMm" },
+        "measuredValueMm": { "type": "number" },
+        "toleranceUpperMm": { "type": "number" },
+        "toleranceLowerMm": { "type": "number" },
+        "overrideText": { "type": "string" },
+        "baselineOriginMm": { "$ref": "#/$defs/Point2DMm" },
+        "ordinateAxis": { "type": "string", "enum": ["x", "y"] },
+        "radiusMm": { "type": "number" },
+        "angleDeg": { "type": "number" },
+        "precision": { "type": "integer", "minimum": 0 },
+        "prefix": { "type": "string" },
+        "suffix": { "type": "string" },
+        "arrowSizeMm": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "SketchEntity": {
+      "type": "object",
+      "required": ["kind", "id", "layerId"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["line", "polyline", "rectangle", "circle", "arc", "spline"] },
+        "id": { "type": "string" },
+        "layerId": { "type": "integer", "minimum": 0 },
+        "sheetId": { "type": "string" },
+        "viewId": { "type": "integer" },
+        "p0": { "$ref": "#/$defs/Point2DMm" },
+        "p1": { "$ref": "#/$defs/Point2DMm" },
+        "points": { "type": "array", "items": { "$ref": "#/$defs/Point2DMm" } },
+        "closed": { "type": "boolean" },
+        "center": { "$ref": "#/$defs/Point2DMm" },
+        "radiusMm": { "type": "number", "exclusiveMinimum": 0 },
+        "startAngleRad": { "type": "number" },
+        "endAngleRad": { "type": "number" },
+        "controlPoints": { "type": "array", "items": { "$ref": "#/$defs/Point2DMm" } },
+        "degree": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "HatchRegion": {
+      "type": "object",
+      "required": ["id", "sheetId", "layerId", "boundary", "pattern", "scale", "angleDeg", "rgba"],
+      "properties": {
+        "id": { "type": "string" },
+        "sheetId": { "type": "string" },
+        "viewId": { "type": "integer" },
+        "layerId": { "type": "integer", "minimum": 0 },
+        "boundary": { "type": "array", "items": { "$ref": "#/$defs/Point2DMm" }, "minItems": 3 },
+        "pattern": { "type": "string", "enum": ["SOLID", "ANSI31", "ANSI32", "ISO_STEEL", "CONCRETE"] },
+        "scale": { "type": "number", "exclusiveMinimum": 0 },
+        "angleDeg": { "type": "number" },
+        "rgba": { "type": "integer" }
+      }
+    },
+    "BomRow": {
+      "type": "object",
+      "required": ["itemNumber", "xcafNodeId", "partNumber", "description", "material", "quantity", "massKg"],
+      "properties": {
+        "itemNumber": { "type": "integer", "minimum": 1 },
+        "xcafNodeId": { "type": "integer", "minimum": 0 },
+        "partNumber": { "type": "string" },
+        "description": { "type": "string" },
+        "material": { "type": "string" },
+        "quantity": { "type": "integer", "minimum": 0 },
+        "massKg": { "type": "number" },
+        "customProperties": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "BomTable": {
+      "type": "object",
+      "required": ["id", "sheetId", "originMm", "rows"],
+      "properties": {
+        "id": { "type": "string" },
+        "sheetId": { "type": "string" },
+        "title": { "type": "string" },
+        "columnWidthsMm": {
+          "type": "array",
+          "items": { "type": "number", "exclusiveMinimum": 0 }
+        },
+        "originMm": { "$ref": "#/$defs/Point2DMm" },
+        "rows": { "type": "array", "items": { "$ref": "#/$defs/BomRow" } }
+      }
+    },
+    "BomOverride": {
+      "type": "object",
+      "properties": {
+        "xcafNodePath": { "type": "string" },
+        "partNumber": { "type": "string" },
+        "description": { "type": "string" },
+        "material": { "type": "string" },
+        "massKg": { "type": "number" },
+        "excluded": { "type": "boolean" },
+        "customProperties": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "BalloonCallout": {
+      "type": "object",
+      "required": ["id", "viewId", "itemNumber", "shape", "leaderTargetMm", "bubbleCenterMm"],
+      "properties": {
+        "id": { "type": "string" },
+        "viewId": { "type": "integer" },
+        "sheetId": { "type": "string" },
+        "layerId": { "type": "integer", "minimum": 0 },
+        "itemNumber": { "type": "integer", "minimum": 1 },
+        "shape": { "type": "string", "enum": ["circle", "split_circle", "triangle", "hexagon"] },
+        "leaderTargetMm": { "$ref": "#/$defs/Point2DMm" },
+        "bubbleCenterMm": { "$ref": "#/$defs/Point2DMm" },
+        "xcafNodeId": { "type": "integer", "minimum": 0 },
+        "bomTableId": { "type": "string" },
+        "magneticLineId": { "type": "string" },
+        "customLabel": { "type": "string" },
+        "quantity": { "type": "integer", "minimum": 0 }
       }
     }
   }

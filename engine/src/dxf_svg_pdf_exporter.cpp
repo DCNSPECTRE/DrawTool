@@ -242,7 +242,9 @@ ExportResult exportPdf(const LoadedEd2d& data,
 
 ExportResult exportEd2dToVector(const std::filesystem::path& ed2d_path,
                                 VectorFormat format,
-                                const std::filesystem::path& output_path) {
+                                const std::filesystem::path& output_path,
+                                std::string_view overlay_json) {
+  (void)overlay_json;
   const auto loaded = readEd2d(ed2d_path);
   if (!loaded.ok) {
     ExportResult err;

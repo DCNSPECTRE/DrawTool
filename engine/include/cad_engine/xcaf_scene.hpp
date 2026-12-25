@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,10 @@ struct XcafNodeData {
   std::string entry_key;
   std::string bom_part_number;
   std::string bom_material;
+  std::string full_path;
+  std::string bom_description;
+  double bom_mass_kg = 0.0;
+  std::map<std::string, std::string> custom_properties;
 };
 
 struct BBox3D {

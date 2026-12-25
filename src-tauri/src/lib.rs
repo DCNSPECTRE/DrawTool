@@ -5,6 +5,7 @@ mod commands;
 mod deep_link;
 mod ipc_client;
 #[allow(unused_imports, dead_code, clippy::all)]
+#[allow(unknown_lints, mismatched_lifetime_syntaxes)]
 mod ipc_generated;
 mod project_db;
 mod sidecar;

@@ -6,7 +6,9 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace drawtool {
 
@@ -22,6 +24,63 @@ struct ZCutPlaneParams {
   double z_max_mm = 1e9;
 };
 
+// Matches shared/schemas/ipc.fbs ProjectViewRequest.section_kind values
+enum class SectionKind : uint8_t {
+  None = 0,
+  Full = 1,
+  Half = 2,
+  Offset = 3,
+  BrokenOut = 4,
+};
+
+struct SectionPlaneParams {
+  SectionKind kind = SectionKind::None;
+  // Cutting-line polyline vertices in parent view space (mm): [(x0, y0), ...]
+  std::vector<std::array<double, 2>> cutting_polyline;
+  // Row-major 4x4 parent view matrix (world mm -> parent view mm); defaults to identity (Top)
+  std::array<double, 16> parent_view_matrix{
+      1.0, 0.0, 0.0, 0.0,
+      0.0, 1.0, 0.0, 0.0,
+      0.0, 0.0, 1.0, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+  };
+  bool flip = false;
+  // Positive depth limits section thickness (or BrokenOut pocket depth) in mm; 0.0 = unlimited
+  double depth_mm = 0.0;
+};
+
+struct DetailClipParams {
+  bool enabled = false;
+  double center_x_mm = 0.0;
+  double center_y_mm = 0.0;
+  double radius_mm = 0.0;
+};
+
+// Matches shared/schemas/ipc.fbs ProjectViewRequest.break_axis values
+enum class BreakAxis : uint8_t {
+  None = 0,
+  X = 1,
+  Y = 2,
+};
+
+struct BreakInterval {
+  double start_mm = 0.0;
+  double end_mm = 0.0;
+};
+
+struct BreakViewParams {
+  BreakAxis axis = BreakAxis::None;
+  std::vector<BreakInterval> intervals;
+  double gap_mm = 5.0;
+};
+
+struct CutSectionLoop {
+  uint32_t node_id = 0;
+  uint32_t rgba = 0xFFD0D5DDu;
+  // Closed 2D polygon vertices in view space (mm) for cut-fill hatching
+  std::vector<std::array<double, 2>> points;
+};
+
 struct ProjectionOptions {
   uint32_t view_id = 1;
   ProjectionTier tier = ProjectionTier::FastPreview;
@@ -33,6 +92,19 @@ struct ProjectionOptions {
       0.0, 0.0, 0.0, 1.0,
   };
   ZCutPlaneParams z_cut{};
+  // Optional source paths for lazy B-Rep rehydration on cache-only reopen
+  std::filesystem::path source_path;
+  std::filesystem::path meta_json_path;
+  // Optional assembly node IDs excluded from projected 2D output
+  std::vector<uint32_t> hidden_node_ids;
+  // Phase 2C derived view parameters
+  SectionPlaneParams section{};
+  DetailClipParams detail_clip{};
+  BreakViewParams break_view{};
+  // Optional non-owning pointer to resident XcafScene (TopoDS_Shape prototypes) for Tier 2/3 HLR & Sections
+  const XcafScene* live_scene = nullptr;
+  // Optional progress callback (matches ImportOptions::on_progress)
+  std::function<void(float percent, const std::string& message)> on_progress;
 };
 
 struct ProjectionResult {
@@ -41,6 +113,9 @@ struct ProjectionResult {
   uint32_t segment_count = 0;
   std::array<double, 4> bbox_2d_mm{0.0, 0.0, 0.0, 0.0};
   double elapsed_ms = 0.0;
+  std::vector<CutSectionLoop> cut_loops;
+  std::string cut_loops_json;
+  bool cancelled = false;
 };
 
 class IProjector {

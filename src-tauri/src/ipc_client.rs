@@ -276,6 +276,7 @@ impl IpcClient {
                 view_matrix: Some(mat),
                 z_cut: Some(&zcut),
                 output_ed2d_path: Some(out),
+                ..Default::default()
             },
         );
         let env = fb::IpcMessage::create(
@@ -338,6 +339,7 @@ impl IpcClient {
                 ed2d_path: Some(ed),
                 format: fmt,
                 output_path: Some(out),
+                ..Default::default()
             },
         );
         let env = fb::IpcMessage::create(

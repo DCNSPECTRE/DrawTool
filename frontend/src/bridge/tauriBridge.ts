@@ -1,4 +1,4 @@
-import type { XcafTreeNode, ZCutPlaneConfig } from "@/types/cad";
+import type { ProjectionTier, XcafTreeNode, ZCutPlaneConfig } from "@/types/cad";
 
 export interface EnginePong {
   engineVersion: string;
@@ -21,6 +21,63 @@ export interface ImportedModelSummary {
 export interface LaunchPayload {
   filePath: string;
   metaJsonPath?: string | null;
+}
+
+export type LaunchTarget = LaunchPayload;
+
+export type ExportFormat = "dxf" | "svg" | "pdf";
+
+export interface EngineExportInfo {
+  outputPath: string;
+  bytesWritten: number;
+}
+
+export type SectionProjectionKind = 0 | 1 | 2 | 3 | 4;
+export type BreakAxisKind = 0 | 1 | 2;
+
+export interface ProjectViewParams {
+  cachePath: string;
+  viewId: number;
+  viewMatrix: number[];
+  zCut: ZCutPlaneConfig;
+  mode?: ProjectionTier;
+  sourcePath?: string | null;
+  metaJsonPath?: string | null;
+  hiddenNodeIds?: number[];
+  sectionKind?: SectionProjectionKind;
+  cuttingPolyline?: number[];
+  sectionParentMatrix?: number[];
+  sectionFlip?: boolean;
+  sectionDepthMm?: number;
+  detailClip?: [number, number, number];
+  breakAxis?: BreakAxisKind;
+  breakIntervals?: number[];
+  breakGapMm?: number;
+}
+
+export interface ProjectedViewMeta {
+  ed2dPath: string;
+  viewId: number;
+  segmentCount: number;
+  cutLoopsJson?: string | null;
+  bbox2d: number[];
+  cancelled: boolean;
+  elapsedMs: number;
+}
+
+export interface ProjectionProgressEvent {
+  jobId: number;
+  stage: string;
+  percent: number;
+  message: string;
+}
+
+export interface ExportVectorParams {
+  ed2dPath?: string;
+  viewId?: number;
+  format: ExportFormat;
+  outputPath: string;
+  overlayJson?: string;
 }
 
 export function isTauriRuntime(): boolean {
@@ -53,12 +110,7 @@ export async function importModelFile(
   });
 }
 
-export async function projectViewBinary(params: {
-  cachePath: string;
-  viewId: number;
-  viewMatrix: number[];
-  zCut: ZCutPlaneConfig;
-}): Promise<ArrayBuffer> {
+export async function projectViewBinary(params: ProjectViewParams): Promise<ArrayBuffer> {
   const raw = await tauriInvoke<ArrayBuffer | Uint8Array>("project_view_binary", {
     cachePath: params.cachePath,
     viewId: params.viewId,
@@ -97,7 +149,7 @@ export async function saveEdrawProject(
 
 export async function exportVectorFile(
   ed2dPath: string,
-  format: "dxf" | "svg" | "pdf",
+  format: ExportFormat,
   outputPath: string
 ): Promise<void> {
   if (!isTauriRuntime()) return;

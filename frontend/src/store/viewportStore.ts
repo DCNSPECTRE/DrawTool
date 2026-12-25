@@ -3,43 +3,116 @@ import type { Point2DMm } from "@/types/cad";
 import type { ToolId } from "@/types/tools";
 import type { SnapCandidate } from "@/engine/spatialIndex";
 
+export type WorkspaceMode = "model" | "sheet";
+
+export type SelectionKind =
+  | "xcaf"
+  | "sketch"
+  | "dimension"
+  | "hatch"
+  | "balloon"
+  | "bom"
+  | "view";
+
+export interface TypedSelection {
+  kind: SelectionKind;
+  id: string | number;
+}
+
+export interface ProjectionProgressState {
+  jobId: number;
+  stage: string;
+  percent: number;
+  message: string;
+}
+
+export interface OsnapModes {
+  endpoint: boolean;
+  midpoint: boolean;
+  nearest: boolean;
+  center: boolean;
+  intersection: boolean;
+  perpendicular: boolean;
+  quadrant: boolean;
+}
+
+const DEFAULT_OSNAP_MODES: OsnapModes = {
+  endpoint: true,
+  midpoint: true,
+  nearest: true,
+  center: true,
+  intersection: false,
+  perpendicular: false,
+  quadrant: false,
+};
+
+function createInitialViewportState() {
+  return {
+    cameraCenterXMm: 24000,
+    cameraCenterYMm: 12000,
+    pxPerMm: 0.02,
+    cursorMm: { x: 0, y: 0 },
+    activeTool: "select" as ToolId,
+    workspaceMode: "model" as WorkspaceMode,
+    activeLayerId: 0,
+    snapEnabled: true,
+    osnapModes: { ...DEFAULT_OSNAP_MODES },
+    activeSnap: null as SnapCandidate | null,
+    selectedEntityId: null as number | null,
+    selection: null as TypedSelection | null,
+    highlightedNodeIds: [] as number[],
+    measuredDistanceMm: null as number | null,
+    segmentCount: 0,
+    fps: 60,
+    statusMessage: "Ready (WebGL2 Instanced f64-RTC)",
+    activeProjectionJobId: null as number | null,
+    projectionProgress: null as ProjectionProgressState | null,
+  };
+}
+
 export interface ViewportState {
   cameraCenterXMm: number;
   cameraCenterYMm: number;
   pxPerMm: number;
   cursorMm: Point2DMm;
   activeTool: ToolId;
+  workspaceMode: WorkspaceMode;
+  activeLayerId: number;
   snapEnabled: boolean;
+  osnapModes: OsnapModes;
   activeSnap: SnapCandidate | null;
   selectedEntityId: number | null;
+  selection: TypedSelection | null;
+  highlightedNodeIds: number[];
   measuredDistanceMm: number | null;
   segmentCount: number;
   fps: number;
   statusMessage: string;
+  activeProjectionJobId: number | null;
+  projectionProgress: ProjectionProgressState | null;
+
   setCamera: (xMm: number, yMm: number, pxPerMm: number) => void;
   fitBounds: (bbox: [number, number, number, number], widthPx: number, heightPx: number) => void;
   setCursorMm: (pt: Point2DMm, snap: SnapCandidate | null) => void;
   setActiveTool: (tool: ToolId) => void;
+  setWorkspaceMode: (mode: WorkspaceMode) => void;
+  setActiveLayerId: (layerId: number) => void;
   toggleSnap: () => void;
+  toggleOsnapMode: (mode: keyof OsnapModes) => void;
+  setOsnapModes: (patch: Partial<OsnapModes>) => void;
   setSelectedEntityId: (entityId: number | null) => void;
+  setSelection: (selection: TypedSelection | null) => void;
+  setHighlightedNodeIds: (nodeIds: number[]) => void;
   setMeasuredDistanceMm: (distance: number | null) => void;
   setMetrics: (segmentCount: number, fps: number) => void;
   setStatusMessage: (msg: string) => void;
+  setProjectionJob: (jobId: number | null, progress?: ProjectionProgressState | null) => void;
+  setProjectionProgress: (progress: ProjectionProgressState | null) => void;
+  resetForTests: () => void;
 }
 
 export const useViewportStore = create<ViewportState>((set) => ({
-  cameraCenterXMm: 24000,
-  cameraCenterYMm: 12000,
-  pxPerMm: 0.02,
-  cursorMm: { x: 0, y: 0 },
-  activeTool: "select",
-  snapEnabled: true,
-  activeSnap: null,
-  selectedEntityId: null,
-  measuredDistanceMm: null,
-  segmentCount: 0,
-  fps: 60,
-  statusMessage: "Ready (WebGL2 Instanced f64-RTC)",
+  ...createInitialViewportState(),
 
   setCamera: (cameraCenterXMm, cameraCenterYMm, pxPerMm) =>
     set({
@@ -63,9 +136,47 @@ export const useViewportStore = create<ViewportState>((set) => ({
 
   setCursorMm: (cursorMm, activeSnap) => set({ cursorMm, activeSnap }),
   setActiveTool: (activeTool) => set({ activeTool }),
+  setWorkspaceMode: (workspaceMode) => set({ workspaceMode }),
+  setActiveLayerId: (activeLayerId) => set({ activeLayerId }),
   toggleSnap: () => set((s) => ({ snapEnabled: !s.snapEnabled })),
-  setSelectedEntityId: (selectedEntityId) => set({ selectedEntityId }),
+  toggleOsnapMode: (mode) =>
+    set((s) => ({
+      osnapModes: {
+        ...s.osnapModes,
+        [mode]: !s.osnapModes[mode],
+      },
+    })),
+  setOsnapModes: (patch) =>
+    set((s) => ({
+      osnapModes: {
+        ...s.osnapModes,
+        ...patch,
+      },
+    })),
+  setSelectedEntityId: (selectedEntityId) =>
+    set({
+      selectedEntityId,
+      selection: selectedEntityId !== null ? { kind: "xcaf", id: selectedEntityId } : null,
+    }),
+  setSelection: (selection) =>
+    set({
+      selection,
+      selectedEntityId:
+        selection?.kind === "xcaf" && typeof selection.id === "number" ? selection.id : null,
+    }),
+  setHighlightedNodeIds: (nodeIds) =>
+    set({
+      highlightedNodeIds: Array.from(new Set(nodeIds)),
+    }),
   setMeasuredDistanceMm: (measuredDistanceMm) => set({ measuredDistanceMm }),
   setMetrics: (segmentCount, fps) => set({ segmentCount, fps }),
   setStatusMessage: (statusMessage) => set({ statusMessage }),
+  setProjectionJob: (jobId, progress) =>
+    set((s) => ({
+      activeProjectionJobId: jobId,
+      projectionProgress:
+        jobId === null ? null : progress !== undefined ? progress : s.projectionProgress,
+    })),
+  setProjectionProgress: (projectionProgress) => set({ projectionProgress }),
+  resetForTests: () => set(createInitialViewportState()),
 }));
