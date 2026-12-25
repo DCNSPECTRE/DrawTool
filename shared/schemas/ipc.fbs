@@ -1,0 +1,120 @@
+namespace drawtool.ipc;
+
+enum ProjectionMode : byte {
+  FastPreview = 0,
+  HlrPoly = 1,
+  HlrExact = 2
+}
+
+enum ExportFormat : byte {
+  Dxf = 0,
+  Svg = 1,
+  Pdf = 2
+}
+
+struct ZCutPlane {
+  enabled: bool;
+  z_min_mm: double;
+  z_max_mm: double;
+}
+
+table PingRequest {}
+
+table ImportModelRequest {
+  source_path: string (required);
+  meta_json_path: string;
+  cache_dir: string (required);
+  linear_deflection: double = 0.5;
+  angular_deflection: double = 0.5;
+}
+
+table LoadCacheRequest {
+  cache_path: string (required);
+}
+
+table ProjectViewRequest {
+  cache_path: string (required);
+  view_id: uint32;
+  mode: ProjectionMode = FastPreview;
+  view_matrix: [double];
+  z_cut: ZCutPlane;
+  output_ed2d_path: string (required);
+}
+
+table CancelJobRequest {
+  job_id: uint64;
+}
+
+table ExportVectorRequest {
+  ed2d_path: string (required);
+  format: ExportFormat = Dxf;
+  output_path: string (required);
+}
+
+table ShutdownRequest {}
+
+table PongResponse {
+  engine_version: string;
+  occt_version: string;
+  thread_count: uint32;
+}
+
+table ProgressEvent {
+  job_id: uint64;
+  stage: string;
+  percent: float;
+  message: string;
+}
+
+table ModelLoadedResponse {
+  cache_path: string;
+  source_sha256: string;
+  node_count: uint32;
+  proto_count: uint32;
+  instance_count: uint32;
+  edge_count: uint32;
+  bbox_mm: [double];
+}
+
+table ProjectionReadyResponse {
+  ed2d_path: string;
+  segment_count: uint32;
+  bbox_2d_mm: [double];
+  elapsed_ms: double;
+}
+
+table VectorExportedResponse {
+  output_path: string;
+  bytes_written: uint64;
+}
+
+table ErrorResponse {
+  code: int32;
+  message: string;
+}
+
+table ShutdownAck {}
+
+union IpcBody {
+  PingRequest,
+  ImportModelRequest,
+  LoadCacheRequest,
+  ProjectViewRequest,
+  CancelJobRequest,
+  ExportVectorRequest,
+  ShutdownRequest,
+  PongResponse,
+  ProgressEvent,
+  ModelLoadedResponse,
+  ProjectionReadyResponse,
+  VectorExportedResponse,
+  ErrorResponse,
+  ShutdownAck
+}
+
+table IpcMessage {
+  request_id: uint64;
+  body: IpcBody;
+}
+
+root_type IpcMessage;

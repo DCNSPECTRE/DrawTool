@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "drawtool-cad-engine",
+  "version-string": "0.1.0",
+  "dependencies": [
+    {
+      "name": "opencascade",
+      "default-features": false,
+      "features": ["tbb", "rapidjson"]
+    },
+    "tbb",
+    "nlohmann-json",
+    "flatbuffers"
+  ]
+}

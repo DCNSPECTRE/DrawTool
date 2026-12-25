@@ -1,0 +1,29 @@
+[package]
+name = "drawtool"
+version = "0.1.0"
+description = "DrawTool — Standalone cross-platform 2D engineering drawing and facility CAD application"
+authors = ["DCNSPECTRE"]
+edition = "2021"
+
+[lib]
+name = "drawtool_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+flatbuffers = "25.2.10"
+memmap2 = "0.9"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-deep-link = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+tauri-plugin-shell = "2"
+thiserror = "2"
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
