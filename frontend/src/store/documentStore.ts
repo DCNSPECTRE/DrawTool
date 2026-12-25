@@ -53,6 +53,37 @@ function normalizeNodeIds(nodeIds: number[]): number[] {
   return Array.from(new Set(nodeIds)).sort((a, b) => a - b);
 }
 
+function sameNumberArray(a: number[], b: number[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) {
+    return true;
+  }
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
+  const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(recB, k)) return false;
+    if (!deepEqual(recA[k], recB[k])) return false;
+  }
+  return true;
+}
+
 function createDefaultTitleBlock(): TitleBlockTemplate {
   return {
     id: "tb-iso-standard",
@@ -416,6 +447,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           documentDateIso: state.doc.documentDateIso,
         };
         const next = { ...prev, ...deepClone(patch) };
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: "Update document metadata",
           apply: (d) => {
@@ -478,10 +510,10 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revision: typeof raw.revision === "string" ? raw.revision : defaults.revision,
           documentDateIso:
             typeof raw.documentDateIso === "string" ? raw.documentDateIso : defaults.documentDateIso,
-          sourceModelPath: raw.sourceModelPath ?? null,
-          cachePath: raw.cachePath ?? null,
-          sourceSha256: raw.sourceSha256 ?? null,
-          edrawProjectPath: raw.edrawProjectPath ?? null,
+          sourceModelPath: typeof raw.sourceModelPath === "string" ? raw.sourceModelPath : null,
+          cachePath: typeof raw.cachePath === "string" ? raw.cachePath : null,
+          sourceSha256: typeof raw.sourceSha256 === "string" ? raw.sourceSha256 : null,
+          edrawProjectPath: typeof raw.edrawProjectPath === "string" ? raw.edrawProjectPath : null,
           layers: normalizeLayersInput(raw.layers, defaults.layers),
           sheets,
           activeSheetId,
@@ -489,13 +521,19 @@ export const useDocumentStore = create<DocumentStoreState>()(
           activeViewId,
           xcafNodes: Array.isArray(raw.xcafNodes) ? deepClone(raw.xcafNodes) : [],
           hiddenNodeIds: Array.isArray(raw.hiddenNodeIds)
-            ? normalizeNodeIds(raw.hiddenNodeIds)
+            ? normalizeNodeIds(
+                raw.hiddenNodeIds.filter(
+                  (id): id is number => typeof id === "number" && Number.isFinite(id)
+                )
+              )
             : [],
           dimensions: Array.isArray(raw.dimensions) ? deepClone(raw.dimensions) : [],
           balloons: Array.isArray(raw.balloons) ? deepClone(raw.balloons) : [],
           bomTables: Array.isArray(raw.bomTables) ? deepClone(raw.bomTables) : [],
           bomOverrides:
-            raw.bomOverrides && typeof raw.bomOverrides === "object"
+            raw.bomOverrides &&
+            typeof raw.bomOverrides === "object" &&
+            !Array.isArray(raw.bomOverrides)
               ? deepClone(raw.bomOverrides)
               : {},
           sketchEntities: Array.isArray(raw.sketchEntities) ? deepClone(raw.sketchEntities) : [],
@@ -558,6 +596,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         const layer = state.doc.layers[layerId];
         if (!layer) return;
         const prev = layer.colorOverrideRgba;
+        if (prev === rgba) return;
         const layerName = layer.name;
         const cmd: DocumentCommand = {
           label: `Override color for ${layerName}`,
@@ -585,7 +624,8 @@ export const useDocumentStore = create<DocumentStoreState>()(
       set((state) => {
         const existingIds = Object.keys(state.doc.layers).map(Number);
         const maxId = existingIds.length > 0 ? Math.max(...existingIds) : 0;
-        const id = typeof layer.id === "number" ? layer.id : maxId + 1;
+        const id =
+          typeof layer.id === "number" && Number.isFinite(layer.id) ? layer.id : maxId + 1;
         createdId = id;
         const prevEntry = state.doc.layers[id] ? deepClone(state.doc.layers[id]) : undefined;
         const nextEntry: LayerEntry = deepClone({ ...layer, id });
@@ -615,6 +655,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (!existing) return;
         const prev = deepClone(existing);
         const next: LayerEntry = deepClone({ ...prev, ...deepClone(patch), id: layerId });
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: `Update layer ${prev.name}`,
           apply: (d) => {
@@ -653,6 +694,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
       set((state) => {
         const prev = deepClone(state.doc.layers);
         const next = deepClone(layers);
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: "Apply auto-generated layers",
           apply: (d) => {
@@ -671,6 +713,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
       set((state) => {
         const prev = deepClone(state.doc.hiddenNodeIds);
         const next = normalizeNodeIds(nodeIds);
+        if (sameNumberArray(prev, next)) return;
         const cmd: DocumentCommand = {
           label: "Update hidden assembly nodes",
           apply: (d) => {
@@ -701,6 +744,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           for (const id of uniqueTargets) hiddenSet.delete(id);
         }
         const next = normalizeNodeIds(Array.from(hiddenSet));
+        if (sameNumberArray(prev, next)) return;
         const cmd: DocumentCommand = {
           label: shouldHide ? "Hide assembly nodes" : "Show assembly nodes",
           apply: (d) => {
@@ -724,6 +768,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
             .filter((n) => !visibleSet.has(n.nodeId))
             .map((n) => n.nodeId)
         );
+        if (sameNumberArray(prev, next)) return;
         const cmd: DocumentCommand = {
           label: "Isolate assembly nodes",
           apply: (d) => {
@@ -769,6 +814,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (!view) return;
         const prev: ZCutPlaneConfig = deepClone(view.zCut);
         const next: ZCutPlaneConfig = { ...prev, ...deepClone(zCut) };
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: "Update Z-Cut Plane",
           apply: (d) => {
@@ -797,6 +843,13 @@ export const useDocumentStore = create<DocumentStoreState>()(
           kind ?? (orientation === "isometric" || orientation === "dimetric" || orientation === "trimetric"
             ? orientation
             : "orthographic");
+        if (
+          prevOrientation === orientation &&
+          prevKind === nextKind &&
+          sameNumberArray(prevMatrix, nextMatrix)
+        ) {
+          return;
+        }
         const cmd: DocumentCommand = {
           label: `Set view orientation (${orientation})`,
           apply: (d) => {
@@ -824,6 +877,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         const view = state.doc.views.find((v) => v.id === viewId);
         if (!view) return;
         const prev = view.projectionTier;
+        if (prev === tier) return;
         const cmd: DocumentCommand = {
           label: `Set projection tier (${tier})`,
           apply: (d) => {
@@ -844,18 +898,37 @@ export const useDocumentStore = create<DocumentStoreState>()(
       let createdId = 0;
       set((state) => {
         const maxId = state.doc.views.reduce((acc, v) => Math.max(acc, v.id), 0);
-        const id = typeof view.id === "number" ? view.id : maxId + 1;
+        const id =
+          typeof view.id === "number" && Number.isFinite(view.id) ? view.id : maxId + 1;
         createdId = id;
+        const existingIdx = state.doc.views.findIndex((v) => v.id === id);
+        const prevView =
+          existingIdx !== -1 ? deepClone(state.doc.views[existingIdx]) : undefined;
         const nextView: DrawingView = deepClone({ ...view, id });
         const prevActiveViewId = state.doc.activeViewId;
         const cmd: DocumentCommand = {
-          label: `Add view ${nextView.name}`,
+          label: prevView ? `Replace view ${nextView.name}` : `Add view ${nextView.name}`,
           apply: (d) => {
-            d.views.push(deepClone(nextView));
+            const i = d.views.findIndex((v) => v.id === id);
+            if (i !== -1) {
+              d.views[i] = deepClone(nextView);
+            } else {
+              d.views.push(deepClone(nextView));
+            }
             d.activeViewId = id;
           },
           revert: (d) => {
-            d.views = d.views.filter((v) => v.id !== id);
+            if (prevView) {
+              const i = d.views.findIndex((v) => v.id === id);
+              if (i !== -1) {
+                d.views[i] = deepClone(prevView);
+              } else {
+                const insertAt = Math.min(existingIdx, d.views.length);
+                d.views.splice(insertAt, 0, deepClone(prevView));
+              }
+            } else {
+              d.views = d.views.filter((v) => v.id !== id);
+            }
             d.activeViewId = prevActiveViewId;
           },
         };
@@ -872,6 +945,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (idx === -1) return;
         const prev = deepClone(state.doc.views[idx]);
         const next: DrawingView = deepClone({ ...prev, ...deepClone(patch), id: viewId });
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: `Update view ${prev.name}`,
           apply: (d) => {
@@ -924,7 +998,9 @@ export const useDocumentStore = create<DocumentStoreState>()(
 
     setActiveSheet: (sheetId) =>
       set((state) => {
-        state.doc.activeSheetId = sheetId;
+        if (state.doc.sheets.some((s) => s.id === sheetId)) {
+          state.doc.activeSheetId = sheetId;
+        }
       }),
 
     addSheet: (name, paperStandard = "ISO_A1") => {
@@ -981,6 +1057,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           if (cleanPatch.widthMm === undefined) next.widthMm = stdDims.widthMm;
           if (cleanPatch.heightMm === undefined) next.heightMm = stdDims.heightMm;
         }
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: `Update sheet ${prev.number}`,
           apply: (d) => {
@@ -1003,6 +1080,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (!sheet) return;
         const prev = deepClone(sheet.titleBlock);
         const next: TitleBlockTemplate = deepClone({ ...prev, ...deepClone(patch) });
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: `Update title block (${sheet.number})`,
           apply: (d) => {
@@ -1047,14 +1125,32 @@ export const useDocumentStore = create<DocumentStoreState>()(
 
     addSketchEntity: (entity) =>
       set((state) => {
+        const existingIdx = state.doc.sketchEntities.findIndex((e) => e.id === entity.id);
+        const prev =
+          existingIdx !== -1 ? deepClone(state.doc.sketchEntities[existingIdx]) : undefined;
         const next = deepClone(entity);
         const cmd: DocumentCommand = {
-          label: `Add sketch ${next.kind}`,
+          label: prev ? `Replace sketch ${next.kind}` : `Add sketch ${next.kind}`,
           apply: (d) => {
-            d.sketchEntities.push(deepClone(next));
+            const i = d.sketchEntities.findIndex((e) => e.id === next.id);
+            if (i !== -1) {
+              d.sketchEntities[i] = deepClone(next);
+            } else {
+              d.sketchEntities.push(deepClone(next));
+            }
           },
           revert: (d) => {
-            d.sketchEntities = d.sketchEntities.filter((e) => e.id !== next.id);
+            if (prev) {
+              const i = d.sketchEntities.findIndex((e) => e.id === prev.id);
+              if (i !== -1) {
+                d.sketchEntities[i] = deepClone(prev);
+              } else {
+                const insertAt = Math.min(existingIdx, d.sketchEntities.length);
+                d.sketchEntities.splice(insertAt, 0, deepClone(prev));
+              }
+            } else {
+              d.sketchEntities = d.sketchEntities.filter((e) => e.id !== next.id);
+            }
           },
         };
         cmd.apply(state.doc);
@@ -1068,6 +1164,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (idx === -1) return;
         const prev = deepClone(state.doc.sketchEntities[idx]);
         const next = deepClone({ ...prev, ...deepClone(patch), id }) as SketchEntity;
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: `Update sketch ${prev.kind}`,
           apply: (d) => {
@@ -1106,14 +1203,32 @@ export const useDocumentStore = create<DocumentStoreState>()(
 
     addHatchRegion: (hatch) =>
       set((state) => {
+        const existingIdx = state.doc.hatches.findIndex((h) => h.id === hatch.id);
+        const prev =
+          existingIdx !== -1 ? deepClone(state.doc.hatches[existingIdx]) : undefined;
         const next = deepClone(hatch);
         const cmd: DocumentCommand = {
-          label: `Add hatch (${next.pattern})`,
+          label: prev ? `Replace hatch (${next.pattern})` : `Add hatch (${next.pattern})`,
           apply: (d) => {
-            d.hatches.push(deepClone(next));
+            const i = d.hatches.findIndex((h) => h.id === next.id);
+            if (i !== -1) {
+              d.hatches[i] = deepClone(next);
+            } else {
+              d.hatches.push(deepClone(next));
+            }
           },
           revert: (d) => {
-            d.hatches = d.hatches.filter((h) => h.id !== next.id);
+            if (prev) {
+              const i = d.hatches.findIndex((h) => h.id === prev.id);
+              if (i !== -1) {
+                d.hatches[i] = deepClone(prev);
+              } else {
+                const insertAt = Math.min(existingIdx, d.hatches.length);
+                d.hatches.splice(insertAt, 0, deepClone(prev));
+              }
+            } else {
+              d.hatches = d.hatches.filter((h) => h.id !== next.id);
+            }
           },
         };
         cmd.apply(state.doc);
@@ -1127,6 +1242,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (idx === -1) return;
         const prev = deepClone(state.doc.hatches[idx]);
         const next: HatchRegion = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: "Update hatch region",
           apply: (d) => {
@@ -1165,14 +1281,32 @@ export const useDocumentStore = create<DocumentStoreState>()(
 
     addDimension: (dimension) =>
       set((state) => {
+        const existingIdx = state.doc.dimensions.findIndex((dim) => dim.id === dimension.id);
+        const prev =
+          existingIdx !== -1 ? deepClone(state.doc.dimensions[existingIdx]) : undefined;
         const next = deepClone(dimension);
         const cmd: DocumentCommand = {
-          label: `Add ${next.kind} dimension`,
+          label: prev ? `Replace ${next.kind} dimension` : `Add ${next.kind} dimension`,
           apply: (d) => {
-            d.dimensions.push(deepClone(next));
+            const i = d.dimensions.findIndex((dim) => dim.id === next.id);
+            if (i !== -1) {
+              d.dimensions[i] = deepClone(next);
+            } else {
+              d.dimensions.push(deepClone(next));
+            }
           },
           revert: (d) => {
-            d.dimensions = d.dimensions.filter((dim) => dim.id !== next.id);
+            if (prev) {
+              const i = d.dimensions.findIndex((dim) => dim.id === prev.id);
+              if (i !== -1) {
+                d.dimensions[i] = deepClone(prev);
+              } else {
+                const insertAt = Math.min(existingIdx, d.dimensions.length);
+                d.dimensions.splice(insertAt, 0, deepClone(prev));
+              }
+            } else {
+              d.dimensions = d.dimensions.filter((dim) => dim.id !== next.id);
+            }
           },
         };
         cmd.apply(state.doc);
@@ -1186,6 +1320,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (idx === -1) return;
         const prev = deepClone(state.doc.dimensions[idx]);
         const next: DimensionEntity = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: `Update ${prev.kind} dimension`,
           apply: (d) => {
@@ -1278,10 +1413,11 @@ export const useDocumentStore = create<DocumentStoreState>()(
 
     setBomOverride: (key, override) =>
       set((state) => {
-        const prev = state.doc.bomOverrides[key]
-          ? deepClone(state.doc.bomOverrides[key])
-          : undefined;
+        const hasPrev = Object.prototype.hasOwnProperty.call(state.doc.bomOverrides, key);
+        const prev = hasPrev ? deepClone(state.doc.bomOverrides[key]) : undefined;
         const next = override ? deepClone(override) : null;
+        if (!prev && !next) return;
+        if (prev && next && deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: next ? `Set BOM override (${key})` : `Clear BOM override (${key})`,
           apply: (d) => {
@@ -1306,14 +1442,32 @@ export const useDocumentStore = create<DocumentStoreState>()(
 
     addBalloon: (balloon) =>
       set((state) => {
+        const existingIdx = state.doc.balloons.findIndex((b) => b.id === balloon.id);
+        const prev =
+          existingIdx !== -1 ? deepClone(state.doc.balloons[existingIdx]) : undefined;
         const next = deepClone(balloon);
         const cmd: DocumentCommand = {
-          label: `Add balloon #${next.itemNumber}`,
+          label: prev ? `Replace balloon #${next.itemNumber}` : `Add balloon #${next.itemNumber}`,
           apply: (d) => {
-            d.balloons.push(deepClone(next));
+            const i = d.balloons.findIndex((b) => b.id === next.id);
+            if (i !== -1) {
+              d.balloons[i] = deepClone(next);
+            } else {
+              d.balloons.push(deepClone(next));
+            }
           },
           revert: (d) => {
-            d.balloons = d.balloons.filter((b) => b.id !== next.id);
+            if (prev) {
+              const i = d.balloons.findIndex((b) => b.id === prev.id);
+              if (i !== -1) {
+                d.balloons[i] = deepClone(prev);
+              } else {
+                const insertAt = Math.min(existingIdx, d.balloons.length);
+                d.balloons.splice(insertAt, 0, deepClone(prev));
+              }
+            } else {
+              d.balloons = d.balloons.filter((b) => b.id !== next.id);
+            }
           },
         };
         cmd.apply(state.doc);
@@ -1327,6 +1481,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (idx === -1) return;
         const prev = deepClone(state.doc.balloons[idx]);
         const next: BalloonCallout = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
         const cmd: DocumentCommand = {
           label: `Update balloon #${prev.itemNumber}`,
           apply: (d) => {
@@ -1368,15 +1523,22 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (updates.length === 0) return;
         const updateMap = new Map(updates.map((u) => [u.id, deepClone(u)]));
         const prevBalloons = deepClone(state.doc.balloons);
+        let changed = false;
         const nextBalloons = prevBalloons.map((b) => {
           const u = updateMap.get(b.id);
           if (!u) return b;
+          const nextQuantity = u.quantity !== undefined ? u.quantity : b.quantity;
+          if (u.itemNumber === b.itemNumber && nextQuantity === b.quantity) {
+            return b;
+          }
+          changed = true;
           return {
             ...b,
             itemNumber: u.itemNumber,
             ...(u.quantity !== undefined ? { quantity: u.quantity } : {}),
           };
         });
+        if (!changed) return;
         const cmd: DocumentCommand = {
           label: "Renumber balloons",
           apply: (d) => {

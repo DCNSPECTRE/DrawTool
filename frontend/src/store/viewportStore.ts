@@ -134,7 +134,13 @@ export const useViewportStore = create<ViewportState>((set) => ({
     });
   },
 
-  setCursorMm: (cursorMm, activeSnap) => set({ cursorMm, activeSnap }),
+  setCursorMm: (cursorMm, activeSnap) =>
+    set({
+      cursorMm: { x: cursorMm.x, y: cursorMm.y },
+      activeSnap: activeSnap
+        ? { ...activeSnap, pointMm: { x: activeSnap.pointMm.x, y: activeSnap.pointMm.y } }
+        : null,
+    }),
   setActiveTool: (activeTool) => set({ activeTool }),
   setWorkspaceMode: (workspaceMode) => set({ workspaceMode }),
   setActiveLayerId: (activeLayerId) => set({ activeLayerId }),
@@ -160,7 +166,7 @@ export const useViewportStore = create<ViewportState>((set) => ({
     }),
   setSelection: (selection) =>
     set({
-      selection,
+      selection: selection ? { ...selection } : null,
       selectedEntityId:
         selection?.kind === "xcaf" && typeof selection.id === "number" ? selection.id : null,
     }),
@@ -175,8 +181,17 @@ export const useViewportStore = create<ViewportState>((set) => ({
     set((s) => ({
       activeProjectionJobId: jobId,
       projectionProgress:
-        jobId === null ? null : progress !== undefined ? progress : s.projectionProgress,
+        jobId === null
+          ? null
+          : progress !== undefined
+            ? progress
+              ? { ...progress }
+              : null
+            : s.projectionProgress,
     })),
-  setProjectionProgress: (projectionProgress) => set({ projectionProgress }),
+  setProjectionProgress: (projectionProgress) =>
+    set({
+      projectionProgress: projectionProgress ? { ...projectionProgress } : null,
+    }),
   resetForTests: () => set(createInitialViewportState()),
 }));
