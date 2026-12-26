@@ -40,6 +40,7 @@ where
     let mut meta_json_path: Option<String> = None;
 
     let mut idx = 1;
+    let mut positional: Option<String> = None;
     while idx < items.len() {
         let arg = &items[idx];
         if let Some(target) = parse_edraw_uri(arg) {
@@ -55,10 +56,19 @@ where
             idx += 2;
             continue;
         }
+        if !arg.starts_with('-') && positional.is_none() {
+            let lower = arg.to_ascii_lowercase();
+            let supported = [
+                ".edraw", ".step", ".stp", ".iges", ".igs", ".gltf", ".glb", ".ifc",
+            ];
+            if supported.iter().any(|ext| lower.ends_with(ext)) {
+                positional = Some(arg.clone());
+            }
+        }
         idx += 1;
     }
 
-    file_path.map(|fp| LaunchTarget {
+    file_path.or(positional).map(|fp| LaunchTarget {
         file_path: fp,
         meta_json_path,
     })
@@ -92,5 +102,17 @@ mod tests {
             cli_target.meta_json_path.as_deref(),
             Some("/Users/dev/model.meta.json")
         );
+    }
+
+    #[test]
+    fn parses_positional_edraw_and_cad_args() {
+        let edraw = parse_cli_args(["DrawTool", "/tmp/site layout.edraw"]).unwrap();
+        assert_eq!(edraw.file_path, "/tmp/site layout.edraw");
+        assert_eq!(edraw.meta_json_path, None);
+
+        let step = parse_cli_args(["DrawTool", "--flag", "/tmp/part.STEP"]).unwrap();
+        assert_eq!(step.file_path, "/tmp/part.STEP");
+
+        assert!(parse_cli_args(["DrawTool", "/tmp/readme.txt"]).is_none());
     }
 }

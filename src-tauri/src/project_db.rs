@@ -90,9 +90,11 @@ impl ProjectDb {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        let conn = Connection::open(project_path)?;
+        let mut conn = Connection::open(project_path)?;
         Self::init_schema(&conn)?;
-        conn.execute(
+        let tx = conn.transaction()?;
+
+        tx.execute(
             "
             INSERT INTO project_meta (
                 id, project_name, units, source_model_path, source_sha256, cache_path, document_json, updated_at
@@ -113,6 +115,138 @@ impl ProjectDb {
                 document_json
             ],
         )?;
+
+        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(document_json) {
+            tx.execute("DELETE FROM layers", [])?;
+            if let Some(layers) = doc.get("layers").and_then(|v| v.as_object()) {
+                for (key, l) in layers {
+                    let id = l
+                        .get("id")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| key.parse::<i64>().ok())
+                        .unwrap_or(0);
+                    let name = l.get("name").and_then(|v| v.as_str()).unwrap_or("0");
+                    let visible = i64::from(l.get("visible").and_then(|v| v.as_bool()).unwrap_or(true));
+                    let frozen = i64::from(l.get("frozen").and_then(|v| v.as_bool()).unwrap_or(false));
+                    let locked = i64::from(l.get("locked").and_then(|v| v.as_bool()).unwrap_or(false));
+                    let color_override = l.get("colorOverrideRgba").and_then(|v| v.as_i64());
+                    let lineweight_mm = l.get("lineweightMm").and_then(|v| v.as_f64()).unwrap_or(0.25);
+                    let linetype = l.get("linetype").and_then(|v| v.as_str()).unwrap_or("Continuous");
+                    let plottable = i64::from(l.get("plottable").and_then(|v| v.as_bool()).unwrap_or(true));
+                    tx.execute(
+                        "INSERT INTO layers (id, name, visible, frozen, locked, color_override_rgba, lineweight_mm, linetype, plottable)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![id, name, visible, frozen, locked, color_override, lineweight_mm, linetype, plottable],
+                    )?;
+                }
+            }
+
+            tx.execute("DELETE FROM sheets", [])?;
+            if let Some(sheets) = doc.get("sheets").and_then(|v| v.as_array()) {
+                for s in sheets {
+                    let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("sheet-1");
+                    let sheet_number = s.get("number").and_then(|v| v.as_str()).unwrap_or("1/1");
+                    let name = s.get("name").and_then(|v| v.as_str()).unwrap_or("Sheet");
+                    let paper_standard = s.get("paperStandard").and_then(|v| v.as_str()).unwrap_or("ISO_A1");
+                    let width_mm = s.get("widthMm").and_then(|v| v.as_f64()).unwrap_or(841.0);
+                    let height_mm = s.get("heightMm").and_then(|v| v.as_f64()).unwrap_or(594.0);
+                    let title_block_json = s
+                        .get("titleBlock")
+                        .map(|tb| tb.to_string())
+                        .unwrap_or_else(|| "{}".to_string());
+                    tx.execute(
+                        "INSERT INTO sheets (id, sheet_number, name, paper_standard, width_mm, height_mm, title_block_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![id, sheet_number, name, paper_standard, width_mm, height_mm, title_block_json],
+                    )?;
+                }
+            }
+
+            tx.execute("DELETE FROM views", [])?;
+            if let Some(views) = doc.get("views").and_then(|v| v.as_array()) {
+                for v in views {
+                    let id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(1);
+                    let sheet_id = v.get("sheetId").and_then(|x| x.as_str()).unwrap_or("sheet-1");
+                    let view_type = v.get("kind").and_then(|x| x.as_str()).unwrap_or("orthographic");
+                    let projection_mode = v
+                        .get("projectionTier")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("FastPreview");
+                    let scale = v.get("scale").and_then(|x| x.as_f64()).unwrap_or(1.0);
+                    let matrix_json = v
+                        .get("viewMatrix")
+                        .map(|m| m.to_string())
+                        .unwrap_or_else(|| "[]".to_string());
+                    let z_cut_json = v
+                        .get("zCut")
+                        .map(|z| z.to_string())
+                        .unwrap_or_else(|| "{}".to_string());
+                    tx.execute(
+                        "INSERT INTO views (id, sheet_id, view_type, projection_mode, scale, matrix_json, z_cut_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![id, sheet_id, view_type, projection_mode, scale, matrix_json, z_cut_json],
+                    )?;
+                }
+            }
+
+            tx.execute("DELETE FROM annotations", [])?;
+            let default_sheet = doc
+                .get("activeSheetId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sheet-1");
+            let insert_group = |field: &str, kind: &str| -> Result<(), ProjectDbError> {
+                if let Some(items) = doc.get(field).and_then(|v| v.as_array()) {
+                    for (idx, item) in items.iter().enumerate() {
+                        let fallback_id = format!("{kind}-{idx}");
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&fallback_id);
+                        let sheet_id = item
+                            .get("sheetId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(default_sheet);
+                        let view_id = item.get("viewId").and_then(|v| v.as_i64());
+                        let payload_json = item.to_string();
+                        tx.execute(
+                            "INSERT INTO annotations (id, sheet_id, view_id, kind, payload_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![id, sheet_id, view_id, kind, payload_json],
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+            insert_group("dimensions", "dimension")?;
+            insert_group("sketchEntities", "sketch")?;
+            insert_group("hatches", "hatch")?;
+            insert_group("balloons", "balloon")?;
+            insert_group("bomTables", "bom_table")?;
+
+            tx.execute("DELETE FROM bom_overrides", [])?;
+            if let Some(overrides) = doc.get("bomOverrides").and_then(|v| v.as_object()) {
+                for (key, ov) in overrides {
+                    let node_path = ov
+                        .get("xcafNodePath")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(key);
+                    let part_number = ov.get("partNumber").and_then(|v| v.as_str());
+                    let description = ov.get("description").and_then(|v| v.as_str());
+                    let material = ov.get("material").and_then(|v| v.as_str());
+                    let custom_props_json = ov
+                        .get("customProperties")
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "{}".to_string());
+                    tx.execute(
+                        "INSERT INTO bom_overrides (xcaf_node_path, part_number, description, material, custom_props_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![node_path, part_number, description, material, custom_props_json],
+                    )?;
+                }
+            }
+        }
+
+        tx.commit()?;
         Ok(())
     }
 
@@ -156,6 +290,66 @@ mod tests {
         let loaded = ProjectDb::load_document_json(&tmp).unwrap();
         assert_eq!(loaded, sample);
 
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn edraw_sqlite_six_table_transactional_sync() {
+        let tmp = std::env::temp_dir().join("drawtool_test_six_tables.edraw");
+        let _ = std::fs::remove_file(&tmp);
+
+        let rich = serde_json::json!({
+            "schemaVersion": 1,
+            "projectName": "Plant East",
+            "units": "mm",
+            "activeSheetId": "sheet-1",
+            "layers": {
+                "0": { "id": 0, "name": "0", "visible": true, "frozen": false, "locked": false, "colorOverrideRgba": null, "lineweightMm": 0.25, "linetype": "Continuous", "plottable": true },
+                "1": { "id": 1, "name": "Hidden", "visible": true, "frozen": false, "locked": false, "colorOverrideRgba": 4286578688u32, "lineweightMm": 0.18, "linetype": "Hidden", "plottable": true }
+            },
+            "sheets": [
+                { "id": "sheet-1", "number": "S-101", "name": "Main", "paperStandard": "ISO_A1", "widthMm": 841.0, "heightMm": 594.0, "titleBlock": { "id": "tb1" } }
+            ],
+            "views": [
+                { "id": 1, "sheetId": "sheet-1", "kind": "orthographic", "projectionTier": "HlrPoly", "scale": 0.01, "viewMatrix": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], "zCut": { "enabled": false } }
+            ],
+            "dimensions": [
+                { "id": "dim-1", "viewId": 1, "sheetId": "sheet-1", "kind": "linear" }
+            ],
+            "sketchEntities": [
+                { "id": "sk-1", "kind": "line", "layerId": 0 }
+            ],
+            "hatches": [
+                { "id": "ht-1", "sheetId": "sheet-1", "layerId": 0, "pattern": "ANSI31" }
+            ],
+            "balloons": [
+                { "id": "bl-1", "viewId": 1, "sheetId": "sheet-1", "itemNumber": 1 }
+            ],
+            "bomTables": [
+                { "id": "bom-1", "sheetId": "sheet-1", "rows": [] }
+            ],
+            "bomOverrides": {
+                "Root/Col_1": { "xcafNodePath": "Root/Col_1", "partNumber": "PN-1", "description": "Col", "material": "Steel", "customProperties": { "Vendor": "Acme" } }
+            }
+        })
+        .to_string();
+
+        ProjectDb::save_document_json(&tmp, "Plant East", None, None, None, &rich).unwrap();
+
+        let conn = Connection::open(&tmp).unwrap();
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(count("project_meta"), 1);
+        assert_eq!(count("layers"), 2);
+        assert_eq!(count("sheets"), 1);
+        assert_eq!(count("views"), 1);
+        assert_eq!(count("annotations"), 5);
+        assert_eq!(count("bom_overrides"), 1);
+
+        let reloaded = ProjectDb::load_document_json(&tmp).unwrap();
+        assert_eq!(reloaded, rich);
         let _ = std::fs::remove_file(&tmp);
     }
 }
