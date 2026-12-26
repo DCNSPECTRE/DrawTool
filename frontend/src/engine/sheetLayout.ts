@@ -152,3 +152,40 @@ export function computeSheetLayout(
     marginMm,
   };
 }
+
+export interface SheetViewportTransformResult {
+  originMm: Point2DMm;
+  scale: number;
+  clipRectMm: [number, number, number, number];
+}
+
+export function computeSheetViewportTransform(
+  layout: SheetLayoutGeometry,
+  activeView?: Pick<DrawingView, "scale">,
+  modelBbox2d?: readonly [number, number, number, number]
+): SheetViewportTransformResult {
+  const vr = layout.viewportRect;
+  let originX = vr.x + vr.width * 0.5;
+  let originY = vr.y + vr.height * 0.5;
+  let scale = activeView?.scale && activeView.scale > 0 ? activeView.scale : 0.01;
+
+  if (modelBbox2d && modelBbox2d[2] > modelBbox2d[0] && modelBbox2d[3] > modelBbox2d[1]) {
+    const spanX = Math.max(modelBbox2d[2] - modelBbox2d[0], 1e-3);
+    const spanY = Math.max(modelBbox2d[3] - modelBbox2d[1], 1e-3);
+    const fitScale = Math.min((vr.width * 0.92) / spanX, (vr.height * 0.92) / spanY);
+    scale =
+      activeView && activeView.scale > 0 && activeView.scale <= fitScale * 1.05
+        ? activeView.scale
+        : fitScale;
+    const cx = 0.5 * (modelBbox2d[0] + modelBbox2d[2]);
+    const cy = 0.5 * (modelBbox2d[1] + modelBbox2d[3]);
+    originX = vr.x + vr.width * 0.5 - cx * scale;
+    originY = vr.y + vr.height * 0.5 - cy * scale;
+  }
+
+  return {
+    originMm: { x: originX, y: originY },
+    scale,
+    clipRectMm: [vr.x, vr.y, vr.x + vr.width, vr.y + vr.height],
+  };
+}

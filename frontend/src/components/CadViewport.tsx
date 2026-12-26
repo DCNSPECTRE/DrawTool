@@ -1,17 +1,110 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { VectorOverlayLayer } from "@/components/VectorOverlayLayer";
 import { geometryStore } from "@/engine/geometryStore";
+import { computeSheetLayout, computeSheetViewportTransform as computeSharedSheetVt } from "@/engine/sheetLayout";
 import { spatialIndex } from "@/engine/spatialIndex";
-import { WebGL2CadRenderer } from "@/engine/webgl2Renderer";
+import { WebGL2CadRenderer, type SheetViewportTransform } from "@/engine/webgl2Renderer";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
-import { ToolRegistry } from "@/types/tools";
+import { BalloonTool } from "@/tools/balloonTool";
+import { BreakViewTool, DetailViewTool, SectionViewTool } from "@/tools/derivedViewTools";
+import {
+  AngularDimensionTool,
+  BaselineDimensionTool,
+  DiameterDimensionTool,
+  LinearDimensionTool,
+  OrdinateDimensionTool,
+  RadialDimensionTool,
+} from "@/tools/dimensionTools";
+import {
+  SketchCircleTool,
+  SketchHatchTool,
+  SketchLineTool,
+  SketchPolylineTool,
+  SketchRectTool,
+} from "@/tools/sketchTools";
+import type { DrawingView, XcafTreeNode } from "@/types/cad";
+import { ToolRegistry, type ToolContext, type ToolPreviewAnnotation } from "@/types/tools";
 
 const toolRegistry = new ToolRegistry();
+toolRegistry.register(new SketchLineTool());
+toolRegistry.register(new SketchPolylineTool());
+toolRegistry.register(new SketchRectTool());
+toolRegistry.register(new SketchCircleTool());
+toolRegistry.register(new SketchHatchTool());
+toolRegistry.register(new LinearDimensionTool());
+toolRegistry.register(new BaselineDimensionTool());
+toolRegistry.register(new OrdinateDimensionTool());
+toolRegistry.register(new AngularDimensionTool());
+toolRegistry.register(new RadialDimensionTool());
+toolRegistry.register(new DiameterDimensionTool());
+toolRegistry.register(new BalloonTool());
+toolRegistry.register(new SectionViewTool());
+toolRegistry.register(new DetailViewTool());
+toolRegistry.register(new BreakViewTool());
 
-export function CadViewport() {
+function expandHiddenNodes(
+  nodes: readonly XcafTreeNode[],
+  hiddenNodeIds: readonly number[]
+): number[] {
+  if (hiddenNodeIds.length === 0) return [];
+  const hidden = new Set<number>(hiddenNodeIds);
+  const children = new Map<number, number[]>();
+  for (const n of nodes) {
+    if (n.parentId === null) continue;
+    const list = children.get(n.parentId);
+    if (list) list.push(n.nodeId);
+    else children.set(n.parentId, [n.nodeId]);
+  }
+  const stack = Array.from(hidden);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const kids = children.get(cur);
+    if (!kids) continue;
+    for (const k of kids) {
+      if (!hidden.has(k)) {
+        hidden.add(k);
+        stack.push(k);
+      }
+    }
+  }
+  return Array.from(hidden);
+}
+
+function computeSheetViewTransform(
+  viewTransformMode: boolean,
+  bbox: readonly [number, number, number, number]
+): SheetViewportTransform | null {
+  if (!viewTransformMode) return null;
+  const { doc } = useDocumentStore.getState();
+  const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
+  const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
+  if (!activeSheet) return null;
+  const layout = computeSheetLayout(activeSheet, doc, activeView);
+  return computeSharedSheetVt(layout, activeView, bbox);
+}
+
+export interface CadViewportProps {
+  onCreateDerivedView?: (view: Omit<DrawingView, "id">) => void;
+  onCancelProjection?: () => void;
+}
+
+export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<WebGL2CadRenderer | null>(null);
   const scheduleRenderRef = useRef<() => void>(() => {});
+  const onCreateDerivedViewRef = useRef(onCreateDerivedView);
+  onCreateDerivedViewRef.current = onCreateDerivedView;
+
+  const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
+  const [previewAnnotations, setPreviewAnnotations] = useState<ToolPreviewAnnotation[]>([]);
+  const [modelBbox2d, setModelBbox2d] = useState<[number, number, number, number] | undefined>(
+    undefined
+  );
+
+  const activeProjectionJobId = useViewportStore((s) => s.activeProjectionJobId);
+  const projectionProgress = useViewportStore((s) => s.projectionProgress);
+
   const snapRafRef = useRef<number>(0);
   const pendingPointerRef = useRef<{
     clientX: number;
@@ -29,6 +122,47 @@ export function CadViewport() {
     camY: number;
   }>({ active: false, startX: 0, startY: 0, camX: 0, camY: 0 });
 
+  const buildToolContext = (): ToolContext => {
+    const vp = useViewportStore.getState();
+    const docStore = useDocumentStore.getState();
+    const layers = docStore.doc.layers;
+    const enabled = new Set<number>(
+      Object.values(layers)
+        .filter((l) => l.visible && !l.frozen)
+        .map((l) => l.id)
+    );
+    const hiddenExpanded = new Set<number>(
+      expandHiddenNodes(docStore.doc.xcafNodes, docStore.doc.hiddenNodeIds)
+    );
+    const tolMm = 10 / Math.max(vp.pxPerMm, 1e-6);
+    return {
+      setMeasuredDistanceMm: (d: number | null) => vp.setMeasuredDistanceMm(d),
+      selectEntity: (id: number | null) => vp.setSelectedEntityId(id),
+      hitTestEntity: (pt) => {
+        const hit = spatialIndex.hitTest(pt, tolMm, enabled);
+        if (hit !== null && hiddenExpanded.has(hit)) return null;
+        return hit;
+      },
+      getActiveLayerId: () => useViewportStore.getState().activeLayerId,
+      getActiveViewId: () => useDocumentStore.getState().doc.activeViewId,
+      getActiveSheetId: () => useDocumentStore.getState().doc.activeSheetId,
+      getPxPerMm: () => useViewportStore.getState().pxPerMm,
+      setStatusMessage: (msg) => useViewportStore.getState().setStatusMessage(msg),
+      addSketchEntity: (entity) => useDocumentStore.getState().addSketchEntity(entity),
+      addHatchRegion: (hatch) => useDocumentStore.getState().addHatchRegion(hatch),
+      addDimension: (dim) => useDocumentStore.getState().addDimension(dim),
+      addBalloon: (bal) => useDocumentStore.getState().addBalloon(bal),
+      createDerivedView: (view) => {
+        if (onCreateDerivedViewRef.current) {
+          onCreateDerivedViewRef.current(view);
+          return useDocumentStore.getState().doc.activeViewId;
+        }
+        return useDocumentStore.getState().addView(view);
+      },
+      requestRender: () => scheduleRenderRef.current(),
+    };
+  };
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -39,6 +173,7 @@ export function CadViewport() {
     let renderRafId = 0;
     let rebuildTimer: number | null = null;
     let disposed = false;
+    let lastToolId = useViewportStore.getState().activeTool;
 
     const drawFrame = () => {
       renderRafId = 0;
@@ -49,6 +184,8 @@ export function CadViewport() {
       const snapshot = geometryStore.getSnapshot();
       const activeTool = toolRegistry.get(vp.activeTool);
       const overlaySegments = activeTool.getOverlaySegments?.() ?? [];
+      const isSheet = vp.workspaceMode === "sheet";
+      const hiddenExpanded = expandHiddenNodes(doc.xcafNodes, doc.hiddenNodeIds);
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const t0 = performance.now();
@@ -62,6 +199,11 @@ export function CadViewport() {
         viewportHeightPx: canvas.height,
         snapCandidate: vp.snapEnabled ? vp.activeSnap : null,
         overlaySegments,
+        hiddenNodeIds: hiddenExpanded,
+        highlightedNodeIds: vp.highlightedNodeIds,
+        selectedEntityId: vp.selectedEntityId,
+        backgroundColor: isSheet ? [0.96, 0.97, 0.985, 1.0] : [0.051, 0.067, 0.09, 1.0],
+        viewTransform: computeSheetViewTransform(isSheet, snapshot.bbox2d),
       });
       const elapsed = Math.max(performance.now() - t0, 1);
       const approxFps = Math.min(120, Math.max(1, Math.round(1000 / elapsed)));
@@ -84,7 +226,6 @@ export function CadViewport() {
       rebuildTimer = window.setTimeout(() => {
         rebuildTimer = null;
         if (disposed) return;
-        // Skip stale rebuilds if a newer geometry revision arrived
         if (geometryStore.getSnapshot().revision !== snap.revision) return;
         spatialIndex.rebuild(snap);
       }, 0);
@@ -92,25 +233,67 @@ export function CadViewport() {
 
     const syncGeometry = () => {
       const snap = geometryStore.getSnapshot();
+      setModelBbox2d([...snap.bbox2d] as [number, number, number, number]);
       useViewportStore.getState().setMetrics(snap.segmentCount, useViewportStore.getState().fps);
-      if (snap.segmentCount > 0) {
+      if (snap.segmentCount > 0 && useViewportStore.getState().workspaceMode === "model") {
         useViewportStore
           .getState()
           .fitBounds(snap.bbox2d, canvas.clientWidth, canvas.clientHeight);
       }
-      // Paint WebGL2 first frame before building the OSNAP spatial index
       scheduleRender();
       scheduleSpatialRebuild(snap);
     };
 
     const unsubGeo = geometryStore.subscribe(syncGeometry);
     const unsubDoc = useDocumentStore.subscribe((state, prev) => {
-      if (state.doc.layers !== prev.doc.layers) {
+      if (
+        state.doc.layers !== prev.doc.layers ||
+        state.doc.hiddenNodeIds !== prev.doc.hiddenNodeIds ||
+        state.doc.activeViewId !== prev.doc.activeViewId ||
+        state.doc.activeSheetId !== prev.doc.activeSheetId ||
+        state.doc.sheets !== prev.doc.sheets ||
+        state.doc.views !== prev.doc.views
+      ) {
         scheduleRender();
       }
     });
     const unsubVp = useViewportStore.subscribe((state, prev) => {
-      // Explicitly ignore fps, statusMessage, and segmentCount to avoid render loops
+      if (state.activeTool !== lastToolId) {
+        try {
+          toolRegistry.get(lastToolId).onDeactivate?.(buildToolContext());
+        } catch {
+          // ignore unregistered
+        }
+        lastToolId = state.activeTool;
+        try {
+          const tool = toolRegistry.get(lastToolId);
+          tool.onActivate?.(buildToolContext());
+          setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
+        } catch {
+          setPreviewAnnotations([]);
+        }
+      }
+
+      if (state.workspaceMode !== prev.workspaceMode) {
+        if (state.workspaceMode === "sheet") {
+          const doc = useDocumentStore.getState().doc;
+          const sheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
+          if (sheet) {
+            state.fitBounds(
+              [0, 0, sheet.widthMm, sheet.heightMm],
+              canvas.clientWidth,
+              canvas.clientHeight
+            );
+          }
+        } else {
+          const snap = geometryStore.getSnapshot();
+          if (snap.segmentCount > 0) {
+            state.fitBounds(snap.bbox2d, canvas.clientWidth, canvas.clientHeight);
+          }
+        }
+      }
+
+      // Explicitly ignore fps, statusMessage, and segmentCount to prevent render loops
       if (
         state.cameraCenterXMm !== prev.cameraCenterXMm ||
         state.cameraCenterYMm !== prev.cameraCenterYMm ||
@@ -119,16 +302,52 @@ export function CadViewport() {
         state.snapEnabled !== prev.snapEnabled ||
         state.activeTool !== prev.activeTool ||
         state.selectedEntityId !== prev.selectedEntityId ||
+        state.highlightedNodeIds !== prev.highlightedNodeIds ||
+        state.workspaceMode !== prev.workspaceMode ||
         state.measuredDistanceMm !== prev.measuredDistanceMm
       ) {
         scheduleRender();
       }
     });
 
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const vp = useViewportStore.getState();
+      const tool = toolRegistry.get(vp.activeTool);
+      const handled = tool.onKeyDown?.(
+        {
+          key: e.key,
+          shiftKey: e.shiftKey,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          altKey: e.altKey,
+        },
+        buildToolContext()
+      );
+      if (handled) {
+        e.preventDefault();
+        setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
+        scheduleRender();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
     const resize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
-      const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+      const cw = canvas.clientWidth;
+      const ch = canvas.clientHeight;
+      setViewportSize({ width: cw, height: ch });
+      const w = Math.max(1, Math.floor(cw * dpr));
+      const h = Math.max(1, Math.floor(ch * dpr));
       if (canvas.width !== w || canvas.height !== h) {
         canvas.width = w;
         canvas.height = h;
@@ -148,6 +367,7 @@ export function CadViewport() {
     return () => {
       disposed = true;
       scheduleRenderRef.current = () => {};
+      window.removeEventListener("keydown", onKeyDown);
       if (renderRafId !== 0) cancelAnimationFrame(renderRafId);
       if (snapRafRef.current !== 0) {
         cancelAnimationFrame(snapRafRef.current);
@@ -174,23 +394,6 @@ export function CadViewport() {
       y: vp.cameraCenterYMm + sy / vp.pxPerMm,
       localX: clientX - rect.left,
       localY: clientY - rect.top,
-    };
-  };
-
-  const buildToolContext = () => {
-    const vp = useViewportStore.getState();
-    const layers = useDocumentStore.getState().doc.layers;
-    const enabled = new Set<number>(
-      Object.values(layers)
-        .filter((l) => l.visible && !l.frozen)
-        .map((l) => l.id)
-    );
-    const tolMm = 10 / Math.max(vp.pxPerMm, 1e-6);
-    return {
-      setMeasuredDistanceMm: (d: number | null) => vp.setMeasuredDistanceMm(d),
-      selectEntity: (id: number | null) => vp.setSelectedEntityId(id),
-      hitTestEntity: (pt: { x: number; y: number }) =>
-        spatialIndex.hitTest(pt, tolMm, enabled),
     };
   };
 
@@ -224,6 +427,7 @@ export function CadViewport() {
       },
       buildToolContext()
     );
+    setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
     scheduleRenderRef.current();
   };
 
@@ -234,16 +438,21 @@ export function CadViewport() {
     if (!ev || !canvasRef.current || panDragRef.current.active) return;
 
     const vp = useViewportStore.getState();
+    const doc = useDocumentStore.getState().doc;
     const pt = screenToWorldMm(ev.clientX, ev.clientY);
-    const layers = useDocumentStore.getState().doc.layers;
     const enabled = new Set<number>(
-      Object.values(layers)
+      Object.values(doc.layers)
         .filter((l) => l.visible && !l.frozen)
         .map((l) => l.id)
     );
+    const hiddenEntityIds = new Set<number>(expandHiddenNodes(doc.xcafNodes, doc.hiddenNodeIds));
     const tolMm = 12 / Math.max(vp.pxPerMm, 1e-6);
     const snap = vp.snapEnabled
-      ? spatialIndex.findSnap({ x: pt.x, y: pt.y }, tolMm, enabled)
+      ? spatialIndex.findSnap({ x: pt.x, y: pt.y }, tolMm, enabled, {
+          hiddenEntityIds,
+          osnapModes: vp.osnapModes,
+          sketchEntities: doc.sketchEntities,
+        })
       : null;
     vp.setCursorMm(snap ? snap.pointMm : { x: pt.x, y: pt.y }, snap);
 
@@ -260,7 +469,9 @@ export function CadViewport() {
       },
       buildToolContext()
     );
-    if (vp.activeTool === "measure") {
+    if (vp.activeTool !== "select" && vp.activeTool !== "pan") {
+      const nextPreview = tool.getPreviewAnnotations?.() ?? [];
+      setPreviewAnnotations(nextPreview);
       scheduleRenderRef.current();
     }
   };
@@ -312,14 +523,40 @@ export function CadViewport() {
   };
 
   return (
-    <canvas
-      ref={canvasRef}
-      className="cad-canvas"
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onWheel={handleWheel}
-      onContextMenu={(e) => e.preventDefault()}
-    />
+    <div className="viewport-stage">
+      <canvas
+        ref={canvasRef}
+        className="cad-canvas"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onWheel={handleWheel}
+        onContextMenu={(e) => e.preventDefault()}
+      />
+      <VectorOverlayLayer
+        widthPx={viewportSize.width}
+        heightPx={viewportSize.height}
+        previewAnnotations={previewAnnotations}
+        modelBbox2d={modelBbox2d}
+      />
+      {activeProjectionJobId !== null && (
+        <div className="progress-overlay">
+          <div className="progress-bar-track">
+            <div
+              className="progress-bar-fill"
+              style={{ width: `${Math.max(4, Math.min(100, projectionProgress?.percent ?? 10))}%` }}
+            />
+          </div>
+          <span className="progress-label">
+            {projectionProgress?.message || "Projecting view…"}
+          </span>
+          {onCancelProjection && (
+            <button className="btn danger btn-mini" onClick={onCancelProjection}>
+              Cancel
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }

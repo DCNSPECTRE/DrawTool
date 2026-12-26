@@ -4,6 +4,7 @@
 #include <Bnd_Box.hxx>
 #include <BRepBndLib.hxx>
 #include <Interface_Static.hxx>
+#include <Standard_Failure.hxx>
 #include <STEPCAFControl_Reader.hxx>
 #include <TCollection_AsciiString.hxx>
 #include <TCollection_ExtendedString.hxx>

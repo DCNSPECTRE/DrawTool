@@ -18,7 +18,7 @@ import type {
 import { buildBreakLinesGeometry, buildDetailCalloutGeometry, buildSectionCalloutGeometry } from "./derivedViewGeometry";
 import { buildDimensionGeometry } from "./dimensionGeometry";
 import { generateHatchLines } from "./hatchGeometry";
-import { computeSheetLayout } from "./sheetLayout";
+import { computeSheetLayout, computeSheetViewportTransform } from "./sheetLayout";
 
 export interface BuildExportOverlayOptions {
   mode?: "sheet" | "model";
@@ -131,28 +131,15 @@ export function buildExportOverlayPayload(
     };
 
     const vr = layout.viewportRect;
-    const bbox = options?.modelBbox2d;
-    if (bbox && bbox[2] > bbox[0] && bbox[3] > bbox[1]) {
-      const spanX = Math.max(bbox[2] - bbox[0], 1e-3);
-      const spanY = Math.max(bbox[3] - bbox[1], 1e-3);
-      const fitScale = Math.min((vr.width * 0.92) / spanX, (vr.height * 0.92) / spanY);
-      scale = activeView && activeView.scale > 0 && activeView.scale <= fitScale * 1.05
-        ? activeView.scale
-        : fitScale;
-      const cx = 0.5 * (bbox[0] + bbox[2]);
-      const cy = 0.5 * (bbox[1] + bbox[3]);
-      originX = vr.x + vr.width * 0.5 - cx * scale;
-      originY = vr.y + vr.height * 0.5 - cy * scale;
-    } else {
-      scale = activeView?.scale && activeView.scale > 0 ? activeView.scale : 0.01;
-      originX = vr.x + vr.width * 0.5;
-      originY = vr.y + vr.height * 0.5;
-    }
+    const vt = computeSheetViewportTransform(layout, activeView, options?.modelBbox2d);
+    originX = vt.originMm.x;
+    originY = vt.originMm.y;
+    scale = vt.scale;
 
     viewTransform = {
       originMm: [originX, originY],
       scale,
-      clipRectMm: [vr.x, vr.y, vr.x + vr.width, vr.y + vr.height],
+      clipRectMm: vt.clipRectMm,
     };
 
     const sheetLayerId = 0;

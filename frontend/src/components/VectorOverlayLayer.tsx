@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { buildBreakLinesGeometry, buildDetailCalloutGeometry, buildSectionCalloutGeometry } from "@/engine/derivedViewGeometry";
 import { buildDimensionGeometry } from "@/engine/dimensionGeometry";
 import { generateHatchLines } from "@/engine/hatchGeometry";
-import { computeSheetLayout } from "@/engine/sheetLayout";
+import { computeSheetLayout, computeSheetViewportTransform } from "@/engine/sheetLayout";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import type { LinetypeId, Point2DMm } from "@/types/cad";
@@ -59,13 +59,24 @@ export function VectorOverlayLayer({
 
   const toSx = (xMm: number) => (xMm - cameraCenterXMm) * pxPerMm + widthPx * 0.5;
   const toSy = (yMm: number) => heightPx * 0.5 - (yMm - cameraCenterYMm) * pxPerMm;
-  const ptsStr = (pts: readonly Point2DMm[]) =>
-    pts.map((p) => `${toSx(p.x).toFixed(1)},${toSy(p.y).toFixed(1)}`).join(" ");
 
   const sheetLayout = useMemo(() => {
     if (!isSheet || !activeSheet) return null;
     return computeSheetLayout(activeSheet, doc, activeView);
   }, [isSheet, activeSheet, doc, activeView]);
+
+  const sheetVt = useMemo(() => {
+    if (!isSheet || !sheetLayout) return null;
+    return computeSheetViewportTransform(sheetLayout, activeView, modelBbox2d);
+  }, [isSheet, sheetLayout, activeView, modelBbox2d]);
+
+  const toModelSx = (xMm: number) =>
+    sheetVt ? toSx(sheetVt.originMm.x + xMm * sheetVt.scale) : toSx(xMm);
+  const toModelSy = (yMm: number) =>
+    sheetVt ? toSy(sheetVt.originMm.y + yMm * sheetVt.scale) : toSy(yMm);
+  const modelPxPerMm = sheetVt ? pxPerMm * sheetVt.scale : pxPerMm;
+  const modelPtsStr = (pts: readonly Point2DMm[]) =>
+    pts.map((p) => `${toModelSx(p.x).toFixed(1)},${toModelSy(p.y).toFixed(1)}`).join(" ");
 
   const cutLoopHatches = useMemo(() => {
     if (!activeView?.cutLoops || activeView.cutLoops.length === 0) return [];
@@ -95,6 +106,18 @@ export function VectorOverlayLayer({
       height={heightPx}
       viewBox={`0 0 ${widthPx} ${heightPx}`}
     >
+      {isSheet && sheetLayout && (
+        <defs>
+          <clipPath id="sheet-viewport-clip">
+            <rect
+              x={toSx(sheetLayout.viewportRect.x)}
+              y={toSy(sheetLayout.viewportRect.y + sheetLayout.viewportRect.height)}
+              width={Math.max(0, sheetLayout.viewportRect.width * pxPerMm)}
+              height={Math.max(0, sheetLayout.viewportRect.height * pxPerMm)}
+            />
+          </clipPath>
+        </defs>
+      )}
       {/* Sheet Paper Border, Zone Grid, Viewport Frame & Parametric Title Block */}
       {isSheet && sheetLayout && (
         <g className="sheet-frame-group" pointerEvents="none">
@@ -103,7 +126,7 @@ export function VectorOverlayLayer({
             y={toSy(sheetLayout.outerRect.y + sheetLayout.outerRect.height)}
             width={sheetLayout.outerRect.width * pxPerMm}
             height={sheetLayout.outerRect.height * pxPerMm}
-            fill="rgba(255,255,255,0.96)"
+            fill="none"
             stroke="#334155"
             strokeWidth={1.5}
           />
@@ -293,11 +316,13 @@ export function VectorOverlayLayer({
             );
           })}
 
+      {/* Model-Space Annotations (aligned & clipped to sheet viewport in Sheet mode) */}
+      <g clipPath={isSheet && sheetLayout ? "url(#sheet-viewport-clip)" : undefined}>
       {/* Section Cut-Fill Loops */}
       {cutLoopHatches.map((cl, i) => (
         <g key={`cut-${i}`} pointerEvents="none">
           <polygon
-            points={ptsStr(cl.boundary)}
+            points={modelPtsStr(cl.boundary)}
             fill={cl.isSolid ? rgbaToCss(cl.rgba, 0.35) : rgbaToCss(cl.rgba, 0.12)}
             stroke={rgbaToCss(cl.rgba, 0.85)}
             strokeWidth={1.6}
@@ -305,10 +330,10 @@ export function VectorOverlayLayer({
           {cl.lines.map((seg, li) => (
             <line
               key={`cl-${li}`}
-              x1={toSx(seg.p0.x)}
-              y1={toSy(seg.p0.y)}
-              x2={toSx(seg.p1.x)}
-              y2={toSy(seg.p1.y)}
+              x1={toModelSx(seg.p0.x)}
+              y1={toModelSy(seg.p0.y)}
+              x2={toModelSx(seg.p1.x)}
+              y2={toModelSy(seg.p1.y)}
               stroke={rgbaToCss(cl.rgba, 0.65)}
               strokeWidth={1}
             />
@@ -334,7 +359,7 @@ export function VectorOverlayLayer({
             }}
           >
             <polygon
-              points={ptsStr(h.boundary)}
+              points={modelPtsStr(h.boundary)}
               fill={h.pattern === "SOLID" ? rgbaToCss(h.rgba, 0.35) : "rgba(148,163,184,0.06)"}
               stroke={col}
               strokeWidth={isSel ? 2 : 1}
@@ -342,10 +367,10 @@ export function VectorOverlayLayer({
             {lines.map((seg, li) => (
               <line
                 key={li}
-                x1={toSx(seg.p0.x)}
-                y1={toSy(seg.p0.y)}
-                x2={toSx(seg.p1.x)}
-                y2={toSy(seg.p1.y)}
+                x1={toModelSx(seg.p0.x)}
+                y1={toModelSy(seg.p0.y)}
+                x2={toModelSx(seg.p1.x)}
+                y2={toModelSy(seg.p1.y)}
                 stroke={col}
                 strokeWidth={0.9}
               />
@@ -376,10 +401,10 @@ export function VectorOverlayLayer({
           return (
             <line
               key={sk.id}
-              x1={toSx(sk.p0.x)}
-              y1={toSy(sk.p0.y)}
-              x2={toSx(sk.p1.x)}
-              y2={toSy(sk.p1.y)}
+              x1={toModelSx(sk.p0.x)}
+              y1={toModelSy(sk.p0.y)}
+              x2={toModelSx(sk.p1.x)}
+              y2={toModelSy(sk.p1.y)}
               stroke={stroke}
               strokeWidth={sw}
               strokeDasharray={dash}
@@ -394,10 +419,10 @@ export function VectorOverlayLayer({
           return (
             <rect
               key={sk.id}
-              x={toSx(rx)}
-              y={toSy(ryMax)}
-              width={Math.abs(sk.p1.x - sk.p0.x) * pxPerMm}
-              height={Math.abs(sk.p1.y - sk.p0.y) * pxPerMm}
+              x={toModelSx(rx)}
+              y={toModelSy(ryMax)}
+              width={Math.abs(sk.p1.x - sk.p0.x) * modelPxPerMm}
+              height={Math.abs(sk.p1.y - sk.p0.y) * modelPxPerMm}
               fill="none"
               stroke={stroke}
               strokeWidth={sw}
@@ -412,7 +437,7 @@ export function VectorOverlayLayer({
           return (
             <Tag
               key={sk.id}
-              points={ptsStr(sk.points)}
+              points={modelPtsStr(sk.points)}
               fill="none"
               stroke={stroke}
               strokeWidth={sw}
@@ -426,9 +451,9 @@ export function VectorOverlayLayer({
           return (
             <circle
               key={sk.id}
-              cx={toSx(sk.center.x)}
-              cy={toSy(sk.center.y)}
-              r={Math.max(1, sk.radiusMm * pxPerMm)}
+              cx={toModelSx(sk.center.x)}
+              cy={toModelSy(sk.center.y)}
+              r={Math.max(1, sk.radiusMm * modelPxPerMm)}
               fill="none"
               stroke={stroke}
               strokeWidth={sw}
@@ -439,11 +464,11 @@ export function VectorOverlayLayer({
           );
         }
         if (sk.kind === "arc") {
-          const sx = toSx(sk.center.x + sk.radiusMm * Math.cos(sk.startAngleRad));
-          const sy = toSy(sk.center.y + sk.radiusMm * Math.sin(sk.startAngleRad));
-          const ex = toSx(sk.center.x + sk.radiusMm * Math.cos(sk.endAngleRad));
-          const ey = toSy(sk.center.y + sk.radiusMm * Math.sin(sk.endAngleRad));
-          const rPx = Math.max(1, sk.radiusMm * pxPerMm);
+          const sx = toModelSx(sk.center.x + sk.radiusMm * Math.cos(sk.startAngleRad));
+          const sy = toModelSy(sk.center.y + sk.radiusMm * Math.sin(sk.startAngleRad));
+          const ex = toModelSx(sk.center.x + sk.radiusMm * Math.cos(sk.endAngleRad));
+          const ey = toModelSy(sk.center.y + sk.radiusMm * Math.sin(sk.endAngleRad));
+          const rPx = Math.max(1, sk.radiusMm * modelPxPerMm);
           const sweep = sk.endAngleRad - sk.startAngleRad;
           const largeArc = Math.abs(sweep) > Math.PI ? 1 : 0;
           return (
@@ -463,7 +488,7 @@ export function VectorOverlayLayer({
           return (
             <polyline
               key={sk.id}
-              points={ptsStr(sk.controlPoints)}
+              points={modelPtsStr(sk.controlPoints)}
               fill="none"
               stroke={stroke}
               strokeWidth={sw}
@@ -496,23 +521,23 @@ export function VectorOverlayLayer({
             {prim.lines.map((l, i) => (
               <line
                 key={`dl-${i}`}
-                x1={toSx(l.p0.x)}
-                y1={toSy(l.p0.y)}
-                x2={toSx(l.p1.x)}
-                y2={toSy(l.p1.y)}
+                x1={toModelSx(l.p0.x)}
+                y1={toModelSy(l.p0.y)}
+                x2={toModelSx(l.p1.x)}
+                y2={toModelSy(l.p1.y)}
                 stroke={color}
                 strokeWidth={isSel ? 1.8 : 1.1}
                 strokeDasharray={l.dashed ? "5,3" : undefined}
               />
             ))}
             {prim.arcs.map((a, i) => {
-              const rPx = Math.max(1, a.radiusMm * pxPerMm);
+              const rPx = Math.max(1, a.radiusMm * modelPxPerMm);
               const sRad = (a.startDeg * Math.PI) / 180;
               const eRad = (a.endDeg * Math.PI) / 180;
-              const sx = toSx(a.center.x + a.radiusMm * Math.cos(sRad));
-              const sy = toSy(a.center.y + a.radiusMm * Math.sin(sRad));
-              const ex = toSx(a.center.x + a.radiusMm * Math.cos(eRad));
-              const ey = toSy(a.center.y + a.radiusMm * Math.sin(eRad));
+              const sx = toModelSx(a.center.x + a.radiusMm * Math.cos(sRad));
+              const sy = toModelSy(a.center.y + a.radiusMm * Math.sin(sRad));
+              const ex = toModelSx(a.center.x + a.radiusMm * Math.cos(eRad));
+              const ey = toModelSy(a.center.y + a.radiusMm * Math.sin(eRad));
               const delta = a.endDeg - a.startDeg;
               return (
                 <path
@@ -525,18 +550,18 @@ export function VectorOverlayLayer({
               );
             })}
             {prim.polygons.map((pg, i) => (
-              <polygon key={`dp-${i}`} points={ptsStr(pg)} fill={color} stroke="none" />
+              <polygon key={`dp-${i}`} points={modelPtsStr(pg)} fill={color} stroke="none" />
             ))}
             <text
-              x={toSx(prim.text.x)}
-              y={toSy(prim.text.y)}
+              x={toModelSx(prim.text.x)}
+              y={toModelSy(prim.text.y)}
               fill={color}
-              fontSize={Math.max(10, Math.min(18, prim.text.heightMm * pxPerMm))}
+              fontSize={Math.max(10, Math.min(18, prim.text.heightMm * modelPxPerMm))}
               textAnchor={prim.text.align === "center" ? "middle" : prim.text.align === "right" ? "end" : "start"}
               fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
               transform={
                 Math.abs(prim.text.rotationDeg) > 0.1
-                  ? `rotate(${-prim.text.rotationDeg} ${toSx(prim.text.x)} ${toSy(prim.text.y)})`
+                  ? `rotate(${-prim.text.rotationDeg} ${toModelSx(prim.text.x)} ${toModelSy(prim.text.y)})`
                   : undefined
               }
             >
@@ -550,8 +575,8 @@ export function VectorOverlayLayer({
       {doc.balloons.map((b) => {
         const isSel = selection?.kind === "balloon" && selection.id === b.id;
         const color = isSel ? accentStroke : isSheet ? "#0f172a" : "#facc15";
-        const bx = toSx(b.bubbleCenterMm.x);
-        const by = toSy(b.bubbleCenterMm.y);
+        const bx = toModelSx(b.bubbleCenterMm.x);
+        const by = toModelSy(b.bubbleCenterMm.y);
         const r = 11;
         return (
           <g
@@ -564,14 +589,14 @@ export function VectorOverlayLayer({
             }}
           >
             <line
-              x1={toSx(b.leaderTargetMm.x)}
-              y1={toSy(b.leaderTargetMm.y)}
+              x1={toModelSx(b.leaderTargetMm.x)}
+              y1={toModelSy(b.leaderTargetMm.y)}
               x2={bx}
               y2={by}
               stroke={color}
               strokeWidth={1.3}
             />
-            <circle cx={toSx(b.leaderTargetMm.x)} cy={toSy(b.leaderTargetMm.y)} r={3} fill={color} />
+            <circle cx={toModelSx(b.leaderTargetMm.x)} cy={toModelSy(b.leaderTargetMm.y)} r={3} fill={color} />
             {b.shape === "triangle" ? (
               <polygon
                 points={`${bx},${by - r * 1.2} ${bx - r * 1.1},${by + r * 0.85} ${bx + r * 1.1},${by + r * 0.85}`}
@@ -642,23 +667,23 @@ export function VectorOverlayLayer({
                 {g.lines.map((l, i) => (
                   <line
                     key={i}
-                    x1={toSx(l.p0.x)}
-                    y1={toSy(l.p0.y)}
-                    x2={toSx(l.p1.x)}
-                    y2={toSy(l.p1.y)}
+                    x1={toModelSx(l.p0.x)}
+                    y1={toModelSy(l.p0.y)}
+                    x2={toModelSx(l.p1.x)}
+                    y2={toModelSy(l.p1.y)}
                     stroke="#f97316"
                     strokeWidth={l.thick ? 3 : 1.4}
                     strokeDasharray={l.dashed ? "10,5,3,5" : undefined}
                   />
                 ))}
                 {g.arrows.map((pg, i) => (
-                  <polygon key={i} points={ptsStr(pg)} fill="#f97316" />
+                  <polygon key={i} points={modelPtsStr(pg)} fill="#f97316" />
                 ))}
                 {g.labels.map((lb, i) => (
                   <text
                     key={i}
-                    x={toSx(lb.x)}
-                    y={toSy(lb.y)}
+                    x={toModelSx(lb.x)}
+                    y={toModelSy(lb.y)}
                     fill="#f97316"
                     fontSize={12}
                     fontWeight={700}
@@ -675,23 +700,23 @@ export function VectorOverlayLayer({
             return (
               <g key={`det-call-${cv.id}`} pointerEvents="none">
                 <circle
-                  cx={toSx(d.center.x)}
-                  cy={toSy(d.center.y)}
-                  r={Math.max(4, d.radiusMm * pxPerMm)}
+                  cx={toModelSx(d.center.x)}
+                  cy={toModelSy(d.center.y)}
+                  r={Math.max(4, d.radiusMm * modelPxPerMm)}
                   fill="none"
                   stroke="#a855f7"
                   strokeWidth={1.6}
                   strokeDasharray="6,4"
                 />
                 <line
-                  x1={toSx(d.leaderLine.p0.x)}
-                  y1={toSy(d.leaderLine.p0.y)}
-                  x2={toSx(d.leaderLine.p1.x)}
-                  y2={toSy(d.leaderLine.p1.y)}
+                  x1={toModelSx(d.leaderLine.p0.x)}
+                  y1={toModelSy(d.leaderLine.p0.y)}
+                  x2={toModelSx(d.leaderLine.p1.x)}
+                  y2={toModelSy(d.leaderLine.p1.y)}
                   stroke="#a855f7"
                   strokeWidth={1.3}
                 />
-                <text x={toSx(d.label.x)} y={toSy(d.label.y)} fill="#a855f7" fontSize={11} fontWeight={700}>
+                <text x={toModelSx(d.label.x)} y={toModelSy(d.label.y)} fill="#a855f7" fontSize={11} fontWeight={700}>
                   {d.label.text}
                 </text>
               </g>
@@ -711,7 +736,7 @@ export function VectorOverlayLayer({
           ).polylines.map((pl, i) => (
             <polyline
               key={`brk-${i}`}
-              points={ptsStr(pl)}
+              points={modelPtsStr(pl)}
               fill="none"
               stroke="#eab308"
               strokeWidth={1.6}
@@ -727,9 +752,9 @@ export function VectorOverlayLayer({
           return (
             <circle
               key={`pa-${i}`}
-              cx={toSx(pa.center.x)}
-              cy={toSy(pa.center.y)}
-              r={Math.max(1, pa.radiusMm * pxPerMm)}
+              cx={toModelSx(pa.center.x)}
+              cy={toModelSy(pa.center.y)}
+              r={Math.max(1, pa.radiusMm * modelPxPerMm)}
               fill="none"
               stroke={stroke}
               strokeWidth={1.5}
@@ -743,7 +768,7 @@ export function VectorOverlayLayer({
           return (
             <Tag
               key={`pa-${i}`}
-              points={ptsStr(pa.points)}
+              points={modelPtsStr(pa.points)}
               fill={pa.fillRgba ? rgbaToCss(pa.fillRgba) : "none"}
               stroke={stroke}
               strokeWidth={1.5}
@@ -756,8 +781,8 @@ export function VectorOverlayLayer({
           return (
             <text
               key={`pa-${i}`}
-              x={toSx(pa.positionMm.x)}
-              y={toSy(pa.positionMm.y)}
+              x={toModelSx(pa.positionMm.x)}
+              y={toModelSy(pa.positionMm.y)}
               fill={stroke}
               fontSize={12}
               pointerEvents="none"
@@ -768,6 +793,7 @@ export function VectorOverlayLayer({
         }
         return null;
       })}
+      </g>
     </svg>
   );
 }

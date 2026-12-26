@@ -1,8 +1,17 @@
+import { getViewPresetMatrix } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import type { BalloonShape, HatchRegion, ProjectionTier, StandardViewOrientation } from "@/types/cad";
 
-export function PropertyInspector() {
+export interface PropertyInspectorProps {
+  onChangeOrientation?: (orientation: StandardViewOrientation) => void;
+  onChangeTier?: (tier: ProjectionTier) => void;
+}
+
+export function PropertyInspector({
+  onChangeOrientation,
+  onChangeTier,
+}: PropertyInspectorProps = {}) {
   const doc = useDocumentStore((s) => s.doc);
   const updateDimension = useDocumentStore((s) => s.updateDimension);
   const deleteDimension = useDocumentStore((s) => s.deleteDimension);
@@ -13,6 +22,8 @@ export function PropertyInspector() {
   const updateBalloon = useDocumentStore((s) => s.updateBalloon);
   const deleteBalloon = useDocumentStore((s) => s.deleteBalloon);
   const updateView = useDocumentStore((s) => s.updateView);
+  const setViewOrientation = useDocumentStore((s) => s.setViewOrientation);
+  const setViewProjectionTier = useDocumentStore((s) => s.setViewProjectionTier);
   const toggleNodesVisibility = useDocumentStore((s) => s.toggleNodesVisibility);
   const isolateNodes = useDocumentStore((s) => s.isolateNodes);
 
@@ -312,11 +323,14 @@ export function PropertyInspector() {
           Orient
           <select
             value={activeView.orientation ?? "top"}
-            onChange={(e) =>
-              updateView(activeView.id, {
-                orientation: e.target.value as StandardViewOrientation,
-              })
-            }
+            onChange={(e) => {
+              const orientation = e.target.value as StandardViewOrientation;
+              if (onChangeOrientation) {
+                onChangeOrientation(orientation);
+              } else {
+                setViewOrientation(activeView.id, orientation, getViewPresetMatrix(orientation));
+              }
+            }}
           >
             {(["top", "front", "back", "left", "right", "isometric"] as const).map((o) => (
               <option key={o} value={o}>{o}</option>
@@ -327,9 +341,14 @@ export function PropertyInspector() {
           Tier
           <select
             value={activeView.projectionTier}
-            onChange={(e) =>
-              updateView(activeView.id, { projectionTier: e.target.value as ProjectionTier })
-            }
+            onChange={(e) => {
+              const tier = e.target.value as ProjectionTier;
+              if (onChangeTier) {
+                onChangeTier(tier);
+              } else {
+                setViewProjectionTier(activeView.id, tier);
+              }
+            }}
           >
             <option value="FastPreview">FastPreview</option>
             <option value="HlrPoly">HlrPoly</option>
