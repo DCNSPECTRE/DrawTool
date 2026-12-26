@@ -1,7 +1,18 @@
-import type { Point2DMm } from "@/types/cad";
+import type { Point2DMm, SketchEntity } from "@/types/cad";
 import type { GeometryStoreSnapshot } from "./geometryStore";
 
-export type SnapKind = "endpoint" | "midpoint" | "nearest";
+export type SnapKind = "endpoint" | "midpoint" | "nearest" | "center";
+
+export interface SnapQueryOptions {
+  hiddenEntityIds?: ReadonlySet<number>;
+  osnapModes?: Partial<{
+    endpoint: boolean;
+    midpoint: boolean;
+    nearest: boolean;
+    center: boolean;
+  }>;
+  sketchEntities?: readonly SketchEntity[];
+}
 
 export interface SpatialSegmentItem {
   minX: number;
@@ -232,9 +243,100 @@ export class SpatialIndex {
   findSnap(
     cursorMm: Point2DMm,
     toleranceMm: number,
-    enabledLayerIds?: Set<number>
+    enabledLayerIds?: Set<number>,
+    options?: SnapQueryOptions
   ): SnapCandidate | null {
-    if (this.count === 0) return null;
+    const hiddenEntityIds = options?.hiddenEntityIds;
+    const snapEndpoint = options?.osnapModes?.endpoint ?? true;
+    const snapMidpoint = options?.osnapModes?.midpoint ?? true;
+    const snapNearest = options?.osnapModes?.nearest ?? true;
+    const snapCenter = options?.osnapModes?.center ?? true;
+    const sketchEntities = options?.sketchEntities;
+
+    let best: SnapCandidate | null = null;
+    // Standard CAD OSNAP tier precedence within tolerance:
+    // tier 0 = endpoint/center, tier 1 = midpoint, tier 2 = nearest
+    let bestTier = 99;
+    let bestDist = Infinity;
+
+    const consider = (
+      tier: number,
+      kind: SnapKind,
+      x: number,
+      y: number,
+      dist: number,
+      segIdx: number,
+      entityId: number
+    ) => {
+      if (dist > toleranceMm) return;
+      if (tier < bestTier || (tier === bestTier && dist < bestDist)) {
+        bestTier = tier;
+        bestDist = dist;
+        best = {
+          kind,
+          pointMm: { x, y },
+          segmentIndex: segIdx,
+          entityId,
+          distanceMm: dist,
+        };
+      }
+    };
+
+    if (sketchEntities && sketchEntities.length > 0) {
+      const checkSketchSeg = (x0: number, y0: number, x1: number, y1: number) => {
+        if (snapEndpoint) {
+          consider(0, "endpoint", x0, y0, Math.hypot(cursorMm.x - x0, cursorMm.y - y0), -1, -1);
+          consider(0, "endpoint", x1, y1, Math.hypot(cursorMm.x - x1, cursorMm.y - y1), -1, -1);
+        }
+        if (snapMidpoint) {
+          const mx = 0.5 * (x0 + x1);
+          const my = 0.5 * (y0 + y1);
+          consider(1, "midpoint", mx, my, Math.hypot(cursorMm.x - mx, cursorMm.y - my), -1, -1);
+        }
+        if (snapNearest) {
+          const nearest = distSqPointToSegment(cursorMm.x, cursorMm.y, x0, y0, x1, y1);
+          consider(2, "nearest", nearest.nx, nearest.ny, Math.sqrt(nearest.distSq), -1, -1);
+        }
+      };
+
+      for (const sk of sketchEntities) {
+        if (enabledLayerIds && !enabledLayerIds.has(sk.layerId)) continue;
+        if (sk.kind === "line") {
+          checkSketchSeg(sk.p0.x, sk.p0.y, sk.p1.x, sk.p1.y);
+        } else if (sk.kind === "rectangle") {
+          checkSketchSeg(sk.p0.x, sk.p0.y, sk.p1.x, sk.p0.y);
+          checkSketchSeg(sk.p1.x, sk.p0.y, sk.p1.x, sk.p1.y);
+          checkSketchSeg(sk.p1.x, sk.p1.y, sk.p0.x, sk.p1.y);
+          checkSketchSeg(sk.p0.x, sk.p1.y, sk.p0.x, sk.p0.y);
+        } else if (sk.kind === "polyline") {
+          for (let i = 0; i + 1 < sk.points.length; i++) {
+            const a = sk.points[i];
+            const b = sk.points[i + 1];
+            checkSketchSeg(a.x, a.y, b.x, b.y);
+          }
+          if (sk.closed && sk.points.length >= 3) {
+            const a = sk.points[sk.points.length - 1];
+            const b = sk.points[0];
+            checkSketchSeg(a.x, a.y, b.x, b.y);
+          }
+        } else if (sk.kind === "circle" || sk.kind === "arc") {
+          const dCenter = Math.hypot(cursorMm.x - sk.center.x, cursorMm.y - sk.center.y);
+          if (snapCenter) {
+            consider(0, "center", sk.center.x, sk.center.y, dCenter, -1, -1);
+          }
+          if (snapNearest && dCenter > 1e-6) {
+            const rimDist = Math.abs(dCenter - sk.radiusMm);
+            if (rimDist <= toleranceMm) {
+              const rx = sk.center.x + ((cursorMm.x - sk.center.x) / dCenter) * sk.radiusMm;
+              const ry = sk.center.y + ((cursorMm.y - sk.center.y) / dCenter) * sk.radiusMm;
+              consider(2, "nearest", rx, ry, rimDist, -1, -1);
+            }
+          }
+        }
+      }
+    }
+
+    if (this.count === 0) return best;
 
     const qMinX = cursorMm.x - toleranceMm;
     const qMaxX = cursorMm.x + toleranceMm;
@@ -248,7 +350,7 @@ export class SpatialIndex {
       qMaxY < this.minY ||
       qMinY > this.maxY
     ) {
-      return null;
+      return best;
     }
 
     this.stampId = (this.stampId + 1) >>> 0;
@@ -260,39 +362,15 @@ export class SpatialIndex {
     const useBudget = this.count > HIGH_ZOOM_BUDGET_THRESHOLD;
     let tested = 0;
 
-    let best: SnapCandidate | null = null;
-    // Standard CAD OSNAP tier precedence within tolerance:
-    // tier 0 = endpoint, tier 1 = midpoint, tier 2 = nearest
-    let bestTier = 99;
-    let bestDist = Infinity;
-
-    const consider = (
-      tier: number,
-      kind: SnapKind,
-      x: number,
-      y: number,
-      dist: number,
-      segIdx: number
-    ) => {
-      if (dist > toleranceMm) return;
-      if (tier < bestTier || (tier === bestTier && dist < bestDist)) {
-        bestTier = tier;
-        bestDist = dist;
-        best = {
-          kind,
-          pointMm: { x, y },
-          segmentIndex: segIdx,
-          entityId: this.entityIds[segIdx],
-          distanceMm: dist,
-        };
-      }
-    };
-
     const evaluateSegment = (segIdx: number) => {
       if (this.visitStamp[segIdx] === stamp) return;
       this.visitStamp[segIdx] = stamp;
 
       if (enabledLayerIds && !enabledLayerIds.has(this.layerIds[segIdx])) {
+        return;
+      }
+      const entityId = this.entityIds[segIdx];
+      if (hiddenEntityIds && hiddenEntityIds.has(entityId)) {
         return;
       }
 
@@ -311,15 +389,21 @@ export class SpatialIndex {
       if (smaxY < qMinY || sminY > qMaxY) return;
 
       tested++;
-      consider(0, "endpoint", x0, y0, Math.hypot(cursorMm.x - x0, cursorMm.y - y0), segIdx);
-      consider(0, "endpoint", x1, y1, Math.hypot(cursorMm.x - x1, cursorMm.y - y1), segIdx);
+      if (snapEndpoint) {
+        consider(0, "endpoint", x0, y0, Math.hypot(cursorMm.x - x0, cursorMm.y - y0), segIdx, entityId);
+        consider(0, "endpoint", x1, y1, Math.hypot(cursorMm.x - x1, cursorMm.y - y1), segIdx, entityId);
+      }
 
-      const mx = 0.5 * (x0 + x1);
-      const my = 0.5 * (y0 + y1);
-      consider(1, "midpoint", mx, my, Math.hypot(cursorMm.x - mx, cursorMm.y - my), segIdx);
+      if (snapMidpoint) {
+        const mx = 0.5 * (x0 + x1);
+        const my = 0.5 * (y0 + y1);
+        consider(1, "midpoint", mx, my, Math.hypot(cursorMm.x - mx, cursorMm.y - my), segIdx, entityId);
+      }
 
-      const nearest = distSqPointToSegment(cursorMm.x, cursorMm.y, x0, y0, x1, y1);
-      consider(2, "nearest", nearest.nx, nearest.ny, Math.sqrt(nearest.distSq), segIdx);
+      if (snapNearest) {
+        const nearest = distSqPointToSegment(cursorMm.x, cursorMm.y, x0, y0, x1, y1);
+        consider(2, "nearest", nearest.nx, nearest.ny, Math.sqrt(nearest.distSq), segIdx, entityId);
+      }
     };
 
     // Always inspect large spanning segments first
@@ -380,9 +464,14 @@ export class SpatialIndex {
     return best;
   }
 
-  hitTest(cursorMm: Point2DMm, toleranceMm: number, enabledLayerIds?: Set<number>): number | null {
-    const snap = this.findSnap(cursorMm, toleranceMm, enabledLayerIds);
-    return snap ? snap.entityId : null;
+  hitTest(
+    cursorMm: Point2DMm,
+    toleranceMm: number,
+    enabledLayerIds?: Set<number>,
+    hiddenEntityIds?: ReadonlySet<number>
+  ): number | null {
+    const snap = this.findSnap(cursorMm, toleranceMm, enabledLayerIds, { hiddenEntityIds });
+    return snap && snap.entityId >= 0 ? snap.entityId : null;
   }
 }
 

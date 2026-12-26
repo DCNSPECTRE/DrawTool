@@ -1,35 +1,56 @@
-import type { LayerTable } from "@/types/cad";
-import type { Point2DMm } from "@/types/cad";
+import type { LayerTable, LinetypeId, Point2DMm } from "@/types/cad";
 import type { ToolOverlaySegment } from "@/types/tools";
 import type { GeometryStoreSnapshot } from "./geometryStore";
 import { RtcRebaser } from "./rtcTransform";
 import type { SnapCandidate } from "./spatialIndex";
 
-const MAX_LUT_LAYERS = 64;
+const LAYER_TEX_W = 256;
+const LAYER_TEX_H = 16; // 4,096 layers
+const MAX_LUT_LAYERS = LAYER_TEX_W * LAYER_TEX_H;
+const ENTITY_TEX_W = 1024;
+const ENTITY_TEX_MAX_H = 4096;
+
+function linetypeToCode(lt: LinetypeId): number {
+  switch (lt) {
+    case "Hidden":
+      return 1;
+    case "Center":
+      return 2;
+    case "Phantom":
+      return 3;
+    case "Section":
+      return 4;
+    default:
+      return 0;
+  }
+}
 
 const LINE_VERT_SHADER = `#version 300 es
 precision highp float;
 precision highp int;
+precision highp usampler2D;
 
 layout(location = 0) in vec2 aCorner;
 layout(location = 1) in vec4 aEndpoints;
 layout(location = 2) in uint aRgba;
 layout(location = 3) in uint aLayerId;
 layout(location = 4) in uint aStyleFlags;
+layout(location = 5) in uint aEntityId;
 
 uniform vec2 uViewportSizePx;
 uniform vec2 uCameraOffsetRtc;
 uniform float uPxPerMm;
-uniform uint uLayerVisible[${MAX_LUT_LAYERS}];
-uniform uint uLayerColorOverride[${MAX_LUT_LAYERS}];
-uniform float uLayerWidthPx[${MAX_LUT_LAYERS}];
-uniform uint uSelectedEntityFlag; // unused placeholder for future highlight pass
+uniform usampler2D uLayerLutTex;
+uniform usampler2D uEntityStateTex;
+uniform uint uEntityMaxId;
+uniform int uIsOverlay;
 
 out vec4 vColor;
 out float vAlongPx;
 out float vCrossPx;
 out float vHalfWidthPx;
 flat out uint vFlags;
+flat out uint vLinetype;
 
 vec4 unpackRgba(uint c) {
   float r = float(c & 255u) / 255.0;
@@ -40,14 +61,34 @@ vec4 unpackRgba(uint c) {
 }
 
 void main() {
+  uint entityState = 0u;
+  if (uIsOverlay == 0 && aEntityId <= uEntityMaxId) {
+    ivec2 ec = ivec2(int(aEntityId & 1023u), int(aEntityId >> 10u));
+    entityState = texelFetch(uEntityStateTex, ec, 0).r;
+    if ((entityState & 1u) != 0u) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      vColor = vec4(0.0);
+      vAlongPx = 0.0;
+      vCrossPx = 0.0;
+      vHalfWidthPx = 0.0;
+      vFlags = 0u;
+      vLinetype = 0u;
+      return;
+    }
+  }
+
   uint lid = min(aLayerId, uint(${MAX_LUT_LAYERS - 1}));
-  if (uLayerVisible[lid] == 0u) {
+  ivec2 lc = ivec2(int(lid & 255u), int(lid >> 8u));
+  uvec4 lut = texelFetch(uLayerLutTex, lc, 0);
+
+  if (uIsOverlay == 0 && lut.r == 0u) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vColor = vec4(0.0);
     vAlongPx = 0.0;
     vCrossPx = 0.0;
     vHalfWidthPx = 0.0;
     vFlags = 0u;
+    vLinetype = 0u;
     return;
   }
 
@@ -59,7 +100,16 @@ void main() {
   vec2 normal = vec2(-tangent.y, tangent.x);
 
   float lwIdx = float((aStyleFlags >> 8u) & 255u);
-  float baseWidth = max(uLayerWidthPx[lid], 1.0 + lwIdx * 0.25);
+  float layerWidth = uintBitsToFloat(lut.b);
+  float baseWidth = uIsOverlay != 0 ? (1.0 + lwIdx * 0.25) : max(layerWidth, 1.0 + lwIdx * 0.25);
+  if ((aStyleFlags & 4u) != 0u) baseWidth = max(baseWidth, 2.5); // Section cut bold
+  else if ((aStyleFlags & 2u) != 0u) baseWidth = max(baseWidth, 1.8); // Silhouette boost
+
+  bool highlighted = (entityState & 2u) != 0u;
+  if (highlighted) {
+    baseWidth += 1.6;
+  }
+
   float halfWidth = 0.5 * baseWidth;
   float halfExpand = halfWidth + 0.85;
 
@@ -70,12 +120,23 @@ void main() {
   vec2 ndc = posPx / (0.5 * uViewportSizePx);
   gl_Position = vec4(ndc, 0.0, 1.0);
 
-  uint ov = uLayerColorOverride[lid];
-  vColor = ov != 0u ? unpackRgba(ov) : unpackRgba(aRgba);
+  if (highlighted) {
+    vColor = vec4(0.22, 0.85, 0.98, 1.0);
+  } else if (uIsOverlay == 0 && lut.g != 0u) {
+    vColor = unpackRgba(lut.g);
+  } else {
+    vColor = unpackRgba(aRgba);
+  }
+
+  uint lt = uIsOverlay != 0 ? 0u : lut.a;
+  if ((aStyleFlags & 1u) != 0u) lt = 1u;      // Hidden dashed
+  else if ((aStyleFlags & 4u) != 0u) lt = 0u; // Section cut solid bold
+
   vAlongPx = aCorner.x * lenPx;
   vCrossPx = aCorner.y * halfExpand;
   vHalfWidthPx = halfWidth;
   vFlags = aStyleFlags;
+  vLinetype = lt;
 }
 `;
 
@@ -88,14 +149,27 @@ in float vAlongPx;
 in float vCrossPx;
 in float vHalfWidthPx;
 flat in uint vFlags;
+flat in uint vLinetype;
 
 out vec4 fragColor;
 
 void main() {
   if (vColor.a <= 0.001) discard;
-  if ((vFlags & 1u) != 0u) {
-    // Screen-space dashed pattern for hidden edges
+  if (vLinetype == 1u) {
+    // Hidden dashed
     if (mod(vAlongPx, 12.0) > 7.5) discard;
+  } else if (vLinetype == 2u) {
+    // Center long-short-long
+    float p = mod(vAlongPx, 24.0);
+    if ((p > 12.0 && p < 15.0) || (p > 18.0 && p < 24.0)) discard;
+  } else if (vLinetype == 3u) {
+    // Phantom long-short-short
+    float p = mod(vAlongPx, 30.0);
+    if ((p > 12.0 && p < 15.0) || (p > 18.0 && p < 21.0) || (p > 24.0 && p < 30.0)) discard;
+  } else if (vLinetype == 4u) {
+    // Section dash-dot
+    float p = mod(vAlongPx, 20.0);
+    if ((p > 11.0 && p < 14.0) || (p > 16.5 && p < 20.0)) discard;
   }
   float dist = abs(vCrossPx);
   float alpha = 1.0 - smoothstep(max(0.0, vHalfWidthPx - 0.5), vHalfWidthPx + 0.85, dist);
@@ -135,6 +209,12 @@ function linkProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): 
   return prog;
 }
 
+export interface SheetViewportTransform {
+  originMm: Point2DMm;
+  scale: number;
+  clipRectMm?: [number, number, number, number];
+}
+
 export interface RenderParams {
   snapshot: GeometryStoreSnapshot;
   layers: LayerTable;
@@ -145,6 +225,11 @@ export interface RenderParams {
   viewportHeightPx: number;
   snapCandidate: SnapCandidate | null;
   overlaySegments: ToolOverlaySegment[];
+  hiddenNodeIds?: readonly number[];
+  highlightedNodeIds?: readonly number[];
+  selectedEntityId?: number | null;
+  backgroundColor?: [number, number, number, number];
+  viewTransform?: SheetViewportTransform | null;
 }
 
 export class WebGL2CadRenderer {
@@ -156,11 +241,24 @@ export class WebGL2CadRenderer {
   private readonly rgbaVbo: WebGLBuffer;
   private readonly layerVbo: WebGLBuffer;
   private readonly styleVbo: WebGLBuffer;
+  private readonly entityVbo: WebGLBuffer;
+
   private readonly overlayVao: WebGLVertexArrayObject;
   private readonly overlayEndpointsVbo: WebGLBuffer;
   private readonly overlayRgbaVbo: WebGLBuffer;
   private readonly overlayLayerVbo: WebGLBuffer;
   private readonly overlayStyleVbo: WebGLBuffer;
+  private readonly overlayEntityVbo: WebGLBuffer;
+
+  private readonly layerLutTex: WebGLTexture;
+  private readonly layerLutData = new Uint32Array(MAX_LUT_LAYERS * 4);
+  private readonly f32Scratch = new Float32Array(1);
+  private readonly u32Scratch = new Uint32Array(this.f32Scratch.buffer);
+
+  private readonly entityStateTex: WebGLTexture;
+  private entityStateHeight = 1;
+  private entityStateMaxId = 0;
+  private lastEntityKey = "";
 
   private readonly rebaser = new RtcRebaser();
   private uploadedCount = 0;
@@ -168,13 +266,10 @@ export class WebGL2CadRenderer {
   private readonly uViewportSizePx: WebGLUniformLocation | null;
   private readonly uCameraOffsetRtc: WebGLUniformLocation | null;
   private readonly uPxPerMm: WebGLUniformLocation | null;
-  private readonly uLayerVisible: WebGLUniformLocation | null;
-  private readonly uLayerColorOverride: WebGLUniformLocation | null;
-  private readonly uLayerWidthPx: WebGLUniformLocation | null;
-
-  private readonly layerVisibleArr = new Uint32Array(MAX_LUT_LAYERS);
-  private readonly layerColorArr = new Uint32Array(MAX_LUT_LAYERS);
-  private readonly layerWidthArr = new Float32Array(MAX_LUT_LAYERS);
+  private readonly uLayerLutTex: WebGLUniformLocation | null;
+  private readonly uEntityStateTex: WebGLUniformLocation | null;
+  private readonly uEntityMaxId: WebGLUniformLocation | null;
+  private readonly uIsOverlay: WebGLUniformLocation | null;
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", {
@@ -192,9 +287,10 @@ export class WebGL2CadRenderer {
     this.uViewportSizePx = gl.getUniformLocation(this.program, "uViewportSizePx");
     this.uCameraOffsetRtc = gl.getUniformLocation(this.program, "uCameraOffsetRtc");
     this.uPxPerMm = gl.getUniformLocation(this.program, "uPxPerMm");
-    this.uLayerVisible = gl.getUniformLocation(this.program, "uLayerVisible");
-    this.uLayerColorOverride = gl.getUniformLocation(this.program, "uLayerColorOverride");
-    this.uLayerWidthPx = gl.getUniformLocation(this.program, "uLayerWidthPx");
+    this.uLayerLutTex = gl.getUniformLocation(this.program, "uLayerLutTex");
+    this.uEntityStateTex = gl.getUniformLocation(this.program, "uEntityStateTex");
+    this.uEntityMaxId = gl.getUniformLocation(this.program, "uEntityMaxId");
+    this.uIsOverlay = gl.getUniformLocation(this.program, "uIsOverlay");
 
     const quadCorners = new Float32Array([
       0, -1,
@@ -214,12 +310,14 @@ export class WebGL2CadRenderer {
     this.rgbaVbo = gl.createBuffer()!;
     this.layerVbo = gl.createBuffer()!;
     this.styleVbo = gl.createBuffer()!;
+    this.entityVbo = gl.createBuffer()!;
     this.bindInstancedVao(
       this.vao,
       this.endpointsVbo,
       this.rgbaVbo,
       this.layerVbo,
-      this.styleVbo
+      this.styleVbo,
+      this.entityVbo
     );
 
     // Overlay / tool / snap reticle instanced VAO
@@ -228,12 +326,53 @@ export class WebGL2CadRenderer {
     this.overlayRgbaVbo = gl.createBuffer()!;
     this.overlayLayerVbo = gl.createBuffer()!;
     this.overlayStyleVbo = gl.createBuffer()!;
+    this.overlayEntityVbo = gl.createBuffer()!;
     this.bindInstancedVao(
       this.overlayVao,
       this.overlayEndpointsVbo,
       this.overlayRgbaVbo,
       this.overlayLayerVbo,
-      this.overlayStyleVbo
+      this.overlayStyleVbo,
+      this.overlayEntityVbo
+    );
+
+    // RGBA32UI 2D Layer LUT texture (4,096 layers)
+    this.layerLutTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, this.layerLutTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA32UI,
+      LAYER_TEX_W,
+      LAYER_TEX_H,
+      0,
+      gl.RGBA_INTEGER,
+      gl.UNSIGNED_INT,
+      this.layerLutData
+    );
+
+    // R8UI 2D Entity State texture (bit0 = hidden, bit1 = highlighted/selected)
+    this.entityStateTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, this.entityStateTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.R8UI,
+      ENTITY_TEX_W,
+      1,
+      0,
+      gl.RED_INTEGER,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array(ENTITY_TEX_W)
     );
 
     gl.enable(gl.BLEND);
@@ -245,7 +384,8 @@ export class WebGL2CadRenderer {
     epBuf: WebGLBuffer,
     rgbaBuf: WebGLBuffer,
     layerBuf: WebGLBuffer,
-    styleBuf: WebGLBuffer
+    styleBuf: WebGLBuffer,
+    entityBuf: WebGLBuffer
   ): void {
     const gl = this.gl;
     gl.bindVertexArray(vao);
@@ -274,7 +414,115 @@ export class WebGL2CadRenderer {
     gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, 0, 0);
     gl.vertexAttribDivisor(4, 1);
 
+    gl.bindBuffer(gl.ARRAY_BUFFER, entityBuf);
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribIPointer(5, 1, gl.UNSIGNED_INT, 0, 0);
+    gl.vertexAttribDivisor(5, 1);
+
     gl.bindVertexArray(null);
+  }
+
+  private uploadLayerLut(layers: LayerTable): void {
+    const defaultWidthBits = (() => {
+      this.f32Scratch[0] = 1.5;
+      return this.u32Scratch[0];
+    })();
+    for (let i = 0; i < MAX_LUT_LAYERS; i++) {
+      const o = i * 4;
+      this.layerLutData[o] = 1;
+      this.layerLutData[o + 1] = 0;
+      this.layerLutData[o + 2] = defaultWidthBits;
+      this.layerLutData[o + 3] = 0;
+    }
+    for (const entry of Object.values(layers)) {
+      if (entry.id >= 0 && entry.id < MAX_LUT_LAYERS) {
+        const o = entry.id * 4;
+        this.layerLutData[o] = entry.visible && !entry.frozen ? 1 : 0;
+        this.layerLutData[o + 1] = (entry.colorOverrideRgba ?? 0) >>> 0;
+        this.f32Scratch[0] = Math.max(1.25, entry.lineweightMm * 4.0);
+        this.layerLutData[o + 2] = this.u32Scratch[0];
+        this.layerLutData[o + 3] = linetypeToCode(entry.linetype);
+      }
+    }
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.layerLutTex);
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      0,
+      0,
+      LAYER_TEX_W,
+      LAYER_TEX_H,
+      gl.RGBA_INTEGER,
+      gl.UNSIGNED_INT,
+      this.layerLutData
+    );
+  }
+
+  private uploadEntityStates(
+    hidden: readonly number[],
+    highlighted: readonly number[],
+    selected: number | null
+  ): void {
+    const key = `${hidden.join(",")}|${highlighted.join(",")}|${selected ?? ""}`;
+    if (key === this.lastEntityKey) return;
+    this.lastEntityKey = key;
+
+    let maxId = 0;
+    for (const id of hidden) {
+      if (id >= 0 && id < ENTITY_TEX_W * ENTITY_TEX_MAX_H && id > maxId) maxId = id;
+    }
+    for (const id of highlighted) {
+      if (id >= 0 && id < ENTITY_TEX_W * ENTITY_TEX_MAX_H && id > maxId) maxId = id;
+    }
+    if (selected !== null && selected >= 0 && selected < ENTITY_TEX_W * ENTITY_TEX_MAX_H && selected > maxId) {
+      maxId = selected;
+    }
+
+    const needH = Math.min(ENTITY_TEX_MAX_H, Math.max(1, Math.ceil((maxId + 1) / ENTITY_TEX_W)));
+    const buf = new Uint8Array(ENTITY_TEX_W * needH);
+    for (const id of hidden) {
+      if (id >= 0 && id < buf.length) buf[id] |= 1;
+    }
+    for (const id of highlighted) {
+      if (id >= 0 && id < buf.length) buf[id] |= 2;
+    }
+    if (selected !== null && selected >= 0 && selected < buf.length) {
+      buf[selected] |= 2;
+    }
+
+    this.entityStateMaxId = buf.length - 1;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.entityStateTex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    if (needH !== this.entityStateHeight) {
+      this.entityStateHeight = needH;
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.R8UI,
+        ENTITY_TEX_W,
+        needH,
+        0,
+        gl.RED_INTEGER,
+        gl.UNSIGNED_BYTE,
+        buf
+      );
+    } else {
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        0,
+        0,
+        ENTITY_TEX_W,
+        needH,
+        gl.RED_INTEGER,
+        gl.UNSIGNED_BYTE,
+        buf
+      );
+    }
   }
 
   render(params: RenderParams): void {
@@ -290,13 +538,19 @@ export class WebGL2CadRenderer {
     } = params;
 
     gl.viewport(0, 0, viewportWidthPx, viewportHeightPx);
-    gl.clearColor(0.051, 0.067, 0.09, 1.0); // #0d1117 CAD dark background
+    const bg = params.backgroundColor ?? [0.051, 0.067, 0.09, 1.0];
+    gl.clearColor(bg[0], bg[1], bg[2], bg[3]);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    if (
-      this.rebaser.needsRebase(cameraCenterXMm, cameraCenterYMm, snapshot.revision)
-    ) {
-      const gpu = this.rebaser.rebase(snapshot, cameraCenterXMm, cameraCenterYMm);
+    const vt = params.viewTransform ?? null;
+    const modelOriginX = vt ? vt.originMm.x : 0;
+    const modelOriginY = vt ? vt.originMm.y : 0;
+    const modelScale = vt ? Math.max(vt.scale, 1e-6) : 1;
+    const effectiveCamX = (cameraCenterXMm - modelOriginX) / modelScale;
+    const effectiveCamY = (cameraCenterYMm - modelOriginY) / modelScale;
+
+    if (this.rebaser.needsRebase(effectiveCamX, effectiveCamY, snapshot.revision)) {
+      const gpu = this.rebaser.rebase(snapshot, effectiveCamX, effectiveCamY);
       this.uploadedCount = gpu.segmentCount;
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.endpointsVbo);
@@ -310,37 +564,65 @@ export class WebGL2CadRenderer {
 
       gl.bindBuffer(gl.ARRAY_BUFFER, this.styleVbo);
       gl.bufferData(gl.ARRAY_BUFFER, gpu.styleFlags, gl.STATIC_DRAW);
+
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.entityVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, gpu.entityIds, gl.STATIC_DRAW);
     }
 
-    // Update layer LUT uniforms (sub-millisecond toggle across 1M+ segments)
-    this.layerVisibleArr.fill(1);
-    this.layerColorArr.fill(0);
-    this.layerWidthArr.fill(1.5);
-    for (const entry of Object.values(layers)) {
-      if (entry.id >= 0 && entry.id < MAX_LUT_LAYERS) {
-        this.layerVisibleArr[entry.id] = entry.visible && !entry.frozen ? 1 : 0;
-        this.layerColorArr[entry.id] = entry.colorOverrideRgba ?? 0;
-        this.layerWidthArr[entry.id] = Math.max(1.25, entry.lineweightMm * 4.0);
-      }
-    }
+    this.uploadLayerLut(layers);
+    this.uploadEntityStates(
+      params.hiddenNodeIds ?? [],
+      params.highlightedNodeIds ?? [],
+      params.selectedEntityId ?? null
+    );
 
     gl.useProgram(this.program);
+    gl.uniform1i(this.uLayerLutTex, 0);
+    gl.uniform1i(this.uEntityStateTex, 1);
+    gl.uniform1ui(this.uEntityMaxId, this.entityStateMaxId);
     gl.uniform2f(this.uViewportSizePx, viewportWidthPx, viewportHeightPx);
     gl.uniform2f(
       this.uCameraOffsetRtc,
-      cameraCenterXMm - this.rebaser.originX,
-      cameraCenterYMm - this.rebaser.originY
+      effectiveCamX - this.rebaser.originX,
+      effectiveCamY - this.rebaser.originY
     );
-    gl.uniform1f(this.uPxPerMm, pxPerMm);
-    gl.uniform1uiv(this.uLayerVisible, this.layerVisibleArr);
-    gl.uniform1uiv(this.uLayerColorOverride, this.layerColorArr);
-    gl.uniform1fv(this.uLayerWidthPx, this.layerWidthArr);
+    gl.uniform1f(this.uPxPerMm, pxPerMm * modelScale);
+    gl.uniform1i(this.uIsOverlay, 0);
+
+    let scissored = false;
+    if (vt?.clipRectMm) {
+      const [x0, y0, x1, y1] = vt.clipRectMm;
+      const sx0 = Math.floor((Math.min(x0, x1) - cameraCenterXMm) * pxPerMm + viewportWidthPx * 0.5);
+      const sx1 = Math.ceil((Math.max(x0, x1) - cameraCenterXMm) * pxPerMm + viewportWidthPx * 0.5);
+      const sy0 = Math.floor((Math.min(y0, y1) - cameraCenterYMm) * pxPerMm + viewportHeightPx * 0.5);
+      const sy1 = Math.ceil((Math.max(y0, y1) - cameraCenterYMm) * pxPerMm + viewportHeightPx * 0.5);
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(
+        Math.max(0, sx0),
+        Math.max(0, sy0),
+        Math.max(0, sx1 - sx0),
+        Math.max(0, sy1 - sy0)
+      );
+      scissored = true;
+    }
 
     if (this.uploadedCount > 0) {
       gl.bindVertexArray(this.vao);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, this.uploadedCount);
     }
 
+    if (scissored) {
+      gl.disable(gl.SCISSOR_TEST);
+    }
+
+    // Overlays always render in world/active camera space with entity state disabled
+    gl.uniform2f(
+      this.uCameraOffsetRtc,
+      cameraCenterXMm - this.rebaser.originX,
+      cameraCenterYMm - this.rebaser.originY
+    );
+    gl.uniform1f(this.uPxPerMm, pxPerMm);
+    gl.uniform1i(this.uIsOverlay, 1);
     this.renderOverlays(params.overlaySegments, params.snapCandidate, pxPerMm);
     gl.bindVertexArray(null);
   }
@@ -350,8 +632,7 @@ export class WebGL2CadRenderer {
     snap: SnapCandidate | null,
     pxPerMm: number
   ): void {
-    const extraSegs: Array<{ p0: Point2DMm; p1: Point2DMm; rgba: number; flags: number }> =
-      [];
+    const extraSegs: Array<{ p0: Point2DMm; p1: Point2DMm; rgba: number; flags: number }> = [];
 
     for (const seg of toolSegments) {
       extraSegs.push({
@@ -370,14 +651,22 @@ export class WebGL2CadRenderer {
           ? 0xff22c55e
           : snap.kind === "midpoint"
           ? 0xfff59e0b
+          : snap.kind === "center"
+          ? 0xffe879f9
           : 0xff38bdf8;
-      // Square reticle for endpoint/midpoint/nearest
-      extraSegs.push(
-        { p0: { x: x - rMm, y: y - rMm }, p1: { x: x + rMm, y: y - rMm }, rgba: col, flags: 5 << 8 },
-        { p0: { x: x + rMm, y: y - rMm }, p1: { x: x + rMm, y: y + rMm }, rgba: col, flags: 5 << 8 },
-        { p0: { x: x + rMm, y: y + rMm }, p1: { x: x - rMm, y: y + rMm }, rgba: col, flags: 5 << 8 },
-        { p0: { x: x - rMm, y: y + rMm }, p1: { x: x - rMm, y: y - rMm }, rgba: col, flags: 5 << 8 }
-      );
+      if (snap.kind === "center") {
+        extraSegs.push(
+          { p0: { x: x - rMm, y }, p1: { x: x + rMm, y }, rgba: col, flags: 5 << 8 },
+          { p0: { x, y: y - rMm }, p1: { x, y: y + rMm }, rgba: col, flags: 5 << 8 }
+        );
+      } else {
+        extraSegs.push(
+          { p0: { x: x - rMm, y: y - rMm }, p1: { x: x + rMm, y: y - rMm }, rgba: col, flags: 5 << 8 },
+          { p0: { x: x + rMm, y: y - rMm }, p1: { x: x + rMm, y: y + rMm }, rgba: col, flags: 5 << 8 },
+          { p0: { x: x + rMm, y: y + rMm }, p1: { x: x - rMm, y: y + rMm }, rgba: col, flags: 5 << 8 },
+          { p0: { x: x - rMm, y: y + rMm }, p1: { x: x - rMm, y: y - rMm }, rgba: col, flags: 5 << 8 }
+        );
+      }
     }
 
     if (extraSegs.length === 0) return;
@@ -388,6 +677,7 @@ export class WebGL2CadRenderer {
     const rgba = new Uint32Array(n);
     const layerIds = new Uint32Array(n);
     const styles = new Uint32Array(n);
+    const entities = new Uint32Array(n);
     const ox = this.rebaser.originX;
     const oy = this.rebaser.originY;
 
@@ -400,13 +690,8 @@ export class WebGL2CadRenderer {
       rgba[i] = s.rgba;
       layerIds[i] = 0;
       styles[i] = s.flags;
+      entities[i] = 0;
     }
-
-    // Ensure overlay layer 0 is visible even if user hid layer 0
-    this.layerVisibleArr[0] = 1;
-    this.layerColorArr[0] = 0;
-    gl.uniform1uiv(this.uLayerVisible, this.layerVisibleArr);
-    gl.uniform1uiv(this.uLayerColorOverride, this.layerColorArr);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, this.overlayEndpointsVbo);
     gl.bufferData(gl.ARRAY_BUFFER, ep, gl.DYNAMIC_DRAW);
@@ -416,6 +701,8 @@ export class WebGL2CadRenderer {
     gl.bufferData(gl.ARRAY_BUFFER, layerIds, gl.DYNAMIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.overlayStyleVbo);
     gl.bufferData(gl.ARRAY_BUFFER, styles, gl.DYNAMIC_DRAW);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.overlayEntityVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, entities, gl.DYNAMIC_DRAW);
 
     gl.bindVertexArray(this.overlayVao);
     gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, n);
@@ -423,15 +710,19 @@ export class WebGL2CadRenderer {
 
   dispose(): void {
     const gl = this.gl;
+    gl.deleteTexture(this.layerLutTex);
+    gl.deleteTexture(this.entityStateTex);
     gl.deleteBuffer(this.quadVbo);
     gl.deleteBuffer(this.endpointsVbo);
     gl.deleteBuffer(this.rgbaVbo);
     gl.deleteBuffer(this.layerVbo);
     gl.deleteBuffer(this.styleVbo);
+    gl.deleteBuffer(this.entityVbo);
     gl.deleteBuffer(this.overlayEndpointsVbo);
     gl.deleteBuffer(this.overlayRgbaVbo);
     gl.deleteBuffer(this.overlayLayerVbo);
     gl.deleteBuffer(this.overlayStyleVbo);
+    gl.deleteBuffer(this.overlayEntityVbo);
     gl.deleteVertexArray(this.vao);
     gl.deleteVertexArray(this.overlayVao);
     gl.deleteProgram(this.program);
