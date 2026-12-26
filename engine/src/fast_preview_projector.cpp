@@ -1,4 +1,5 @@
 #include "cad_engine/projection_pipeline.hpp"
+#include "projection_postprocess.hpp"
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
@@ -7,9 +8,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
-#include <fstream>
-#include <limits>
 #include <unordered_set>
 #include <vector>
 
@@ -38,44 +36,6 @@ inline void multiplyMatrix4x4(const double a[16], const double b[16], double out
           a[r * 4 + 3] * b[3 * 4 + c];
     }
   }
-}
-
-struct QuantizedSegKey {
-  int64_t x0, y0, x1, y1;
-
-  bool operator==(const QuantizedSegKey& other) const noexcept {
-    return x0 == other.x0 && y0 == other.y0 && x1 == other.x1 && y1 == other.y1;
-  }
-};
-
-struct QuantizedSegKeyHash {
-  size_t operator()(const QuantizedSegKey& k) const noexcept {
-    auto mix = [](uint64_t v) -> uint64_t {
-      v ^= v >> 30u;
-      v *= 0xbf58476d1ce4e5b9ULL;
-      v ^= v >> 27u;
-      v *= 0x94d049bb133111ebULL;
-      v ^= v >> 31u;
-      return v;
-    };
-    uint64_t h = mix(static_cast<uint64_t>(k.x0));
-    h ^= mix(static_cast<uint64_t>(k.y0) + 0x9e3779b97f4a7c15ULL);
-    h ^= mix(static_cast<uint64_t>(k.x1) + 0x517cc1b727220a95ULL);
-    h ^= mix(static_cast<uint64_t>(k.y1) + 0x2545f4914f6cdd1dULL);
-    return static_cast<size_t>(h);
-  }
-};
-
-inline QuantizedSegKey makeQuantizedKey(double x0, double y0, double x1, double y1) {
-  int64_t qx0 = static_cast<int64_t>(std::llround(x0 * 20.0));
-  int64_t qy0 = static_cast<int64_t>(std::llround(y0 * 20.0));
-  int64_t qx1 = static_cast<int64_t>(std::llround(x1 * 20.0));
-  int64_t qy1 = static_cast<int64_t>(std::llround(y1 * 20.0));
-  if (qx1 < qx0 || (qx1 == qx0 && qy1 < qy0)) {
-    std::swap(qx0, qx1);
-    std::swap(qy0, qy1);
-  }
-  return {qx0, qy0, qx1, qy1};
 }
 
 // Clips a 3D world-space segment against [z_min, z_max].
@@ -144,162 +104,117 @@ class FastPreviewProjector final : public IProjector {
     const auto t_start = std::chrono::steady_clock::now();
     ProjectionResult result;
 
-    const size_t n_inst = scene.instances.size();
-    std::vector<std::vector<format::Segment2DRecord>> per_instance(n_inst);
-    const double* view_mat = options.view_matrix.data();
-
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, n_inst),
-                      [&](const tbb::blocked_range<size_t>& range) {
-                        std::unordered_set<QuantizedSegKey, QuantizedSegKeyHash> seen;
-                        for (size_t idx = range.begin(); idx != range.end(); ++idx) {
-                          if (cancel_flag.load(std::memory_order_relaxed)) return;
-                          const auto& inst = scene.instances[idx];
-                          if (inst.proto_id >= scene.protos.size()) continue;
-                          const auto& proto = scene.protos[inst.proto_id];
-
-                          auto& out = per_instance[idx];
-                          out.reserve(proto.edge_count);
-                          seen.clear();
-                          if (proto.edge_count > 0) {
-                            seen.reserve(proto.edge_count);
-                          }
-
-                          double combined[16]{};
-                          if (!options.z_cut.enabled) {
-                            multiplyMatrix4x4(view_mat, inst.matrix, combined);
-                          }
-
-                          const uint32_t end_edge = proto.edge_start + proto.edge_count;
-                          for (uint32_t e = proto.edge_start;
-                               e < end_edge && e < scene.edges.size(); ++e) {
-                            const auto& edge = scene.edges[e];
-                            Point3D v0{};
-                            Point3D v1{};
-                            bool cut_clipped = false;
-
-                            if (options.z_cut.enabled) {
-                              Point3D w0 = transformPoint(inst.matrix, edge.p0[0],
-                                                          edge.p0[1], edge.p0[2]);
-                              Point3D w1 = transformPoint(inst.matrix, edge.p1[0],
-                                                          edge.p1[1], edge.p1[2]);
-                              if (!clipSegmentZ(w0, w1, options.z_cut.z_min_mm,
-                                                options.z_cut.z_max_mm, cut_clipped)) {
-                                continue;
-                              }
-                              v0 = transformPoint(view_mat, w0.x, w0.y, w0.z);
-                              v1 = transformPoint(view_mat, w1.x, w1.y, w1.z);
-                            } else {
-                              v0 = transformPoint(combined, edge.p0[0], edge.p0[1], edge.p0[2]);
-                              v1 = transformPoint(combined, edge.p1[0], edge.p1[1], edge.p1[2]);
-                            }
-
-                            const double dx = v1.x - v0.x;
-                            const double dy = v1.y - v0.y;
-                            if ((dx * dx + dy * dy) < 1e-4) {
-                              continue;
-                            }
-
-                            if (!seen.insert(makeQuantizedKey(v0.x, v0.y, v1.x, v1.y)).second) {
-                              continue;
-                            }
-
-                            format::Segment2DRecord seg{};
-                            seg.x0 = v0.x;
-                            seg.y0 = v0.y;
-                            seg.x1 = v1.x;
-                            seg.y1 = v1.y;
-                            seg.rgba = inst.rgba;
-                            seg.layer_id = inst.layer_id;
-                            seg.entity_id = inst.node_id;
-                            // Default ISO lineweight index 3 (0.25 mm)
-                            seg.style_flags =
-                                (3u << format::kStyleLineweightShift) |
-                                (cut_clipped ? format::kStyleFlagSectionCut : 0u);
-                            out.push_back(seg);
-                          }
-                        }
-                      });
-
     if (cancel_flag.load(std::memory_order_relaxed)) {
-      result.error_message = "Projection job cancelled";
+      result.ok = true;
+      result.cancelled = true;
       return result;
     }
 
-    size_t total_segments = 0;
-    for (const auto& chunk : per_instance) total_segments += chunk.size();
+    const auto hidden_set = detail::buildHiddenNodeSet(scene, options.hidden_node_ids);
 
     std::vector<format::Segment2DRecord> all_segments;
-    all_segments.reserve(total_segments);
-
-    double min_x = std::numeric_limits<double>::infinity();
-    double min_y = std::numeric_limits<double>::infinity();
-    double max_x = -std::numeric_limits<double>::infinity();
-    double max_y = -std::numeric_limits<double>::infinity();
-
-    for (auto& chunk : per_instance) {
-      for (const auto& s : chunk) {
-        min_x = std::min({min_x, s.x0, s.x1});
-        min_y = std::min({min_y, s.y0, s.y1});
-        max_x = std::max({max_x, s.x0, s.x1});
-        max_y = std::max({max_y, s.y0, s.y1});
-        all_segments.push_back(s);
-      }
-    }
-
-    if (all_segments.empty()) {
-      min_x = min_y = max_x = max_y = 0.0;
-    }
-
-    format::Projection2DHeader header{};
-    std::memcpy(header.magic, format::kProj2DMagic, 4);
-    header.version = format::kProj2DVersion;
-    header.view_id = options.view_id;
-    header.segment_count = static_cast<uint32_t>(all_segments.size());
-    header.origin_x_mm = 0.5 * (min_x + max_x);
-    header.origin_y_mm = 0.5 * (min_y + max_y);
-    header.bbox_2d[0] = min_x;
-    header.bbox_2d[1] = min_y;
-    header.bbox_2d[2] = max_x;
-    header.bbox_2d[3] = max_y;
-
-    std::error_code ec;
-    if (output_ed2d_path.has_parent_path()) {
-      std::filesystem::create_directories(output_ed2d_path.parent_path(), ec);
-    }
-    const std::filesystem::path tmp_path = output_ed2d_path.string() + ".tmp";
-
-    {
-      std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-      if (!ofs.is_open()) {
-        result.error_message =
-            "Failed to open ED2D temp file: " + tmp_path.string();
+    if (options.section.kind != SectionKind::None &&
+        options.section.cutting_polyline.size() >= 2) {
+      bool cancelled = false;
+      detail::runSectionProjection(scene, options, hidden_set, cancel_flag,
+                                   all_segments, result.cut_loops,
+                                   result.cut_loops_json, cancelled);
+      if (cancelled || cancel_flag.load(std::memory_order_relaxed)) {
+        result.ok = true;
+        result.cancelled = true;
         return result;
       }
-      ofs.write(reinterpret_cast<const char*>(&header), sizeof(header));
-      if (!all_segments.empty()) {
-        ofs.write(reinterpret_cast<const char*>(all_segments.data()),
-                  static_cast<std::streamsize>(
-                      all_segments.size() * sizeof(format::Segment2DRecord)));
-      }
-      ofs.flush();
-      if (!ofs.good()) {
-        result.error_message = "I/O failure writing ED2D buffer";
+    } else {
+      const size_t n_inst = scene.instances.size();
+      std::vector<std::vector<format::Segment2DRecord>> per_instance(n_inst);
+      const double* view_mat = options.view_matrix.data();
+
+      tbb::parallel_for(tbb::blocked_range<size_t>(0, n_inst),
+                        [&](const tbb::blocked_range<size_t>& range) {
+                          for (size_t idx = range.begin(); idx != range.end(); ++idx) {
+                            if (cancel_flag.load(std::memory_order_relaxed)) return;
+                            const auto& inst = scene.instances[idx];
+                            if (hidden_set.count(inst.node_id) > 0) continue;
+                            if (inst.proto_id >= scene.protos.size()) continue;
+                            const auto& proto = scene.protos[inst.proto_id];
+
+                            auto& out = per_instance[idx];
+                            out.reserve(proto.edge_count);
+
+                            double combined[16]{};
+                            if (!options.z_cut.enabled) {
+                              multiplyMatrix4x4(view_mat, inst.matrix, combined);
+                            }
+
+                            const uint32_t end_edge = proto.edge_start + proto.edge_count;
+                            for (uint32_t e = proto.edge_start;
+                                 e < end_edge && e < scene.edges.size(); ++e) {
+                              const auto& edge = scene.edges[e];
+                              Point3D v0{};
+                              Point3D v1{};
+                              bool cut_clipped = false;
+
+                              if (options.z_cut.enabled) {
+                                Point3D w0 = transformPoint(inst.matrix, edge.p0[0],
+                                                            edge.p0[1], edge.p0[2]);
+                                Point3D w1 = transformPoint(inst.matrix, edge.p1[0],
+                                                            edge.p1[1], edge.p1[2]);
+                                if (!clipSegmentZ(w0, w1, options.z_cut.z_min_mm,
+                                                  options.z_cut.z_max_mm, cut_clipped)) {
+                                  continue;
+                                }
+                                v0 = transformPoint(view_mat, w0.x, w0.y, w0.z);
+                                v1 = transformPoint(view_mat, w1.x, w1.y, w1.z);
+                              } else {
+                                v0 = transformPoint(combined, edge.p0[0], edge.p0[1], edge.p0[2]);
+                                v1 = transformPoint(combined, edge.p1[0], edge.p1[1], edge.p1[2]);
+                              }
+
+                              const double dx = v1.x - v0.x;
+                              const double dy = v1.y - v0.y;
+                              if ((dx * dx + dy * dy) < 1e-4) {
+                                continue;
+                              }
+
+                              format::Segment2DRecord seg{};
+                              seg.x0 = v0.x;
+                              seg.y0 = v0.y;
+                              seg.x1 = v1.x;
+                              seg.y1 = v1.y;
+                              seg.rgba = inst.rgba;
+                              seg.layer_id = inst.layer_id;
+                              seg.entity_id = inst.node_id;
+                              // Default ISO lineweight index 3 (0.25 mm)
+                              seg.style_flags =
+                                  (3u << format::kStyleLineweightShift) |
+                                  (cut_clipped ? format::kStyleFlagSectionCut : 0u);
+                              out.push_back(seg);
+                            }
+                          }
+                        });
+
+      if (cancel_flag.load(std::memory_order_relaxed)) {
+        result.ok = true;
+        result.cancelled = true;
         return result;
+      }
+
+      size_t total_segments = 0;
+      for (const auto& chunk : per_instance) total_segments += chunk.size();
+      all_segments.reserve(total_segments);
+      for (auto& chunk : per_instance) {
+        all_segments.insert(all_segments.end(), chunk.begin(), chunk.end());
       }
     }
 
-    std::filesystem::rename(tmp_path, output_ed2d_path, ec);
-    if (ec) {
-      result.error_message = "Failed renaming ED2D buffer: " + ec.message();
-      return result;
-    }
+    detail::clipSegmentsDetailCircle(all_segments, options.detail_clip);
+    detail::applyBreakViewCompression(all_segments, options.break_view);
 
     const auto t_end = std::chrono::steady_clock::now();
-    result.ok = true;
-    result.segment_count = header.segment_count;
-    result.bbox_2d_mm = {min_x, min_y, max_x, max_y};
-    result.elapsed_ms =
+    const double elapsed_ms =
         std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    detail::dedupAndWriteEd2d(options.view_id, all_segments, output_ed2d_path,
+                              result, elapsed_ms);
     return result;
   }
 };

@@ -16,6 +16,8 @@
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -327,6 +329,52 @@ CacheWriteResult writeSceneCache(XcafScene& scene,
     result.error_message =
         "Failed to finalize .edrawcache rename: " + ec.message();
     return result;
+  }
+
+  // Write atomic sibling .bom.json sidecar with rich BOM/customProperties metadata.
+  // Keeps EDRW v1 .edrawcache binary layout 100% untouched.
+  {
+    nlohmann::json nodes_obj = nlohmann::json::object();
+    for (const auto& node : scene.nodes) {
+      nlohmann::json props_obj = nlohmann::json::object();
+      for (const auto& [k, v] : node.custom_properties) {
+        props_obj[k] = v;
+      }
+      nodes_obj[std::to_string(node.node_id)] = {
+          {"fullPath", node.full_path},
+          {"partNumber", node.bom_part_number},
+          {"description", node.bom_description},
+          {"material", node.bom_material},
+          {"massKg", node.bom_mass_kg},
+          {"customProperties", std::move(props_obj)},
+      };
+    }
+    nlohmann::json bom_doc = {
+        {"schemaVersion", 1},
+        {"nodes", std::move(nodes_obj)},
+    };
+    const std::string bom_bytes = bom_doc.dump();
+    const std::filesystem::path bom_path = cache_path.string() + ".bom.json";
+    const std::filesystem::path bom_tmp = bom_path.string() + ".tmp";
+    std::ofstream bofs(bom_tmp, std::ios::binary | std::ios::trunc);
+    if (!bofs.is_open()) {
+      result.error_message =
+          "Failed to open .bom.json temp file: " + bom_tmp.string();
+      return result;
+    }
+    bofs.write(bom_bytes.data(), static_cast<std::streamsize>(bom_bytes.size()));
+    bofs.flush();
+    if (!bofs.good()) {
+      result.error_message = "I/O error writing .bom.json sidecar";
+      return result;
+    }
+    bofs.close();
+    std::filesystem::rename(bom_tmp, bom_path, ec);
+    if (ec) {
+      result.error_message =
+          "Failed to finalize .bom.json rename: " + ec.message();
+      return result;
+    }
   }
 
   if (out_cached_scene != nullptr) {

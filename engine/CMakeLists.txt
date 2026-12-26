@@ -66,6 +66,7 @@ add_library(cad_engine_core STATIC
   src/step_importer.cpp
   src/iges_gltf_importers.cpp
   src/cache_io.cpp
+  src/projection_postprocess.cpp
   src/fast_preview_projector.cpp
   src/hlr_projector.cpp
   src/dxf_svg_pdf_exporter.cpp
