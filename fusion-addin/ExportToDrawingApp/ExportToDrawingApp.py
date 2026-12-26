@@ -7,7 +7,7 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
-from typing import List
+from typing import Callable, Dict, List, Optional
 
 _ADDIN_DIR = str(Path(__file__).resolve().parent)
 if _ADDIN_DIR not in sys.path:
@@ -43,20 +43,49 @@ PANEL_ID = "SolidMakePanel"
 _handlers: List[object] = []
 
 
+def _extract_rgb_from_appearance(app_obj: object) -> Optional[List[int]]:
+    try:
+        props = getattr(app_obj, "appearanceProperties", None)
+        if not props:
+            return None
+        for prop_name in ("Color", "color", "Base Color", "surface_albedo"):
+            color_prop = props.itemByName(prop_name)
+            if color_prop and hasattr(color_prop, "value") and color_prop.value:
+                c = color_prop.value
+                if hasattr(c, "red") and hasattr(c, "green") and hasattr(c, "blue"):
+                    return clamp_rgb_tuple([c.red, c.green, c.blue])
+    except Exception:
+        return None
+    return None
+
+
+def _resolve_design_units(design: object) -> str:
+    try:
+        um = getattr(design, "unitsManager", None)
+        if um:
+            default_len = getattr(um, "defaultLengthUnits", None)
+            if default_len:
+                return str(default_len)
+    except Exception:
+        pass
+    return "mm"
+
+
 def _collect_occurrences(root_comp: "adsk.fusion.Component") -> List[OccurrenceRecord]:
     records: List[OccurrenceRecord] = []
     for occ in root_comp.allOccurrences:
         comp = occ.component
         rgb = None
-        try:
-            app = occ.appearance
-            if app and app.appearanceProperties:
-                color_prop = app.appearanceProperties.itemByName("Color")
-                if color_prop and hasattr(color_prop, "value") and color_prop.value:
-                    c = color_prop.value
-                    rgb = clamp_rgb_tuple([c.red, c.green, c.blue])
-        except Exception:
-            rgb = None
+        # Fallback chain: occurrence appearance -> component material appearance -> first bRepBody appearance
+        rgb = _extract_rgb_from_appearance(getattr(occ, "appearance", None))
+        if rgb is None:
+            mat = getattr(comp, "material", None)
+            if mat is not None:
+                rgb = _extract_rgb_from_appearance(getattr(mat, "appearance", None))
+        if rgb is None:
+            bodies = getattr(comp, "bRepBodies", None)
+            if bodies is not None and len(bodies) > 0:
+                rgb = _extract_rgb_from_appearance(getattr(bodies[0], "appearance", None))
 
         mass_kg = 0.0
         try:
@@ -73,35 +102,60 @@ def _collect_occurrences(root_comp: "adsk.fusion.Component") -> List[OccurrenceR
         except Exception:
             pass
 
+        custom_props: Dict[str, str] = {}
+        try:
+            attrs = getattr(comp, "attributes", None)
+            if attrs:
+                for attr in attrs:
+                    group = getattr(attr, "groupName", "") or ""
+                    name = getattr(attr, "name", "") or ""
+                    val = getattr(attr, "value", "")
+                    key = f"{group}.{name}" if group else name
+                    if key:
+                        custom_props[key] = str(val)
+        except Exception:
+            pass
+
         records.append(
             OccurrenceRecord(
                 name=occ.name,
                 full_path=occ.fullPathName,
-                part_number=comp.partNumber or "",
-                description=comp.description or "",
+                part_number=getattr(comp, "partNumber", "") or "",
+                description=getattr(comp, "description", "") or "",
                 material=material_name,
                 mass_kg=mass_kg,
-                suppressed=bool(occ.isSuppressed),
+                suppressed=bool(getattr(occ, "isSuppressed", False)),
                 rgb=rgb,
+                custom_properties=custom_props,
             )
         )
     return records
 
 
-def _export_active_design() -> None:
-    app = adsk.core.Application.get()
+def _export_active_design(
+    app_getter: Optional[Callable[[], object]] = None,
+    export_base_dir: Optional[Path] = None,
+    launch_fn: Optional[Callable[[Path, Path], str]] = None,
+) -> Optional[Dict[str, object]]:
+    if app_getter is not None:
+        app = app_getter()
+        design = getattr(app, "activeProduct", None)
+    else:
+        app = adsk.core.Application.get()
+        design = adsk.fusion.Design.cast(app.activeProduct)
+
     ui = app.userInterface
-    design = adsk.fusion.Design.cast(app.activeProduct)
     if not design:
         ui.messageBox("No active Fusion Design is open.")
-        return
+        return None
 
+    doc_name = app.activeDocument.name or "FusionAssembly"
     safe_name = "".join(
-        ch if ch.isalnum() or ch in ("-", "_") else "_"
-        for ch in (app.activeDocument.name or "FusionAssembly")
+        ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in doc_name
     )
-    export_dir = Path(tempfile.gettempdir()) / "DrawToolExports"
-    export_dir.mkdir(parents=True, exist_ok=True)
+    base_dir = Path(export_base_dir) if export_base_dir is not None else Path(tempfile.gettempdir()) / "DrawToolExports"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    export_dir = Path(tempfile.mkdtemp(prefix=f"{safe_name}_", dir=str(base_dir)))
 
     step_path = export_dir / f"{safe_name}.step"
     meta_path = export_dir / f"{safe_name}.meta.json"
@@ -110,13 +164,22 @@ def _export_active_design() -> None:
     step_opts = export_mgr.createSTEPExportOptions(str(step_path), design.rootComponent)
     if not export_mgr.execute(step_opts):
         ui.messageBox(f"Failed to export STEP file to {step_path}")
-        return
+        return None
 
+    units = _resolve_design_units(design)
     records = _collect_occurrences(design.rootComponent)
-    write_metadata_sidecar(meta_path, app.activeDocument.name, step_path, records)
+    write_metadata_sidecar(meta_path, doc_name, step_path, records, units=units)
 
-    mode = launch_drawtool(step_path, meta_path)
+    launcher = launch_fn if launch_fn is not None else launch_drawtool
+    mode = launcher(step_path, meta_path)
     app.log(f"DrawTool launched via {mode}: {step_path}")
+    return {
+        "step_path": step_path,
+        "meta_path": meta_path,
+        "launch_mode": mode,
+        "units": units,
+        "occurrence_count": len(records),
+    }
 
 
 if adsk is not None:

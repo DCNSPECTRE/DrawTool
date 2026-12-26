@@ -14,7 +14,7 @@ def build_edraw_uri(step_path: Path, meta_path: Optional[Path] = None) -> str:
     params = {"file": str(step_path)}
     if meta_path is not None:
         params["meta"] = str(meta_path)
-    query = urllib.parse.urlencode(params)
+    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
     return f"edraw://open?{query}"
 
 
