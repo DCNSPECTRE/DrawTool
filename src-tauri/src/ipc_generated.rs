@@ -869,6 +869,18 @@ impl<'a> ProjectViewRequest<'a> {
   pub const VT_VIEW_MATRIX: flatbuffers::VOffsetT = 10;
   pub const VT_Z_CUT: flatbuffers::VOffsetT = 12;
   pub const VT_OUTPUT_ED2D_PATH: flatbuffers::VOffsetT = 14;
+  pub const VT_SOURCE_PATH: flatbuffers::VOffsetT = 16;
+  pub const VT_META_JSON_PATH: flatbuffers::VOffsetT = 18;
+  pub const VT_HIDDEN_NODE_IDS: flatbuffers::VOffsetT = 20;
+  pub const VT_SECTION_KIND: flatbuffers::VOffsetT = 22;
+  pub const VT_CUTTING_POLYLINE: flatbuffers::VOffsetT = 24;
+  pub const VT_SECTION_PARENT_MATRIX: flatbuffers::VOffsetT = 26;
+  pub const VT_SECTION_FLIP: flatbuffers::VOffsetT = 28;
+  pub const VT_SECTION_DEPTH_MM: flatbuffers::VOffsetT = 30;
+  pub const VT_DETAIL_CLIP: flatbuffers::VOffsetT = 32;
+  pub const VT_BREAK_AXIS: flatbuffers::VOffsetT = 34;
+  pub const VT_BREAK_INTERVALS: flatbuffers::VOffsetT = 36;
+  pub const VT_BREAK_GAP_MM: flatbuffers::VOffsetT = 38;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -880,11 +892,23 @@ impl<'a> ProjectViewRequest<'a> {
     args: &'args ProjectViewRequestArgs<'args>
   ) -> flatbuffers::WIPOffset<ProjectViewRequest<'bldr>> {
     let mut builder = ProjectViewRequestBuilder::new(_fbb);
+    builder.add_break_gap_mm(args.break_gap_mm);
+    builder.add_section_depth_mm(args.section_depth_mm);
+    if let Some(x) = args.break_intervals { builder.add_break_intervals(x); }
+    if let Some(x) = args.detail_clip { builder.add_detail_clip(x); }
+    if let Some(x) = args.section_parent_matrix { builder.add_section_parent_matrix(x); }
+    if let Some(x) = args.cutting_polyline { builder.add_cutting_polyline(x); }
+    if let Some(x) = args.hidden_node_ids { builder.add_hidden_node_ids(x); }
+    if let Some(x) = args.meta_json_path { builder.add_meta_json_path(x); }
+    if let Some(x) = args.source_path { builder.add_source_path(x); }
     if let Some(x) = args.output_ed2d_path { builder.add_output_ed2d_path(x); }
     if let Some(x) = args.z_cut { builder.add_z_cut(x); }
     if let Some(x) = args.view_matrix { builder.add_view_matrix(x); }
     builder.add_view_id(args.view_id);
     if let Some(x) = args.cache_path { builder.add_cache_path(x); }
+    builder.add_break_axis(args.break_axis);
+    builder.add_section_flip(args.section_flip);
+    builder.add_section_kind(args.section_kind);
     builder.add_mode(args.mode);
     builder.finish()
   }
@@ -932,6 +956,90 @@ impl<'a> ProjectViewRequest<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(ProjectViewRequest::VT_OUTPUT_ED2D_PATH, None).unwrap()}
   }
+  #[inline]
+  pub fn source_path(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(ProjectViewRequest::VT_SOURCE_PATH, None)}
+  }
+  #[inline]
+  pub fn meta_json_path(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(ProjectViewRequest::VT_META_JSON_PATH, None)}
+  }
+  #[inline]
+  pub fn hidden_node_ids(&self) -> Option<flatbuffers::Vector<'a, u32>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, u32>>>(ProjectViewRequest::VT_HIDDEN_NODE_IDS, None)}
+  }
+  #[inline]
+  pub fn section_kind(&self) -> u8 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u8>(ProjectViewRequest::VT_SECTION_KIND, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn cutting_polyline(&self) -> Option<flatbuffers::Vector<'a, f64>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, f64>>>(ProjectViewRequest::VT_CUTTING_POLYLINE, None)}
+  }
+  #[inline]
+  pub fn section_parent_matrix(&self) -> Option<flatbuffers::Vector<'a, f64>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, f64>>>(ProjectViewRequest::VT_SECTION_PARENT_MATRIX, None)}
+  }
+  #[inline]
+  pub fn section_flip(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(ProjectViewRequest::VT_SECTION_FLIP, Some(false)).unwrap()}
+  }
+  #[inline]
+  pub fn section_depth_mm(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(ProjectViewRequest::VT_SECTION_DEPTH_MM, Some(0.0)).unwrap()}
+  }
+  #[inline]
+  pub fn detail_clip(&self) -> Option<flatbuffers::Vector<'a, f64>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, f64>>>(ProjectViewRequest::VT_DETAIL_CLIP, None)}
+  }
+  #[inline]
+  pub fn break_axis(&self) -> u8 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<u8>(ProjectViewRequest::VT_BREAK_AXIS, Some(0)).unwrap()}
+  }
+  #[inline]
+  pub fn break_intervals(&self) -> Option<flatbuffers::Vector<'a, f64>> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'a, f64>>>(ProjectViewRequest::VT_BREAK_INTERVALS, None)}
+  }
+  #[inline]
+  pub fn break_gap_mm(&self) -> f64 {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<f64>(ProjectViewRequest::VT_BREAK_GAP_MM, Some(5.0)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for ProjectViewRequest<'_> {
@@ -947,6 +1055,18 @@ impl flatbuffers::Verifiable for ProjectViewRequest<'_> {
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f64>>>("view_matrix", Self::VT_VIEW_MATRIX, false)?
      .visit_field::<ZCutPlane>("z_cut", Self::VT_Z_CUT, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<&str>>("output_ed2d_path", Self::VT_OUTPUT_ED2D_PATH, true)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("source_path", Self::VT_SOURCE_PATH, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("meta_json_path", Self::VT_META_JSON_PATH, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, u32>>>("hidden_node_ids", Self::VT_HIDDEN_NODE_IDS, false)?
+     .visit_field::<u8>("section_kind", Self::VT_SECTION_KIND, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f64>>>("cutting_polyline", Self::VT_CUTTING_POLYLINE, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f64>>>("section_parent_matrix", Self::VT_SECTION_PARENT_MATRIX, false)?
+     .visit_field::<bool>("section_flip", Self::VT_SECTION_FLIP, false)?
+     .visit_field::<f64>("section_depth_mm", Self::VT_SECTION_DEPTH_MM, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f64>>>("detail_clip", Self::VT_DETAIL_CLIP, false)?
+     .visit_field::<u8>("break_axis", Self::VT_BREAK_AXIS, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f64>>>("break_intervals", Self::VT_BREAK_INTERVALS, false)?
+     .visit_field::<f64>("break_gap_mm", Self::VT_BREAK_GAP_MM, false)?
      .finish();
     Ok(())
   }
@@ -958,6 +1078,18 @@ pub struct ProjectViewRequestArgs<'a> {
     pub view_matrix: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f64>>>,
     pub z_cut: Option<&'a ZCutPlane>,
     pub output_ed2d_path: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub source_path: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub meta_json_path: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub hidden_node_ids: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, u32>>>,
+    pub section_kind: u8,
+    pub cutting_polyline: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f64>>>,
+    pub section_parent_matrix: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f64>>>,
+    pub section_flip: bool,
+    pub section_depth_mm: f64,
+    pub detail_clip: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f64>>>,
+    pub break_axis: u8,
+    pub break_intervals: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f64>>>,
+    pub break_gap_mm: f64,
 }
 impl<'a> Default for ProjectViewRequestArgs<'a> {
   #[inline]
@@ -969,6 +1101,18 @@ impl<'a> Default for ProjectViewRequestArgs<'a> {
       view_matrix: None,
       z_cut: None,
       output_ed2d_path: None, // required field
+      source_path: None,
+      meta_json_path: None,
+      hidden_node_ids: None,
+      section_kind: 0,
+      cutting_polyline: None,
+      section_parent_matrix: None,
+      section_flip: false,
+      section_depth_mm: 0.0,
+      detail_clip: None,
+      break_axis: 0,
+      break_intervals: None,
+      break_gap_mm: 5.0,
     }
   }
 }
@@ -1003,6 +1147,54 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> ProjectViewRequestBuilder<'a, '
     self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ProjectViewRequest::VT_OUTPUT_ED2D_PATH, output_ed2d_path);
   }
   #[inline]
+  pub fn add_source_path(&mut self, source_path: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ProjectViewRequest::VT_SOURCE_PATH, source_path);
+  }
+  #[inline]
+  pub fn add_meta_json_path(&mut self, meta_json_path: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ProjectViewRequest::VT_META_JSON_PATH, meta_json_path);
+  }
+  #[inline]
+  pub fn add_hidden_node_ids(&mut self, hidden_node_ids: flatbuffers::WIPOffset<flatbuffers::Vector<'b , u32>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ProjectViewRequest::VT_HIDDEN_NODE_IDS, hidden_node_ids);
+  }
+  #[inline]
+  pub fn add_section_kind(&mut self, section_kind: u8) {
+    self.fbb_.push_slot::<u8>(ProjectViewRequest::VT_SECTION_KIND, section_kind, 0);
+  }
+  #[inline]
+  pub fn add_cutting_polyline(&mut self, cutting_polyline: flatbuffers::WIPOffset<flatbuffers::Vector<'b , f64>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ProjectViewRequest::VT_CUTTING_POLYLINE, cutting_polyline);
+  }
+  #[inline]
+  pub fn add_section_parent_matrix(&mut self, section_parent_matrix: flatbuffers::WIPOffset<flatbuffers::Vector<'b , f64>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ProjectViewRequest::VT_SECTION_PARENT_MATRIX, section_parent_matrix);
+  }
+  #[inline]
+  pub fn add_section_flip(&mut self, section_flip: bool) {
+    self.fbb_.push_slot::<bool>(ProjectViewRequest::VT_SECTION_FLIP, section_flip, false);
+  }
+  #[inline]
+  pub fn add_section_depth_mm(&mut self, section_depth_mm: f64) {
+    self.fbb_.push_slot::<f64>(ProjectViewRequest::VT_SECTION_DEPTH_MM, section_depth_mm, 0.0);
+  }
+  #[inline]
+  pub fn add_detail_clip(&mut self, detail_clip: flatbuffers::WIPOffset<flatbuffers::Vector<'b , f64>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ProjectViewRequest::VT_DETAIL_CLIP, detail_clip);
+  }
+  #[inline]
+  pub fn add_break_axis(&mut self, break_axis: u8) {
+    self.fbb_.push_slot::<u8>(ProjectViewRequest::VT_BREAK_AXIS, break_axis, 0);
+  }
+  #[inline]
+  pub fn add_break_intervals(&mut self, break_intervals: flatbuffers::WIPOffset<flatbuffers::Vector<'b , f64>>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ProjectViewRequest::VT_BREAK_INTERVALS, break_intervals);
+  }
+  #[inline]
+  pub fn add_break_gap_mm(&mut self, break_gap_mm: f64) {
+    self.fbb_.push_slot::<f64>(ProjectViewRequest::VT_BREAK_GAP_MM, break_gap_mm, 5.0);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> ProjectViewRequestBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     ProjectViewRequestBuilder {
@@ -1028,6 +1220,18 @@ impl core::fmt::Debug for ProjectViewRequest<'_> {
       ds.field("view_matrix", &self.view_matrix());
       ds.field("z_cut", &self.z_cut());
       ds.field("output_ed2d_path", &self.output_ed2d_path());
+      ds.field("source_path", &self.source_path());
+      ds.field("meta_json_path", &self.meta_json_path());
+      ds.field("hidden_node_ids", &self.hidden_node_ids());
+      ds.field("section_kind", &self.section_kind());
+      ds.field("cutting_polyline", &self.cutting_polyline());
+      ds.field("section_parent_matrix", &self.section_parent_matrix());
+      ds.field("section_flip", &self.section_flip());
+      ds.field("section_depth_mm", &self.section_depth_mm());
+      ds.field("detail_clip", &self.detail_clip());
+      ds.field("break_axis", &self.break_axis());
+      ds.field("break_intervals", &self.break_intervals());
+      ds.field("break_gap_mm", &self.break_gap_mm());
       ds.finish()
   }
 }
@@ -1147,6 +1351,7 @@ impl<'a> ExportVectorRequest<'a> {
   pub const VT_ED2D_PATH: flatbuffers::VOffsetT = 4;
   pub const VT_FORMAT: flatbuffers::VOffsetT = 6;
   pub const VT_OUTPUT_PATH: flatbuffers::VOffsetT = 8;
+  pub const VT_OVERLAY_JSON: flatbuffers::VOffsetT = 10;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -1158,6 +1363,7 @@ impl<'a> ExportVectorRequest<'a> {
     args: &'args ExportVectorRequestArgs<'args>
   ) -> flatbuffers::WIPOffset<ExportVectorRequest<'bldr>> {
     let mut builder = ExportVectorRequestBuilder::new(_fbb);
+    if let Some(x) = args.overlay_json { builder.add_overlay_json(x); }
     if let Some(x) = args.output_path { builder.add_output_path(x); }
     if let Some(x) = args.ed2d_path { builder.add_ed2d_path(x); }
     builder.add_format(args.format);
@@ -1186,6 +1392,13 @@ impl<'a> ExportVectorRequest<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(ExportVectorRequest::VT_OUTPUT_PATH, None).unwrap()}
   }
+  #[inline]
+  pub fn overlay_json(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(ExportVectorRequest::VT_OVERLAY_JSON, None)}
+  }
 }
 
 impl flatbuffers::Verifiable for ExportVectorRequest<'_> {
@@ -1198,6 +1411,7 @@ impl flatbuffers::Verifiable for ExportVectorRequest<'_> {
      .visit_field::<flatbuffers::ForwardsUOffset<&str>>("ed2d_path", Self::VT_ED2D_PATH, true)?
      .visit_field::<ExportFormat>("format", Self::VT_FORMAT, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<&str>>("output_path", Self::VT_OUTPUT_PATH, true)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("overlay_json", Self::VT_OVERLAY_JSON, false)?
      .finish();
     Ok(())
   }
@@ -1206,6 +1420,7 @@ pub struct ExportVectorRequestArgs<'a> {
     pub ed2d_path: Option<flatbuffers::WIPOffset<&'a str>>,
     pub format: ExportFormat,
     pub output_path: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub overlay_json: Option<flatbuffers::WIPOffset<&'a str>>,
 }
 impl<'a> Default for ExportVectorRequestArgs<'a> {
   #[inline]
@@ -1214,6 +1429,7 @@ impl<'a> Default for ExportVectorRequestArgs<'a> {
       ed2d_path: None, // required field
       format: ExportFormat::Dxf,
       output_path: None, // required field
+      overlay_json: None,
     }
   }
 }
@@ -1234,6 +1450,10 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> ExportVectorRequestBuilder<'a, 
   #[inline]
   pub fn add_output_path(&mut self, output_path: flatbuffers::WIPOffset<&'b  str>) {
     self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ExportVectorRequest::VT_OUTPUT_PATH, output_path);
+  }
+  #[inline]
+  pub fn add_overlay_json(&mut self, overlay_json: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ExportVectorRequest::VT_OVERLAY_JSON, overlay_json);
   }
   #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> ExportVectorRequestBuilder<'a, 'b, A> {
@@ -1258,6 +1478,7 @@ impl core::fmt::Debug for ExportVectorRequest<'_> {
       ds.field("ed2d_path", &self.ed2d_path());
       ds.field("format", &self.format());
       ds.field("output_path", &self.output_path());
+      ds.field("overlay_json", &self.overlay_json());
       ds.finish()
   }
 }
@@ -1838,6 +2059,8 @@ impl<'a> ProjectionReadyResponse<'a> {
   pub const VT_SEGMENT_COUNT: flatbuffers::VOffsetT = 6;
   pub const VT_BBOX_2D_MM: flatbuffers::VOffsetT = 8;
   pub const VT_ELAPSED_MS: flatbuffers::VOffsetT = 10;
+  pub const VT_CUT_LOOPS_JSON: flatbuffers::VOffsetT = 12;
+  pub const VT_CANCELLED: flatbuffers::VOffsetT = 14;
 
   #[inline]
   pub unsafe fn init_from_table(table: flatbuffers::Table<'a>) -> Self {
@@ -1850,9 +2073,11 @@ impl<'a> ProjectionReadyResponse<'a> {
   ) -> flatbuffers::WIPOffset<ProjectionReadyResponse<'bldr>> {
     let mut builder = ProjectionReadyResponseBuilder::new(_fbb);
     builder.add_elapsed_ms(args.elapsed_ms);
+    if let Some(x) = args.cut_loops_json { builder.add_cut_loops_json(x); }
     if let Some(x) = args.bbox_2d_mm { builder.add_bbox_2d_mm(x); }
     builder.add_segment_count(args.segment_count);
     if let Some(x) = args.ed2d_path { builder.add_ed2d_path(x); }
+    builder.add_cancelled(args.cancelled);
     builder.finish()
   }
 
@@ -1885,6 +2110,20 @@ impl<'a> ProjectionReadyResponse<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<f64>(ProjectionReadyResponse::VT_ELAPSED_MS, Some(0.0)).unwrap()}
   }
+  #[inline]
+  pub fn cut_loops_json(&self) -> Option<&'a str> {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<flatbuffers::ForwardsUOffset<&str>>(ProjectionReadyResponse::VT_CUT_LOOPS_JSON, None)}
+  }
+  #[inline]
+  pub fn cancelled(&self) -> bool {
+    // Safety:
+    // Created from valid Table for this object
+    // which contains a valid value in this slot
+    unsafe { self._tab.get::<bool>(ProjectionReadyResponse::VT_CANCELLED, Some(false)).unwrap()}
+  }
 }
 
 impl flatbuffers::Verifiable for ProjectionReadyResponse<'_> {
@@ -1898,6 +2137,8 @@ impl flatbuffers::Verifiable for ProjectionReadyResponse<'_> {
      .visit_field::<u32>("segment_count", Self::VT_SEGMENT_COUNT, false)?
      .visit_field::<flatbuffers::ForwardsUOffset<flatbuffers::Vector<'_, f64>>>("bbox_2d_mm", Self::VT_BBOX_2D_MM, false)?
      .visit_field::<f64>("elapsed_ms", Self::VT_ELAPSED_MS, false)?
+     .visit_field::<flatbuffers::ForwardsUOffset<&str>>("cut_loops_json", Self::VT_CUT_LOOPS_JSON, false)?
+     .visit_field::<bool>("cancelled", Self::VT_CANCELLED, false)?
      .finish();
     Ok(())
   }
@@ -1907,6 +2148,8 @@ pub struct ProjectionReadyResponseArgs<'a> {
     pub segment_count: u32,
     pub bbox_2d_mm: Option<flatbuffers::WIPOffset<flatbuffers::Vector<'a, f64>>>,
     pub elapsed_ms: f64,
+    pub cut_loops_json: Option<flatbuffers::WIPOffset<&'a str>>,
+    pub cancelled: bool,
 }
 impl<'a> Default for ProjectionReadyResponseArgs<'a> {
   #[inline]
@@ -1916,6 +2159,8 @@ impl<'a> Default for ProjectionReadyResponseArgs<'a> {
       segment_count: 0,
       bbox_2d_mm: None,
       elapsed_ms: 0.0,
+      cut_loops_json: None,
+      cancelled: false,
     }
   }
 }
@@ -1942,6 +2187,14 @@ impl<'a: 'b, 'b, A: flatbuffers::Allocator + 'a> ProjectionReadyResponseBuilder<
     self.fbb_.push_slot::<f64>(ProjectionReadyResponse::VT_ELAPSED_MS, elapsed_ms, 0.0);
   }
   #[inline]
+  pub fn add_cut_loops_json(&mut self, cut_loops_json: flatbuffers::WIPOffset<&'b  str>) {
+    self.fbb_.push_slot_always::<flatbuffers::WIPOffset<_>>(ProjectionReadyResponse::VT_CUT_LOOPS_JSON, cut_loops_json);
+  }
+  #[inline]
+  pub fn add_cancelled(&mut self, cancelled: bool) {
+    self.fbb_.push_slot::<bool>(ProjectionReadyResponse::VT_CANCELLED, cancelled, false);
+  }
+  #[inline]
   pub fn new(_fbb: &'b mut flatbuffers::FlatBufferBuilder<'a, A>) -> ProjectionReadyResponseBuilder<'a, 'b, A> {
     let start = _fbb.start_table();
     ProjectionReadyResponseBuilder {
@@ -1963,6 +2216,8 @@ impl core::fmt::Debug for ProjectionReadyResponse<'_> {
       ds.field("segment_count", &self.segment_count());
       ds.field("bbox_2d_mm", &self.bbox_2d_mm());
       ds.field("elapsed_ms", &self.elapsed_ms());
+      ds.field("cut_loops_json", &self.cut_loops_json());
+      ds.field("cancelled", &self.cancelled());
       ds.finish()
   }
 }

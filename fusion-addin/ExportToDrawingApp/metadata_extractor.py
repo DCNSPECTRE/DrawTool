@@ -82,8 +82,9 @@ def write_metadata_sidecar(
     design_name: str,
     step_path: Path,
     occurrences: List[OccurrenceRecord],
+    units: str = "mm",
 ) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_metadata_payload(design_name, step_path, occurrences)
+    payload = build_metadata_payload(design_name, step_path, occurrences, units=units)
     output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return output_path

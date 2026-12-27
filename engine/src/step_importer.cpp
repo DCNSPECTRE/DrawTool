@@ -4,19 +4,24 @@
 #include <Bnd_Box.hxx>
 #include <BRepBndLib.hxx>
 #include <Interface_Static.hxx>
+#include <Standard_Failure.hxx>
 #include <STEPCAFControl_Reader.hxx>
 #include <TCollection_AsciiString.hxx>
 #include <TCollection_ExtendedString.hxx>
+#include <TCollection_HAsciiString.hxx>
 #include <TDataStd_Name.hxx>
+#include <TDataStd_TreeNode.hxx>
 #include <TDF_Label.hxx>
 #include <TDF_LabelSequence.hxx>
 #include <TDF_Tool.hxx>
 #include <TDocStd_Document.hxx>
 #include <TopLoc_Location.hxx>
 #include <XCAFApp_Application.hxx>
+#include <XCAFDoc.hxx>
 #include <XCAFDoc_ColorTool.hxx>
 #include <XCAFDoc_DocumentTool.hxx>
 #include <XCAFDoc_LayerTool.hxx>
+#include <XCAFDoc_MaterialTool.hxx>
 #include <XCAFDoc_ShapeTool.hxx>
 #include <gp_Trsf.hxx>
 
@@ -192,6 +197,47 @@ std::string resolveLabelLayer(const Handle(XCAFDoc_LayerTool)& layer_tool,
   return fallback_layer;
 }
 
+struct MaterialInfo {
+  std::string name;
+  std::string description;
+};
+
+MaterialInfo resolveLabelMaterial(const Handle(XCAFDoc_MaterialTool)& material_tool,
+                                  const TDF_Label& label) {
+  MaterialInfo info;
+  if (material_tool.IsNull()) return info;
+  try {
+    TDF_Label mat_label;
+    Handle(TDataStd_TreeNode) tree_node;
+    if (label.FindAttribute(XCAFDoc::MaterialRefGUID(), tree_node) &&
+        !tree_node.IsNull() && tree_node->HasFather()) {
+      mat_label = tree_node->Father()->Label();
+    } else if (material_tool->IsMaterial(label)) {
+      mat_label = label;
+    } else {
+      return info;
+    }
+
+    Handle(TCollection_HAsciiString) mat_name;
+    Handle(TCollection_HAsciiString) mat_desc;
+    Standard_Real density = 0.0;
+    Handle(TCollection_HAsciiString) dens_name;
+    Handle(TCollection_HAsciiString) dens_val_type;
+    if (material_tool->GetMaterial(mat_label, mat_name, mat_desc, density,
+                                   dens_name, dens_val_type)) {
+      if (!mat_name.IsNull() && mat_name->Length() > 0) {
+        info.name = mat_name->ToCString();
+      }
+      if (!mat_desc.IsNull() && mat_desc->Length() > 0) {
+        info.description = mat_desc->ToCString();
+      }
+    }
+  } catch (const Standard_Failure&) {
+    return {};
+  }
+  return info;
+}
+
 std::array<double, 16> trsfToRowMajor(const gp_Trsf& trsf) {
   return {
       trsf.Value(1, 1), trsf.Value(1, 2), trsf.Value(1, 3), trsf.Value(1, 4),
@@ -204,13 +250,36 @@ std::array<double, 16> trsfToRowMajor(const gp_Trsf& trsf) {
 struct FusionMetaOverride {
   std::optional<uint32_t> rgba;
   bool suppressed = false;
+  std::string full_path;
   std::string part_number;
+  std::string description;
   std::string material;
+  double mass_kg = 0.0;
+  bool has_mass = false;
+  std::map<std::string, std::string> custom_properties;
 };
 
-std::unordered_map<std::string, FusionMetaOverride> loadFusionMetaOverrides(
+struct FusionMetaMap {
+  std::unordered_map<std::string, FusionMetaOverride> by_full_path;
+  std::unordered_map<std::string, FusionMetaOverride> by_name;
+
+  const FusionMetaOverride* find(const std::string& full_path,
+                                 const std::string& name) const {
+    if (!full_path.empty()) {
+      if (auto it = by_full_path.find(full_path); it != by_full_path.end()) {
+        return &it->second;
+      }
+    }
+    if (auto it = by_name.find(name); it != by_name.end()) {
+      return &it->second;
+    }
+    return nullptr;
+  }
+};
+
+FusionMetaMap loadFusionMetaOverrides(
     const std::optional<std::filesystem::path>& meta_path) {
-  std::unordered_map<std::string, FusionMetaOverride> result;
+  FusionMetaMap result;
   if (!meta_path.has_value() || meta_path->empty() ||
       !std::filesystem::exists(*meta_path)) {
     return result;
@@ -226,6 +295,10 @@ std::unordered_map<std::string, FusionMetaOverride> loadFusionMetaOverrides(
       for (const auto& item : doc["occurrences"]) {
         if (!item.contains("name") || !item["name"].is_string()) continue;
         FusionMetaOverride ov;
+        const std::string name = item["name"].get<std::string>();
+        if (item.contains("fullPath") && item["fullPath"].is_string()) {
+          ov.full_path = item["fullPath"].get<std::string>();
+        }
         if (item.contains("suppressed") && item["suppressed"].is_boolean()) {
           ov.suppressed = item["suppressed"].get<bool>();
         }
@@ -241,10 +314,31 @@ std::unordered_map<std::string, FusionMetaOverride> loadFusionMetaOverrides(
         if (item.contains("partNumber") && item["partNumber"].is_string()) {
           ov.part_number = item["partNumber"].get<std::string>();
         }
+        if (item.contains("description") && item["description"].is_string()) {
+          ov.description = item["description"].get<std::string>();
+        }
         if (item.contains("material") && item["material"].is_string()) {
           ov.material = item["material"].get<std::string>();
         }
-        result[item["name"].get<std::string>()] = std::move(ov);
+        if (item.contains("massKg") && item["massKg"].is_number()) {
+          ov.mass_kg = item["massKg"].get<double>();
+          ov.has_mass = true;
+        }
+        if (item.contains("customProperties") && item["customProperties"].is_object()) {
+          for (const auto& [k, v] : item["customProperties"].items()) {
+            if (v.is_string()) {
+              ov.custom_properties[k] = v.get<std::string>();
+            } else if (v.is_number() || v.is_boolean()) {
+              ov.custom_properties[k] = v.dump();
+            }
+          }
+        }
+        if (!ov.full_path.empty()) {
+          result.by_full_path[ov.full_path] = ov;
+        }
+        if (result.by_name.find(name) == result.by_name.end()) {
+          result.by_name[name] = std::move(ov);
+        }
       }
     }
   } catch (...) {
@@ -258,17 +352,19 @@ class XcafTraverser {
   XcafTraverser(const Handle(XCAFDoc_ShapeTool)& shape_tool,
                 const Handle(XCAFDoc_ColorTool)& color_tool,
                 const Handle(XCAFDoc_LayerTool)& layer_tool,
-                const std::unordered_map<std::string, FusionMetaOverride>& overrides,
+                const Handle(XCAFDoc_MaterialTool)& material_tool,
+                const FusionMetaMap& overrides,
                 XcafScene& scene)
       : shape_tool_(shape_tool),
         color_tool_(color_tool),
         layer_tool_(layer_tool),
+        material_tool_(material_tool),
         overrides_(overrides),
         scene_(scene) {}
 
   void traverseRoot(const TDF_Label& label) {
     gp_Trsf identity;
-    visit(label, format::kInvalidNodeId, identity, 0xFFD0D5DDu, "0");
+    visit(label, format::kInvalidNodeId, identity, 0xFFD0D5DDu, "0", "");
   }
 
  private:
@@ -309,7 +405,8 @@ class XcafTraverser {
              uint32_t parent_node_id,
              const gp_Trsf& parent_trsf,
              uint32_t inherited_rgba,
-             const std::string& inherited_layer) {
+             const std::string& inherited_layer,
+             const std::string& parent_path) {
     TopLoc_Location local_loc = XCAFDoc_ShapeTool::GetLocation(label);
     gp_Trsf current_trsf = parent_trsf * local_loc.Transformation();
 
@@ -329,6 +426,9 @@ class XcafTraverser {
       name = "Part_" + std::to_string(scene_.nodes.size() + 1);
     }
 
+    const std::string full_path =
+        parent_path.empty() ? name : (parent_path + "/" + name);
+
     uint32_t rgba = resolveLabelColor(color_tool_, label, inherited_rgba);
     if (rgba == inherited_rgba && target_label != label) {
       rgba = resolveLabelColor(color_tool_, target_label, inherited_rgba);
@@ -339,18 +439,29 @@ class XcafTraverser {
       layer = resolveLabelLayer(layer_tool_, target_label, inherited_layer);
     }
 
+    MaterialInfo mat_info = resolveLabelMaterial(material_tool_, label);
+    if (mat_info.name.empty() && mat_info.description.empty() && target_label != label) {
+      mat_info = resolveLabelMaterial(material_tool_, target_label);
+    }
+
     uint32_t flags = 0;
     if (shape_tool_->IsAssembly(target_label)) {
       flags |= format::kNodeFlagAssembly;
     }
 
     std::string bom_part_number;
-    std::string bom_material;
-    if (auto ov = overrides_.find(name); ov != overrides_.end()) {
-      if (ov->second.rgba.has_value()) rgba = *ov->second.rgba;
-      if (ov->second.suppressed) flags |= format::kNodeFlagSuppressed;
-      bom_part_number = ov->second.part_number;
-      bom_material = ov->second.material;
+    std::string bom_description = mat_info.description;
+    std::string bom_material = mat_info.name;
+    double bom_mass_kg = 0.0;
+    std::map<std::string, std::string> custom_properties;
+    if (const auto* ov = overrides_.find(full_path, name); ov != nullptr) {
+      if (ov->rgba.has_value()) rgba = *ov->rgba;
+      if (ov->suppressed) flags |= format::kNodeFlagSuppressed;
+      if (!ov->part_number.empty()) bom_part_number = ov->part_number;
+      if (!ov->description.empty()) bom_description = ov->description;
+      if (!ov->material.empty()) bom_material = ov->material;
+      if (ov->has_mass) bom_mass_kg = ov->mass_kg;
+      custom_properties = ov->custom_properties;
     }
 
     uint32_t node_id = static_cast<uint32_t>(scene_.nodes.size());
@@ -362,8 +473,12 @@ class XcafTraverser {
     node.rgba = rgba;
     node.flags = flags;
     node.entry_key = readLabelEntry(label);
+    node.full_path = full_path;
     node.bom_part_number = std::move(bom_part_number);
+    node.bom_description = std::move(bom_description);
     node.bom_material = std::move(bom_material);
+    node.bom_mass_kg = bom_mass_kg;
+    node.custom_properties = std::move(custom_properties);
     scene_.nodes.push_back(std::move(node));
 
     if ((flags & format::kNodeFlagSuppressed) != 0) {
@@ -374,7 +489,7 @@ class XcafTraverser {
       TDF_LabelSequence components;
       shape_tool_->GetComponents(target_label, components, Standard_False);
       for (Standard_Integer i = 1; i <= components.Length(); ++i) {
-        visit(components.Value(i), node_id, current_trsf, rgba, layer);
+        visit(components.Value(i), node_id, current_trsf, rgba, layer, full_path);
       }
       return;
     }
@@ -418,7 +533,8 @@ class XcafTraverser {
   Handle(XCAFDoc_ShapeTool) shape_tool_;
   Handle(XCAFDoc_ColorTool) color_tool_;
   Handle(XCAFDoc_LayerTool) layer_tool_;
-  const std::unordered_map<std::string, FusionMetaOverride>& overrides_;
+  Handle(XCAFDoc_MaterialTool) material_tool_;
+  const FusionMetaMap& overrides_;
   XcafScene& scene_;
   std::unordered_map<std::string, uint32_t> proto_map_;
   std::unordered_map<std::string, uint32_t> layer_ids_;
@@ -469,9 +585,16 @@ ImportResult populateSceneFromXcafDoc(const Handle(TDocStd_Document)& doc,
   Handle(XCAFDoc_ShapeTool) shape_tool = XCAFDoc_DocumentTool::ShapeTool(doc->Main());
   Handle(XCAFDoc_ColorTool) color_tool = XCAFDoc_DocumentTool::ColorTool(doc->Main());
   Handle(XCAFDoc_LayerTool) layer_tool = XCAFDoc_DocumentTool::LayerTool(doc->Main());
+  Handle(XCAFDoc_MaterialTool) material_tool;
+  try {
+    material_tool = XCAFDoc_DocumentTool::MaterialTool(doc->Main());
+  } catch (const Standard_Failure&) {
+    material_tool.Nullify();
+  }
 
   auto overrides = loadFusionMetaOverrides(options.meta_json_path);
-  XcafTraverser traverser(shape_tool, color_tool, layer_tool, overrides, res.scene);
+  XcafTraverser traverser(shape_tool, color_tool, layer_tool, material_tool,
+                          overrides, res.scene);
 
   TDF_LabelSequence free_shapes;
   shape_tool->GetFreeShapes(free_shapes);

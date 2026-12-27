@@ -6,6 +6,7 @@ import {
 } from "@shared/cache-format/edrawcache_format";
 
 export interface GeometryStoreSnapshot {
+  viewId?: number;
   segmentCount: number;
   originXMm: number;
   originYMm: number;
@@ -18,9 +19,9 @@ export interface GeometryStoreSnapshot {
   revision: number;
 }
 
-// Off-React typed-array storage for 1,000,000+ projected 2D segments in f64 mm.
-class GeometryStore {
-  private snapshot: GeometryStoreSnapshot = {
+function createEmptySnapshot(revision: number, viewId?: number): GeometryStoreSnapshot {
+  return {
+    ...(viewId !== undefined ? { viewId } : {}),
     segmentCount: 0,
     originXMm: 0,
     originYMm: 0,
@@ -30,14 +31,67 @@ class GeometryStore {
     layerIds: new Uint32Array(0),
     entityIds: new Uint32Array(0),
     styleFlags: new Uint32Array(0),
-    revision: 0,
+    revision,
   };
+}
+
+// Off-React typed-array storage for 1,000,000+ projected 2D segments in f64 mm across multiple views.
+class GeometryStore {
+  private readonly views = new Map<number, GeometryStoreSnapshot>();
+  private activeViewId = 1;
+  private revisionSeq = 0;
+  private readonly emptySnapshot: GeometryStoreSnapshot = createEmptySnapshot(0);
 
   private listeners = new Set<() => void>();
 
-  loadFromEd2dBuffer(buffer: ArrayBuffer): GeometryStoreSnapshot {
+  setViewSnapshot(
+    viewId: number,
+    snapshot: Omit<GeometryStoreSnapshot, "revision"> & { revision?: number }
+  ): GeometryStoreSnapshot {
+    const stored: GeometryStoreSnapshot = {
+      ...snapshot,
+      viewId,
+      revision: ++this.revisionSeq,
+    };
+    this.views.set(viewId, stored);
+    this.notify();
+    return stored;
+  }
+
+  getViewSnapshot(viewId: number): GeometryStoreSnapshot | undefined {
+    return this.views.get(viewId);
+  }
+
+  getAllViewSnapshots(): Map<number, GeometryStoreSnapshot> {
+    return new Map(this.views);
+  }
+
+  deleteViewSnapshot(viewId: number): void {
+    if (this.views.delete(viewId)) {
+      this.notify();
+    }
+  }
+
+  setActiveViewId(viewId: number): void {
+    if (this.activeViewId !== viewId) {
+      this.activeViewId = viewId;
+      this.notify();
+    }
+  }
+
+  getActiveViewId(): number {
+    return this.activeViewId;
+  }
+
+  loadFromEd2dBuffer(buffer: ArrayBuffer, viewId?: number): GeometryStoreSnapshot {
     const decoded: DecodedProjection2D = decodeProjection2DBuffer(buffer);
-    this.snapshot = {
+    const targetViewId =
+      viewId !== undefined ? viewId : decoded.viewId > 0 ? decoded.viewId : this.activeViewId;
+    if (viewId === undefined) {
+      this.activeViewId = targetViewId;
+    }
+    const snapshot: GeometryStoreSnapshot = {
+      viewId: targetViewId,
       segmentCount: decoded.segmentCount,
       originXMm: decoded.originXMm,
       originYMm: decoded.originYMm,
@@ -47,13 +101,14 @@ class GeometryStore {
       layerIds: decoded.layerIds,
       entityIds: decoded.entityIds,
       styleFlags: decoded.styleFlags,
-      revision: this.snapshot.revision + 1,
+      revision: ++this.revisionSeq,
     };
+    this.views.set(targetViewId, snapshot);
     this.notify();
-    return this.snapshot;
+    return snapshot;
   }
 
-  loadDemoFacilityFloorplan(): GeometryStoreSnapshot {
+  loadDemoFacilityFloorplan(viewId?: number): GeometryStoreSnapshot {
     // 6-bay industrial site layout in real-world millimeters (48m x 24m)
     const segs: Array<[number, number, number, number, number, number, number, number]> = [];
     const pushSeg = (
@@ -147,7 +202,9 @@ class GeometryStore {
       maxY = Math.max(maxY, y0, y1);
     }
 
-    this.snapshot = {
+    const targetViewId = viewId ?? this.activeViewId;
+    const snapshot: GeometryStoreSnapshot = {
+      viewId: targetViewId,
       segmentCount: n,
       originXMm: (minX + maxX) * 0.5,
       originYMm: (minY + maxY) * 0.5,
@@ -157,19 +214,26 @@ class GeometryStore {
       layerIds,
       entityIds,
       styleFlags,
-      revision: this.snapshot.revision + 1,
+      revision: ++this.revisionSeq,
     };
+    this.views.set(targetViewId, snapshot);
     this.notify();
-    return this.snapshot;
+    return snapshot;
   }
 
   getSnapshot(): GeometryStoreSnapshot {
-    return this.snapshot;
+    return this.views.get(this.activeViewId) ?? this.emptySnapshot;
   }
 
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  clearForTests(): void {
+    this.views.clear();
+    this.activeViewId = 1;
+    this.notify();
   }
 
   private notify(): void {

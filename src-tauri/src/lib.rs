@@ -5,15 +5,18 @@ mod commands;
 mod deep_link;
 mod ipc_client;
 #[allow(unused_imports, dead_code, clippy::all)]
+#[allow(unknown_lints, mismatched_lifetime_syntaxes)]
 mod ipc_generated;
 mod project_db;
 mod sidecar;
 
-use crate::deep_link::{parse_cli_args, parse_edraw_uri};
+use crate::deep_link::{parse_cli_args, parse_edraw_uri, LaunchTarget};
 use crate::sidecar::SidecarManager;
-use std::sync::Arc;
-use tauri::Emitter;
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
+
+pub struct PendingLaunchState(pub Mutex<Option<LaunchTarget>>);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -23,10 +26,15 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_deep_link::init())
         .manage(Arc::new(SidecarManager::new()))
+        .manage(PendingLaunchState(Mutex::new(None)))
         .setup(|app| {
             let handle = app.handle().clone();
 
             if let Some(target) = parse_cli_args(std::env::args()) {
+                if let Some(pending) = handle.try_state::<PendingLaunchState>() {
+                    *pending.0.lock().expect("pending launch mutex poisoned") =
+                        Some(target.clone());
+                }
                 let _ = handle.emit("drawtool://open-model", target);
             }
 
@@ -34,6 +42,10 @@ pub fn run() {
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
                     if let Some(target) = parse_edraw_uri(url.as_str()) {
+                        if let Some(pending) = deep_handle.try_state::<PendingLaunchState>() {
+                            *pending.0.lock().expect("pending launch mutex poisoned") =
+                                Some(target.clone());
+                        }
                         let _ = deep_handle.emit("drawtool://open-model", target);
                     }
                 }
@@ -44,10 +56,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::engine_ping,
             commands::import_3d_model,
+            commands::load_edraw_cache,
             commands::project_view_binary,
+            commands::project_view_ext,
+            commands::read_ed2d_binary,
+            commands::cancel_projection,
             commands::save_edraw_project,
             commands::open_edraw_project,
             commands::export_vector,
+            commands::take_pending_launch_target,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DrawTool Tauri application");

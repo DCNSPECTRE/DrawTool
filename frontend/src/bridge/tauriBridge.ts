@@ -1,4 +1,4 @@
-import type { XcafTreeNode, ZCutPlaneConfig } from "@/types/cad";
+import type { ProjectionTier, XcafTreeNode, ZCutPlaneConfig } from "@/types/cad";
 
 export interface EnginePong {
   engineVersion: string;
@@ -23,6 +23,63 @@ export interface LaunchPayload {
   metaJsonPath?: string | null;
 }
 
+export type LaunchTarget = LaunchPayload;
+
+export type ExportFormat = "dxf" | "svg" | "pdf";
+
+export interface EngineExportInfo {
+  outputPath: string;
+  bytesWritten: number;
+}
+
+export type SectionProjectionKind = 0 | 1 | 2 | 3 | 4;
+export type BreakAxisKind = 0 | 1 | 2;
+
+export interface ProjectViewParams {
+  cachePath: string;
+  viewId: number;
+  viewMatrix: number[];
+  zCut: ZCutPlaneConfig;
+  mode?: ProjectionTier;
+  sourcePath?: string | null;
+  metaJsonPath?: string | null;
+  hiddenNodeIds?: number[];
+  sectionKind?: SectionProjectionKind;
+  cuttingPolyline?: number[];
+  sectionParentMatrix?: number[];
+  sectionFlip?: boolean;
+  sectionDepthMm?: number;
+  detailClip?: [number, number, number];
+  breakAxis?: BreakAxisKind;
+  breakIntervals?: number[];
+  breakGapMm?: number;
+}
+
+export interface ProjectedViewMeta {
+  ed2dPath: string;
+  viewId: number;
+  segmentCount: number;
+  cutLoopsJson?: string | null;
+  bbox2d: number[];
+  cancelled: boolean;
+  elapsedMs: number;
+}
+
+export interface ProjectionProgressEvent {
+  jobId: number;
+  stage: string;
+  percent: number;
+  message: string;
+}
+
+export interface ExportVectorParams {
+  ed2dPath?: string;
+  viewId?: number;
+  format: ExportFormat;
+  outputPath: string;
+  overlayJson?: string;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -30,6 +87,11 @@ export function isTauriRuntime(): boolean {
 async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<T>(cmd, args);
+}
+
+function toArrayBuffer(raw: ArrayBuffer | Uint8Array): ArrayBuffer {
+  if (raw instanceof ArrayBuffer) return raw;
+  return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
 }
 
 export async function pingEngine(): Promise<EnginePong> {
@@ -53,12 +115,13 @@ export async function importModelFile(
   });
 }
 
-export async function projectViewBinary(params: {
-  cachePath: string;
-  viewId: number;
-  viewMatrix: number[];
-  zCut: ZCutPlaneConfig;
-}): Promise<ArrayBuffer> {
+export async function loadEdrawCache(cachePath: string): Promise<ImportedModelSummary> {
+  return tauriInvoke<ImportedModelSummary>("load_edraw_cache", {
+    cachePath,
+  });
+}
+
+export async function projectViewBinary(params: ProjectViewParams): Promise<ArrayBuffer> {
   const raw = await tauriInvoke<ArrayBuffer | Uint8Array>("project_view_binary", {
     cachePath: params.cachePath,
     viewId: params.viewId,
@@ -67,8 +130,58 @@ export async function projectViewBinary(params: {
     zMinMm: params.zCut.zMinMm,
     zMaxMm: params.zCut.zMaxMm,
   });
-  if (raw instanceof ArrayBuffer) return raw;
-  return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+  return toArrayBuffer(raw);
+}
+
+export async function projectViewExt(params: ProjectViewParams): Promise<ProjectedViewMeta> {
+  return tauriInvoke<ProjectedViewMeta>("project_view_ext", {
+    params: {
+      cachePath: params.cachePath,
+      viewId: params.viewId,
+      viewMatrix: params.viewMatrix,
+      zCut: {
+        enabled: params.zCut.enabled,
+        zMinMm: params.zCut.zMinMm,
+        zMaxMm: params.zCut.zMaxMm,
+      },
+      mode: params.mode ?? "FastPreview",
+      sourcePath: params.sourcePath ?? null,
+      metaJsonPath: params.metaJsonPath ?? null,
+      hiddenNodeIds: params.hiddenNodeIds ?? [],
+      sectionKind: params.sectionKind ?? 0,
+      cuttingPolyline: params.cuttingPolyline ?? [],
+      sectionParentMatrix: params.sectionParentMatrix ?? [],
+      sectionFlip: params.sectionFlip ?? false,
+      sectionDepthMm: params.sectionDepthMm ?? 0,
+      detailClip: params.detailClip ? Array.from(params.detailClip) : [],
+      breakAxis: params.breakAxis ?? 0,
+      breakIntervals: params.breakIntervals ?? [],
+      breakGapMm: params.breakGapMm ?? 5,
+    },
+  });
+}
+
+export async function readEd2dBinary(ed2dPath: string): Promise<ArrayBuffer> {
+  const raw = await tauriInvoke<ArrayBuffer | Uint8Array>("read_ed2d_binary", {
+    ed2dPath,
+  });
+  return toArrayBuffer(raw);
+}
+
+export async function projectViewAndReadBuffer(
+  params: ProjectViewParams
+): Promise<{ meta: ProjectedViewMeta; buffer: ArrayBuffer | null }> {
+  const meta = await projectViewExt(params);
+  if (meta.cancelled) {
+    return { meta, buffer: null };
+  }
+  const buffer = await readEd2dBinary(meta.ed2dPath);
+  return { meta, buffer };
+}
+
+export async function cancelProjection(jobId?: number): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return tauriInvoke<boolean>("cancel_projection", { jobId: jobId ?? 0 });
 }
 
 export async function openModelDialog(): Promise<string | null> {
@@ -77,9 +190,44 @@ export async function openModelDialog(): Promise<string | null> {
   const selected = await open({
     multiple: false,
     filters: [
-      { name: "3D CAD Models", extensions: ["step", "stp", "iges", "igs", "gltf", "glb"] },
+      { name: "3D CAD Models", extensions: ["step", "stp", "iges", "igs", "gltf", "glb", "ifc"] },
       { name: "DrawTool Project", extensions: ["edraw"] },
     ],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function openEdrawProjectDialog(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "DrawTool Project", extensions: ["edraw"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function saveEdrawProjectDialog(defaultName?: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const selected = await save({
+    defaultPath: defaultName ?? "drawing.edraw",
+    filters: [{ name: "DrawTool Project", extensions: ["edraw"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function saveVectorExportDialog(
+  format: ExportFormat,
+  defaultName?: string
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const label =
+    format === "dxf" ? "AutoCAD DXF R2010" : format === "svg" ? "SVG Vector" : "PDF Document";
+  const selected = await save({
+    defaultPath: defaultName ?? `drawing.${format}`,
+    filters: [{ name: label, extensions: [format] }],
   });
   return typeof selected === "string" ? selected : null;
 }
@@ -95,17 +243,40 @@ export async function saveEdrawProject(
   });
 }
 
+export async function openEdrawProject(projectPath: string): Promise<string> {
+  return tauriInvoke<string>("open_edraw_project", {
+    projectPath,
+  });
+}
+
+export async function exportVector(params: ExportVectorParams): Promise<EngineExportInfo> {
+  return tauriInvoke<EngineExportInfo>("export_vector", {
+    ed2dPath: params.ed2dPath ?? null,
+    viewId: params.viewId ?? null,
+    format: params.format,
+    outputPath: params.outputPath,
+    overlayJson: params.overlayJson ?? null,
+  });
+}
+
 export async function exportVectorFile(
   ed2dPath: string,
-  format: "dxf" | "svg" | "pdf",
-  outputPath: string
+  format: ExportFormat,
+  outputPath: string,
+  overlayJson?: string
 ): Promise<void> {
   if (!isTauriRuntime()) return;
-  await tauriInvoke<void>("export_vector", {
+  await exportVector({
     ed2dPath,
     format,
     outputPath,
+    overlayJson,
   });
+}
+
+export async function takePendingLaunchTarget(): Promise<LaunchPayload | null> {
+  if (!isTauriRuntime()) return null;
+  return tauriInvoke<LaunchPayload | null>("take_pending_launch_target");
 }
 
 export async function listenForLaunchPayloads(
@@ -118,5 +289,21 @@ export async function listenForLaunchPayloads(
       onLaunch(event.payload);
     }
   });
+  return unlisten;
+}
+
+export async function listenForProjectionProgress(
+  onProgress: (ev: ProjectionProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisten = await listen<ProjectionProgressEvent>(
+    "drawtool://projection-progress",
+    (event) => {
+      if (event.payload) {
+        onProgress(event.payload);
+      }
+    }
+  );
   return unlisten;
 }

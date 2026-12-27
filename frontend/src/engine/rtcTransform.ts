@@ -8,6 +8,7 @@ export interface RtcGpuBuffers {
   endpointsF32: Float32Array;
   rgba: Uint32Array;
   layerIds: Uint32Array;
+  entityIds: Uint32Array;
   styleFlags: Uint32Array;
 }
 
@@ -55,6 +56,7 @@ export class RtcRebaser {
       endpointsF32,
       rgba: snapshot.rgba,
       layerIds: snapshot.layerIds,
+      entityIds: snapshot.entityIds,
       styleFlags: snapshot.styleFlags,
     };
     return this.cached;

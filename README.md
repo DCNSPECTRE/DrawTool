@@ -2,7 +2,7 @@
 
 > **Fusion --> Site Drawings**
 
-> **Project Status:** Phase 1 cross-platform monorepo scaffolding and vertical slice implemented (`aarch64-apple-darwin` primary dev, `x86_64-pc-windows-msvc` CI-verified).
+> **Project Status:** Phase 1 and Phase 2A, 2B, and 2C implemented — full 2D engineering drawing, dimensioning, BOM/ballooning, section/detail/break views, sheet layout, `.edraw` project persistence, zero-GPL DXF/SVG/PDF export, and Fusion add-in E2E bridge.
 
 DrawTool is a standalone, cross-platform desktop 2D engineering drawing, facility layout, and CAD drafting application built for **macOS Apple Silicon (`aarch64-apple-darwin`)** and **Windows x64 (`x86_64-pc-windows-msvc`)**. It is designed to ingest massive 3D site and facility assemblies (**1.5 GB to 3.8+ GB**) while preserving component RGB colors and assembly hierarchy, and to provide a complete 60 FPS 2D CAD drafting environment.
 
@@ -134,8 +134,9 @@ Initial development, compilation, and testing target **macOS Apple Silicon (`aar
 
 ---
 
-## Phase 1 Implementation Roadmap
+## Implementation Roadmap
 
-- [x] **Monorepo & CI Scaffolding:** `/src-tauri`, `/engine` (`CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`), `/frontend`, `/fusion-addin`, `/shared`, `/scripts`, and `.github/workflows/build-and-release.yml`.
-- [x] **macOS ARM64 Bootstrap:** Idempotent `/scripts/setup-macos.sh` + `/scripts/bundle-sidecar-libs.sh` to install dependencies, build `cad-engine-aarch64-apple-darwin`, stage dynamic libs, and launch `cargo tauri dev`.
-- [x] **Core Schemas, XCAF Loader, Binary Cache & Fast Preview Slice:** Cross-language `/shared` schemas (`ipc.fbs`, `EDRW`/`ED2D`), XCAF instanced STEP loader, `.edrawcache` mmap cache, parallel Fast Preview projection, and WebGL2 `f64`-RTC viewport.
+- [x] **Phase 1 — Monorepo & Core Vertical Slice:** `/src-tauri`, `/engine` (`CMakeLists.txt`, `CMakePresets.json`, `vcpkg.json`), `/frontend`, `/fusion-addin`, `/shared`, `/scripts`, `.github/workflows/build-and-release.yml`, macOS ARM64 bootstrap + `.dylib` bundling, XCAF instanced STEP loader, `.edrawcache` mmap cache, parallel Fast Preview projection, and WebGL2 `f64`-RTC viewport.
+- [x] **Phase 2A — Usable Drawing & Export Loop:** Standard view selector (Top/Front/Back/Left/Right/Isometric) + editable `Z_min`/`Z_max` bounds, Tier 2 `HLRBRep_PolyAlgo` & cancellable Tier 3 `HLRBRep_Algo`, Save/Open `.edraw` (6-table SQLite sync), composite DXF R2010 / SVG / PDF export, interactive Assembly Tree visibility/highlight, and automatic color-to-layer mapping.
+- [x] **Phase 2B — Dimensioning, Sketching & Sheets:** Linear, Baseline, Ordinate, Angular, Radial, and Diameter dimensions; 2D Sketch tools (Line, Polyline, Rectangle, Circle, Hatch) with Undo/Redo and vector export; ISO/ANSI/ARCH/Custom Roll sheet frames, zone grids, scaled viewports, and editable parametric Title Block tokens.
+- [x] **Phase 2C — BOM, Balloons, Derived Views & Fusion Bridge:** Live BOM table linked to XCAF tree with inline overrides & CSV export, magnetic balloon callouts & alignment, Section views with triangle-plane cut-fill hatching, Detail & Break views, hardened Fusion add-in E2E (`ExportToDrawingApp`), and optional out-of-process IFC conversion (`IfcConvert`).

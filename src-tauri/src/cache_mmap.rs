@@ -3,10 +3,10 @@ use crate::cache_format::{
     INVALID_NODE_ID, NODE_FLAG_ASSEMBLY, NODE_FLAG_SUPPRESSED, PROJ2D_MAGIC, PROJ2D_VERSION,
 };
 use memmap2::Mmap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -30,6 +30,46 @@ pub struct XcafNodeDto {
     pub is_assembly: bool,
     pub suppressed: bool,
     pub instance_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mass_kg: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_properties: Option<HashMap<String, String>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BomSidecarFile {
+    #[serde(default)]
+    nodes: HashMap<String, BomSidecarNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BomSidecarNode {
+    full_path: Option<String>,
+    part_number: Option<String>,
+    description: Option<String>,
+    material: Option<String>,
+    mass_kg: Option<f64>,
+    custom_properties: Option<HashMap<String, String>>,
+}
+
+fn load_bom_sidecar(cache_path: &Path) -> HashMap<String, BomSidecarNode> {
+    let bom_path = PathBuf::from(format!("{}.bom.json", cache_path.display()));
+    let Ok(raw) = std::fs::read_to_string(bom_path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<BomSidecarFile>(&raw)
+        .map(|f| f.nodes)
+        .unwrap_or_default()
 }
 
 fn read_unaligned_struct<T: Copy>(bytes: &[u8], offset: usize) -> Result<T, CacheMmapError> {
@@ -70,6 +110,8 @@ pub fn read_xcaf_tree_from_cache(cache_path: &Path) -> Result<Vec<XcafNodeDto>, 
         *instance_counts.entry(rec.node_id).or_insert(0) += 1;
     }
 
+    let mut bom_nodes = load_bom_sidecar(cache_path);
+
     let node_base = header.nodes_offset as usize;
     let node_size = std::mem::size_of::<XcafNodeRecord>();
     let mut nodes = Vec::with_capacity(header.node_count as usize);
@@ -86,6 +128,21 @@ pub fn read_xcaf_tree_from_cache(cache_path: &Path) -> Result<Vec<XcafNodeDto>, 
             }
         };
 
+        let bom = bom_nodes.remove(&rec.node_id.to_string());
+        let (full_path, part_number, description, material, mass_kg, custom_properties) =
+            if let Some(b) = bom {
+                (
+                    b.full_path.filter(|s| !s.is_empty()),
+                    b.part_number.filter(|s| !s.is_empty()),
+                    b.description.filter(|s| !s.is_empty()),
+                    b.material.filter(|s| !s.is_empty()),
+                    b.mass_kg,
+                    b.custom_properties.filter(|m| !m.is_empty()),
+                )
+            } else {
+                (None, None, None, None, None, None)
+            };
+
         nodes.push(XcafNodeDto {
             node_id: rec.node_id,
             parent_id: if rec.parent_id == INVALID_NODE_ID {
@@ -99,6 +156,12 @@ pub fn read_xcaf_tree_from_cache(cache_path: &Path) -> Result<Vec<XcafNodeDto>, 
             is_assembly: (rec.flags & NODE_FLAG_ASSEMBLY) != 0,
             suppressed: (rec.flags & NODE_FLAG_SUPPRESSED) != 0,
             instance_count: *instance_counts.get(&rec.node_id).unwrap_or(&0),
+            full_path,
+            part_number,
+            description,
+            material,
+            mass_kg,
+            custom_properties,
         });
     }
 

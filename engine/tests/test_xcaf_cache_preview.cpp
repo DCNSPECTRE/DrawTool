@@ -2,6 +2,7 @@
 #include "cad_engine/model_importer.hpp"
 #include "cad_engine/projection_pipeline.hpp"
 #include "cad_engine/vector_exporter.hpp"
+#include "edrawcache_format.hpp"
 
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
@@ -21,13 +22,17 @@
 #include <gp_Trsf.hxx>
 #include <gp_Vec.hxx>
 
+#include <nlohmann/json.hpp>
+
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <vector>
 
 #define CHECK(cond)                                                          \
   do {                                                                       \
@@ -119,6 +124,23 @@ std::string slurp(const std::filesystem::path& p) {
   return oss.str();
 }
 
+std::vector<drawtool::format::Segment2DRecord> readEd2dSegments(
+    const std::filesystem::path& p) {
+  std::ifstream ifs(p, std::ios::binary);
+  CHECK(ifs.is_open());
+  drawtool::format::Projection2DHeader hdr{};
+  ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+  CHECK(std::memcmp(hdr.magic, drawtool::format::kProj2DMagic, 4) == 0);
+  std::vector<drawtool::format::Segment2DRecord> segs(hdr.segment_count);
+  if (hdr.segment_count > 0) {
+    ifs.read(reinterpret_cast<char*>(segs.data()),
+             static_cast<std::streamsize>(
+                 segs.size() * sizeof(drawtool::format::Segment2DRecord)));
+  }
+  CHECK(ifs.good());
+  return segs;
+}
+
 }  // namespace
 
 int main() {
@@ -187,7 +209,7 @@ int main() {
   CHECK(proj_cut.segment_count > 0);
   CHECK(proj_cut.segment_count < proj_top.segment_count);
 
-  // 5) Zero-GPL DXF R2010, SVG, and PDF exports
+  // 5) Zero-GPL DXF R2010, SVG, and PDF exports (legacy no-overlay mode)
   const auto dxf_path = work_dir / "top_view.dxf";
   const auto svg_path = work_dir / "top_view.svg";
   const auto pdf_path = work_dir / "top_view.pdf";
@@ -204,11 +226,303 @@ int main() {
   CHECK(svg_text.find("<svg") != std::string::npos);
   CHECK(pdf_text.find("%PDF-1.4") == 0);
 
+  // 6) Phase 2: Fusion .meta.json BOM metadata + atomic .bom.json sidecar
+  const auto meta_path = work_dir / "facility_bay.meta.json";
+  {
+    nlohmann::json meta = {
+        {"schemaVersion", 1},
+        {"designName", "FacilityBay_01"},
+        {"units", "mm"},
+        {"occurrences",
+         nlohmann::json::array({
+             {
+                 {"name", "Girder_Mid"},
+                 {"partNumber", "PN-GIRDER-8700"},
+                 {"description", "Mezzanine Steel Girder"},
+                 {"material", "A36 Structural Steel"},
+                 {"massKg", 312.5},
+                 {"suppressed", false},
+                 {"customProperties", {{"Vendor", "AcmeSteel"}, {"Finish", "Primer"}}},
+             },
+         })},
+    };
+    std::ofstream mofs(meta_path);
+    mofs << meta.dump(2);
+  }
+  drawtool::ImportOptions meta_import_opts = import_opts;
+  meta_import_opts.meta_json_path = meta_path;
+  auto meta_imported = registry.importFile(meta_import_opts);
+  CHECK(meta_imported.ok);
+  const auto meta_cache_path = work_dir / "facility_bay_meta.edrawcache";
+  CHECK(drawtool::writeSceneCache(meta_imported.scene, meta_cache_path).ok);
+  const auto bom_path = std::filesystem::path(meta_cache_path.string() + ".bom.json");
+  CHECK(std::filesystem::exists(bom_path));
+  const auto bom_json = nlohmann::json::parse(slurp(bom_path));
+  CHECK(bom_json["schemaVersion"] == 1);
+  bool found_girder_bom = false;
+  for (const auto& [nid, entry] : bom_json["nodes"].items()) {
+    (void)nid;
+    if (entry.value("partNumber", "") == "PN-GIRDER-8700") {
+      found_girder_bom = true;
+      CHECK(entry["description"] == "Mezzanine Steel Girder");
+      CHECK(entry["material"] == "A36 Structural Steel");
+      CHECK(std::abs(entry["massKg"].get<double>() - 312.5) < 1e-6);
+      CHECK(entry["customProperties"]["Vendor"] == "AcmeSteel");
+      CHECK(entry["fullPath"].get<std::string>().find("Girder_Mid") != std::string::npos);
+    }
+  }
+  CHECK(found_girder_bom);
+
+  // 7) Phase 2: Tier 2 HLRBRep_PolyAlgo (Top, Front, Isometric) + hidden node exclusion
+  drawtool::ProjectionOptions poly_top_opts;
+  poly_top_opts.view_id = 10;
+  poly_top_opts.tier = drawtool::ProjectionTier::HlrPoly;
+  poly_top_opts.live_scene = &imported.scene;
+  const auto ed2d_poly_top = work_dir / "poly_top.ed2d";
+  auto proj_poly_top =
+      drawtool::projectSceneToEd2d(in_mem_cached, poly_top_opts, ed2d_poly_top, cancel);
+  CHECK(proj_poly_top.ok);
+  CHECK(!proj_poly_top.cancelled);
+  CHECK(proj_poly_top.segment_count > 0);
+  CHECK(proj_poly_top.bbox_2d_mm[2] >= 9999.0);
+  const auto poly_top_segs = readEd2dSegments(ed2d_poly_top);
+  bool poly_has_styled = false;
+  for (const auto& s : poly_top_segs) {
+    if ((s.style_flags & (drawtool::format::kStyleFlagHidden |
+                          drawtool::format::kStyleFlagSilhouette)) != 0) {
+      poly_has_styled = true;
+      break;
+    }
+  }
+  CHECK(poly_has_styled);
+
+  // Front view (world Z maps to +Y)
+  drawtool::ProjectionOptions poly_front_opts = poly_top_opts;
+  poly_front_opts.view_id = 11;
+  poly_front_opts.view_matrix = {
+      1.0, 0.0, 0.0, 0.0,
+      0.0, 0.0, 1.0, 0.0,
+      0.0, -1.0, 0.0, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+  };
+  auto proj_poly_front = drawtool::projectSceneToEd2d(
+      in_mem_cached, poly_front_opts, work_dir / "poly_front.ed2d", cancel);
+  CHECK(proj_poly_front.ok);
+  CHECK(proj_poly_front.segment_count > 0);
+  CHECK(proj_poly_front.bbox_2d_mm[3] >= 4199.0);
+
+  // Isometric view
+  const double c45 = 0.7071067811865476;
+  const double s35 = 0.5773502691896258;
+  drawtool::ProjectionOptions poly_iso_opts = poly_top_opts;
+  poly_iso_opts.view_id = 12;
+  poly_iso_opts.view_matrix = {
+      c45, -c45, 0.0, 0.0,
+      0.5 * s35, 0.5 * s35, 0.816496580927726, 0.0,
+      0.5, 0.5, -0.7071067811865476, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+  };
+  auto proj_poly_iso = drawtool::projectSceneToEd2d(
+      in_mem_cached, poly_iso_opts, work_dir / "poly_iso.ed2d", cancel);
+  CHECK(proj_poly_iso.ok);
+  CHECK(proj_poly_iso.segment_count > 0);
+
+  // Hidden node exclusion (hide first column instance)
+  const uint32_t hidden_col_id = imported.scene.instances[0].node_id;
+  drawtool::ProjectionOptions hidden_opts = poly_top_opts;
+  hidden_opts.hidden_node_ids = {hidden_col_id};
+  auto proj_hidden = drawtool::projectSceneToEd2d(
+      in_mem_cached, hidden_opts, work_dir / "poly_hidden.ed2d", cancel);
+  CHECK(proj_hidden.ok);
+  CHECK(proj_hidden.segment_count > 0);
+  CHECK(proj_hidden.segment_count < proj_poly_top.segment_count);
+  for (const auto& s : readEd2dSegments(work_dir / "poly_hidden.ed2d")) {
+    CHECK(s.entity_id != hidden_col_id);
+  }
+
+  // 8) Phase 2: Tier 3 HLRBRep_Algo + cancellation check
+  drawtool::ProjectionOptions exact_opts;
+  exact_opts.view_id = 20;
+  exact_opts.tier = drawtool::ProjectionTier::HlrExact;
+  exact_opts.live_scene = &imported.scene;
+  const auto ed2d_exact = work_dir / "exact_top.ed2d";
+  auto proj_exact =
+      drawtool::projectSceneToEd2d(in_mem_cached, exact_opts, ed2d_exact, cancel);
+  CHECK(proj_exact.ok);
+  CHECK(!proj_exact.cancelled);
+  CHECK(proj_exact.segment_count >= 24);
+  CHECK(proj_exact.bbox_2d_mm[2] >= 9999.0);
+  bool exact_has_styled = false;
+  for (const auto& s : readEd2dSegments(ed2d_exact)) {
+    if ((s.style_flags & (drawtool::format::kStyleFlagHidden |
+                          drawtool::format::kStyleFlagSilhouette)) != 0) {
+      exact_has_styled = true;
+      break;
+    }
+  }
+  CHECK(exact_has_styled);
+
+  std::atomic<bool> pre_cancelled{true};
+  auto proj_cancel = drawtool::projectSceneToEd2d(
+      in_mem_cached, exact_opts, work_dir / "exact_cancel.ed2d", pre_cancelled);
+  CHECK(proj_cancel.ok);
+  CHECK(proj_cancel.cancelled);
+
+  // 9) Phase 2C: Zero-TKBO Section View slicing slab + girder at Y = 2950 mm
+  drawtool::ProjectionOptions sec_opts;
+  sec_opts.view_id = 30;
+  sec_opts.tier = drawtool::ProjectionTier::FastPreview;
+  sec_opts.live_scene = &imported.scene;
+  sec_opts.section.kind = drawtool::SectionKind::Full;
+  sec_opts.section.cutting_polyline = {{0.0, 2950.0}, {10000.0, 2950.0}};
+  const auto ed2d_sec = work_dir / "section_aa.ed2d";
+  auto proj_sec =
+      drawtool::projectSceneToEd2d(in_mem_cached, sec_opts, ed2d_sec, cancel);
+  CHECK(proj_sec.ok);
+  CHECK(proj_sec.segment_count > 0);
+  CHECK(!proj_sec.cut_loops.empty());
+  CHECK(proj_sec.cut_loops_json.find("points") != std::string::npos);
+  bool sec_has_cut_flag = false;
+  for (const auto& s : readEd2dSegments(ed2d_sec)) {
+    if ((s.style_flags & drawtool::format::kStyleFlagSectionCut) != 0) {
+      sec_has_cut_flag = true;
+      break;
+    }
+  }
+  CHECK(sec_has_cut_flag);
+
+  // 10) Phase 2C: Detail View circular clip around Col_1 (650, 650, r=500)
+  drawtool::ProjectionOptions det_opts;
+  det_opts.view_id = 31;
+  det_opts.tier = drawtool::ProjectionTier::FastPreview;
+  det_opts.detail_clip = {true, 650.0, 650.0, 500.0};
+  const auto ed2d_det = work_dir / "detail_b.ed2d";
+  auto proj_det =
+      drawtool::projectSceneToEd2d(in_mem_cached, det_opts, ed2d_det, cancel);
+  CHECK(proj_det.ok);
+  CHECK(proj_det.segment_count > 0);
+  for (const auto& s : readEd2dSegments(ed2d_det)) {
+    CHECK(std::hypot(s.x0 - 650.0, s.y0 - 650.0) <= 501.0);
+    CHECK(std::hypot(s.x1 - 650.0, s.y1 - 650.0) <= 501.0);
+  }
+
+  // 11) Phase 2C: Break View compressing X span [2500, 7500] with 200 mm gap
+  drawtool::ProjectionOptions brk_opts;
+  brk_opts.view_id = 32;
+  brk_opts.tier = drawtool::ProjectionTier::FastPreview;
+  brk_opts.break_view.axis = drawtool::BreakAxis::X;
+  brk_opts.break_view.intervals = {{2500.0, 7500.0}};
+  brk_opts.break_view.gap_mm = 200.0;
+  auto proj_brk = drawtool::projectSceneToEd2d(
+      in_mem_cached, brk_opts, work_dir / "break_x.ed2d", cancel);
+  CHECK(proj_brk.ok);
+  CHECK(proj_brk.segment_count > 0);
+  const double brk_span_x = proj_brk.bbox_2d_mm[2] - proj_brk.bbox_2d_mm[0];
+  CHECK(brk_span_x < 6000.0);
+
+  // 12) Phase 2: Composite DXF/SVG/PDF export with rich overlay JSON
+  nlohmann::json overlay = {
+      {"schemaVersion", 1},
+      {"mode", "sheet"},
+      {"sheet",
+       {{"paperStandard", "ISO_A1"},
+        {"widthMm", 841.0},
+        {"heightMm", 594.0},
+        {"marginLeftMm", 20.0},
+        {"marginMm", 10.0},
+        {"sheetNumber", "1/1"},
+        {"sheetName", "Bay 01 Plan"}}},
+      {"viewTransform",
+       {{"originMm", {80.0, 120.0}},
+        {"scale", 0.05},
+        {"clipRectMm", {20.0, 10.0, 831.0, 584.0}}}},
+      {"layers",
+       nlohmann::json::array({
+           {{"id", 0}, {"name", "Concrete Slab"}, {"visible", true}, {"frozen", false}, {"plottable", true}, {"colorOverrideRgba", nullptr}, {"lineweightMm", 0.35}, {"linetype", "Continuous"}},
+           {{"id", 1}, {"name", "Hidden Overhead"}, {"visible", true}, {"frozen", false}, {"plottable", true}, {"colorOverrideRgba", 4286578688u}, {"lineweightMm", 0.25}, {"linetype", "Hidden"}},
+       })},
+      {"hiddenNodeIds", nlohmann::json::array()},
+      {"lines",
+       nlohmann::json::array({
+           {{"x0", 20.0}, {"y0", 10.0}, {"x1", 831.0}, {"y1", 10.0}, {"rgba", 4278190080u}, {"layerId", 0}, {"lineweightMm", 0.5}, {"linetype", "Continuous"}},
+       })},
+      {"polylines",
+       nlohmann::json::array({
+           {{"points", {{20.0, 10.0}, {831.0, 10.0}, {831.0, 584.0}, {20.0, 584.0}}}, {"closed", true}, {"rgba", 4278190080u}, {"layerId", 0}, {"lineweightMm", 0.5}, {"linetype", "Continuous"}},
+       })},
+      {"circles",
+       nlohmann::json::array({
+           {{"cx", 700.0}, {"cy", 100.0}, {"radius", 12.0}, {"rgba", 4278190080u}, {"layerId", 1}, {"lineweightMm", 0.25}, {"linetype", "Hidden"}},
+       })},
+      {"arcs",
+       nlohmann::json::array({
+           {{"cx", 200.0}, {"cy", 200.0}, {"radius", 20.0}, {"startDeg", 0.0}, {"endDeg", 90.0}, {"rgba", 4278190080u}, {"layerId", 0}, {"lineweightMm", 0.25}, {"linetype", "Center"}},
+       })},
+      {"polygons",
+       nlohmann::json::array({
+           {{"points", {{100.0, 100.0}, {110.0, 100.0}, {105.0, 108.0}}}, {"fillRgba", 4280361249u}, {"strokeRgba", 4278190080u}, {"layerId", 0}},
+       })},
+      {"texts",
+       nlohmann::json::array({
+           {{"x", 650.0}, {"y", 35.0}, {"text", "BAY 01 (SHEET 1/1)"}, {"heightMm", 5.0}, {"rotationDeg", 0.0}, {"align", "center"}, {"rgba", 4278190080u}, {"layerId", 0}},
+       })},
+  };
+  const std::string overlay_str = overlay.dump();
+  const auto cdxf = work_dir / "composite.dxf";
+  const auto csvg = work_dir / "composite.svg";
+  const auto cpdf = work_dir / "composite.pdf";
+  CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Dxf, cdxf, overlay_str).ok);
+  CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Svg, csvg, overlay_str).ok);
+  CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Pdf, cpdf, overlay_str).ok);
+
+  const std::string cdxf_text = slurp(cdxf);
+  CHECK(cdxf_text.find("AC1024") != std::string::npos);
+  CHECK(cdxf_text.find("LTYPE") != std::string::npos);
+  CHECK(cdxf_text.find("DASHED") != std::string::npos);
+  CHECK(cdxf_text.find("370\n") != std::string::npos);
+  CHECK(cdxf_text.find("LWPOLYLINE") != std::string::npos);
+  CHECK(cdxf_text.find("CIRCLE") != std::string::npos);
+  CHECK(cdxf_text.find("ARC") != std::string::npos);
+  CHECK(cdxf_text.find("HATCH") != std::string::npos);
+  CHECK(cdxf_text.find("MTEXT") != std::string::npos);
+
+  const std::string csvg_text = slurp(csvg);
+  CHECK(csvg_text.find("width=\"841") != std::string::npos);
+  CHECK(csvg_text.find("<clipPath") != std::string::npos);
+  CHECK(csvg_text.find("<circle") != std::string::npos);
+  CHECK(csvg_text.find("<text") != std::string::npos);
+  CHECK(csvg_text.find("stroke-dasharray") != std::string::npos);
+
+  const std::string cpdf_text = slurp(cpdf);
+  CHECK(cpdf_text.find("%PDF-1.4") == 0);
+  CHECK(cpdf_text.find("/BaseFont /Helvetica") != std::string::npos);
+  CHECK(cpdf_text.find("/MediaBox") != std::string::npos);
+  CHECK(cpdf_text.find("xref\n") != std::string::npos);
+  CHECK(cpdf_text.find("%%EOF") != std::string::npos);
+
+  // 13) Optional IfcConvert importer gracefully reports missing binary
+  const auto dummy_ifc = work_dir / "sample.ifc";
+  {
+    std::ofstream iofs(dummy_ifc);
+    iofs << "ISO-10303-21;\nEND-ISO-10303-21;\n";
+  }
+  drawtool::ImportOptions ifc_opts;
+  ifc_opts.source_path = dummy_ifc;
+  auto ifc_res = registry.importFile(ifc_opts);
+  CHECK(!ifc_res.ok);
+  CHECK(ifc_res.error_message.find("IfcConvert") != std::string::npos);
+
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()
             << " instances=" << reloaded.scene.instances.size()
             << " total_edges=" << written.total_edges
-            << " top_segments=" << proj_top.segment_count
-            << " zcut_segments=" << proj_cut.segment_count << "\n";
+            << " fast=" << proj_top.segment_count
+            << " zcut=" << proj_cut.segment_count
+            << " hlr_poly=" << proj_poly_top.segment_count
+            << " hlr_exact=" << proj_exact.segment_count
+            << " section=" << proj_sec.segment_count
+            << " cut_loops=" << proj_sec.cut_loops.size()
+            << " detail=" << proj_det.segment_count
+            << " break_span_x=" << brk_span_x << "\n";
 
   std::filesystem::remove_all(work_dir);
   return 0;

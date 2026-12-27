@@ -1,6 +1,31 @@
-import type { Point2DMm } from "./cad";
+import type {
+  BalloonCallout,
+  DimensionEntity,
+  DrawingView,
+  HatchRegion,
+  Point2DMm,
+  SketchEntity,
+} from "./cad";
 
-export type ToolId = "select" | "pan" | "measure" | "sketch_line" | "dimension_linear";
+export type ToolId =
+  | "select"
+  | "pan"
+  | "measure"
+  | "sketch_line"
+  | "sketch_polyline"
+  | "sketch_rect"
+  | "sketch_circle"
+  | "sketch_hatch"
+  | "dimension_linear"
+  | "dimension_baseline"
+  | "dimension_ordinate"
+  | "dimension_angular"
+  | "dimension_radial"
+  | "dimension_diameter"
+  | "balloon"
+  | "section_view"
+  | "detail_view"
+  | "break_view";
 
 export interface PointerEventMm {
   worldMm: Point2DMm;
@@ -12,6 +37,14 @@ export interface PointerEventMm {
   metaKey: boolean;
 }
 
+export interface KeyEventInfo {
+  key: string;
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+}
+
 export interface ToolOverlaySegment {
   p0: Point2DMm;
   p1: Point2DMm;
@@ -19,10 +52,55 @@ export interface ToolOverlaySegment {
   dashed?: boolean;
 }
 
+export type ToolPreviewAnnotation =
+  | {
+      kind: "circle";
+      center: Point2DMm;
+      radiusMm: number;
+      rgba: number;
+      dashed?: boolean;
+    }
+  | {
+      kind: "arc";
+      center: Point2DMm;
+      radiusMm: number;
+      startAngleRad: number;
+      endAngleRad: number;
+      rgba: number;
+      dashed?: boolean;
+    }
+  | {
+      kind: "polyline";
+      points: Point2DMm[];
+      closed?: boolean;
+      rgba: number;
+      fillRgba?: number;
+      dashed?: boolean;
+    }
+  | {
+      kind: "text";
+      positionMm: Point2DMm;
+      text: string;
+      fontSizeMm?: number;
+      rotationDeg?: number;
+      rgba: number;
+    };
+
 export interface ToolContext {
   setMeasuredDistanceMm: (distance: number | null, p0?: Point2DMm, p1?: Point2DMm) => void;
   selectEntity: (entityId: number | null) => void;
   hitTestEntity: (worldMm: Point2DMm) => number | null;
+  getActiveLayerId?: () => number;
+  getActiveViewId?: () => number;
+  getActiveSheetId?: () => string;
+  getPxPerMm?: () => number;
+  setStatusMessage?: (msg: string) => void;
+  addSketchEntity?: (entity: SketchEntity) => void;
+  addHatchRegion?: (hatch: HatchRegion) => void;
+  addDimension?: (dimension: DimensionEntity) => void;
+  addBalloon?: (balloon: BalloonCallout) => void;
+  createDerivedView?: (view: Omit<DrawingView, "id"> & { id?: number }) => number;
+  requestRender?: () => void;
 }
 
 export interface ICadTool {
@@ -34,7 +112,9 @@ export interface ICadTool {
   onPointerDown?(ev: PointerEventMm, ctx: ToolContext): void;
   onPointerMove?(ev: PointerEventMm, ctx: ToolContext): void;
   onPointerUp?(ev: PointerEventMm, ctx: ToolContext): void;
+  onKeyDown?(ev: KeyEventInfo, ctx: ToolContext): boolean | void;
   getOverlaySegments?(): ToolOverlaySegment[];
+  getPreviewAnnotations?(): ToolPreviewAnnotation[];
 }
 
 export class SelectTool implements ICadTool {
@@ -91,6 +171,16 @@ export class MeasureTool implements ICadTool {
     ctx.setMeasuredDistanceMm(Math.hypot(dx, dy), this.anchor, this.current);
   }
 
+  onKeyDown(ev: KeyEventInfo, ctx: ToolContext): boolean {
+    if (ev.key === "Escape" && (this.anchor !== null || this.current !== null)) {
+      this.anchor = null;
+      this.current = null;
+      ctx.setMeasuredDistanceMm(null);
+      return true;
+    }
+    return false;
+  }
+
   getOverlaySegments(): ToolOverlaySegment[] {
     if (!this.anchor || !this.current) return [];
     return [
@@ -115,6 +205,10 @@ export class ToolRegistry {
 
   register(tool: ICadTool): void {
     this.tools.set(tool.id, tool);
+  }
+
+  has(id: ToolId): boolean {
+    return this.tools.has(id);
   }
 
   get(id: ToolId): ICadTool {
