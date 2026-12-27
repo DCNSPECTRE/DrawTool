@@ -106,7 +106,17 @@ export function ModelBrowser({
                     className={`browser-item ${v.id === doc.activeViewId ? "active" : ""}`}
                     onClick={() => onSelectView(v.id)}
                   >
-                    <span className="browser-item-name">{v.name}</span>
+                    <span className="browser-item-name">
+                      {v.parentViewId !== undefined && (
+                        <span
+                          className={`browser-view-tag ${v.alignmentLocked ? "locked" : "free"}`}
+                          title={v.alignmentLocked ? "Alignment locked to parent" : "Free position"}
+                        >
+                          {v.alignmentLocked ? "L" : "F"}
+                        </span>
+                      )}
+                      {v.name}
+                    </span>
                     <span className="browser-item-actions">
                       <span className="browser-item-meta">{formatScaleRatio(v.scale)}</span>
                       {doc.views.length > 1 && (

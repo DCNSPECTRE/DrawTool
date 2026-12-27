@@ -350,3 +350,22 @@ export async function readTextFile(path: string): Promise<string> {
 export async function writeTextFile(path: string, content: string): Promise<void> {
   await tauriInvoke<void>("write_text_file", { path, content });
 }
+
+export async function readShadeBinary(ed2dPath: string): Promise<ArrayBuffer | null> {
+  if (!isTauriRuntime() || !ed2dPath) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  const result = await invoke<ArrayBuffer | Uint8Array | number[]>("read_shade_binary", {
+    ed2dPath,
+  });
+  let buf: ArrayBuffer;
+  if (result instanceof ArrayBuffer) {
+    buf = result;
+  } else if (result instanceof Uint8Array) {
+    buf = result.buffer.slice(result.byteOffset, result.byteOffset + result.byteLength) as ArrayBuffer;
+  } else if (Array.isArray(result)) {
+    buf = new Uint8Array(result).buffer;
+  } else {
+    return null;
+  }
+  return buf.byteLength >= 32 ? buf : null;
+}

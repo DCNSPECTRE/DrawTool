@@ -140,3 +140,41 @@ export function distributeBalloons(
     };
   });
 }
+
+export function generateAutoBalloons(
+  bomRows: readonly import("@/types/cad").BomRow[],
+  viewId: number,
+  bbox2d: readonly [number, number, number, number],
+  existing: readonly BalloonCallout[] = []
+): BalloonCallout[] {
+  if (bomRows.length === 0) return [];
+  const existingNodes = new Set(existing.map((b) => b.xcafNodeId).filter((id) => id !== undefined));
+  const missing = bomRows.filter((r) => !existingNodes.has(r.xcafNodeId));
+  if (missing.length === 0) return [];
+
+  const minX = bbox2d[0];
+  const maxX = bbox2d[2];
+  const minY = bbox2d[1];
+  const maxY = bbox2d[3];
+  const spanX = Math.max(maxX - minX, 100);
+  const spanY = Math.max(maxY - minY, 100);
+  const bubbleX = maxX + spanX * 0.16;
+  const topY = maxY;
+  const stepY = spanY / Math.max(1, missing.length);
+
+  return missing.map((row, idx) => {
+    const ty = topY - (idx + 0.5) * stepY;
+    const tx = minX + spanX * (0.4 + 0.45 * ((idx % 3) / 2));
+    return {
+      id: `auto-bal-${Date.now().toString(36)}-${row.itemNumber}`,
+      viewId,
+      itemNumber: row.itemNumber,
+      shape: "circle",
+      leaderTargetMm: { x: tx, y: ty },
+      bubbleCenterMm: { x: bubbleX, y: ty },
+      xcafNodeId: row.xcafNodeId,
+      magneticLineId: `mag-x-auto-${viewId}`,
+      quantity: row.quantity,
+    };
+  });
+}

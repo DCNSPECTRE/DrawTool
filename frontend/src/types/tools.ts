@@ -31,16 +31,32 @@ export type ToolId =
   | "section_view"
   | "detail_view"
   | "break_view"
+  | "projected_view"
+  | "auxiliary_view"
+  | "center_mark"
+  | "centerline"
+  | "text_note"
+  | "leader_note"
+  | "revision_cloud"
+  | "dimension_chain"
+  | "hole_callout"
+  | "sketch_spline"
   | "gdt_fcf"
   | "datum_tag"
   | "surface_finish"
   | "weld_symbol"
   | "modify_offset"
   | "modify_mirror"
-  | "modify_move";
+  | "modify_move"
+  | "modify_rotate"
+  | "modify_trim"
+  | "modify_fillet"
+  | "modify_array";
 
 export interface PointerEventMm {
   worldMm: Point2DMm;
+  /** Un-transformed sheet-space mm when in Sheet workspace */
+  sheetMm?: Point2DMm;
   screenX: number;
   screenY: number;
   button: number;
@@ -109,6 +125,7 @@ export interface ToolContext {
   setStatusMessage?: (msg: string) => void;
   addSketchEntity?: (entity: SketchEntity) => void;
   updateSketchEntity?: (id: string, patch: Partial<SketchEntity>) => void;
+  deleteSketchEntity?: (id: string) => void;
   getSketchEntities?: () => readonly SketchEntity[];
   getSelectedSketchId?: () => string | null;
   addHatchRegion?: (hatch: HatchRegion) => void;
@@ -118,6 +135,14 @@ export interface ToolContext {
   addDatumTag?: (tag: DatumTag) => void;
   addSurfaceFinish?: (sym: SurfaceFinishSymbol) => void;
   addWeldSymbol?: (sym: WeldSymbol) => void;
+  addCenterMark?: (cm: import("./cad").CenterMarkEntity) => void;
+  addCenterline?: (cl: import("./cad").CenterlineEntity) => void;
+  addTextNote?: (note: import("./cad").TextNoteEntity) => void;
+  addLeaderNote?: (note: import("./cad").LeaderNoteEntity) => void;
+  addRevisionCloud?: (cloud: import("./cad").RevisionCloudEntity) => void;
+  getProjectionStandard?: () => import("./cad").ProjectionAngleStandard;
+  getViews?: () => readonly DrawingView[];
+  getActiveViewRectMm?: () => { x: number; y: number; width: number; height: number } | null;
   createDerivedView?: (view: Omit<DrawingView, "id"> & { id?: number }) => number;
   requestRender?: () => void;
 }

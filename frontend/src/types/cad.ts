@@ -62,6 +62,7 @@ export type ViewKind =
 
 export type StandardViewOrientation =
   | "top"
+  | "bottom"
   | "front"
   | "back"
   | "left"
@@ -72,6 +73,27 @@ export type StandardViewOrientation =
   | "custom";
 
 export type ProjectionTier = "FastPreview" | "HlrPoly" | "HlrExact";
+
+export type ViewDisplayStyle =
+  | "wireframe_color"
+  | "wireframe_bw"
+  | "wireframe_no_hidden_bw"
+  | "shaded_color"
+  | "shaded_bw";
+
+export type ProjectionAngleStandard = "third_angle" | "first_angle";
+
+export type DisplayUnits = "mm" | "cm" | "m" | "in";
+
+export type ProjectionDirection =
+  | "above"
+  | "below"
+  | "left"
+  | "right"
+  | "iso_ne"
+  | "iso_nw"
+  | "iso_se"
+  | "iso_sw";
 
 export interface Point2DMm {
   x: number;
@@ -98,6 +120,7 @@ export interface DrawingView {
   kind: ViewKind;
   orientation?: StandardViewOrientation;
   projectionTier: ProjectionTier;
+  displayStyle?: ViewDisplayStyle;
   scale: number;
   originMm: Point2DMm;
   /** Row-major 4x4 transformation matrix (world mm -> view mm) */
@@ -106,6 +129,14 @@ export interface DrawingView {
   ed2dPath?: string;
   cuttingPlanePolyline?: Point2DMm[];
   parentViewId?: number;
+  /** When true, dragging enforces orthogonal alignment with parentViewId (and moves locked children) */
+  alignmentLocked?: boolean;
+  projectionDirection?: ProjectionDirection;
+  rotationDeg?: number;
+  showLabel?: boolean;
+  showBorder?: boolean;
+  cropRectMm?: { x: number; y: number; width: number; height: number };
+  suppressed?: boolean;
   detailRadiusMm?: number;
   detailCenterMm?: Point2DMm;
   sectionFlip?: boolean;
@@ -198,6 +229,81 @@ export interface WeldSymbol {
   legSizeMm: number;
   allAround: boolean;
   fieldWeld: boolean;
+}
+
+export interface ProjectionAngleSymbol {
+  id: string;
+  sheetId: string;
+  standard: ProjectionAngleStandard;
+  positionMm: Point2DMm;
+  sizeMm: number;
+  showLabel: boolean;
+}
+
+export interface CenterMarkEntity {
+  id: string;
+  viewId: number;
+  sheetId?: string;
+  layerId: number;
+  centerMm: Point2DMm;
+  radiusMm: number;
+  extensionMm?: number;
+}
+
+export interface CenterlineEntity {
+  id: string;
+  viewId: number;
+  sheetId?: string;
+  layerId: number;
+  p0: Point2DMm;
+  p1: Point2DMm;
+}
+
+export interface TextNoteEntity {
+  id: string;
+  sheetId: string;
+  viewId?: number;
+  layerId: number;
+  positionMm: Point2DMm;
+  text: string;
+  fontSizeMm: number;
+  bold?: boolean;
+  rotationDeg?: number;
+  align?: "left" | "center" | "right";
+  boxed?: boolean;
+}
+
+export interface LeaderNoteEntity {
+  id: string;
+  sheetId: string;
+  viewId?: number;
+  layerId: number;
+  arrowTipMm: Point2DMm;
+  elbowMm: Point2DMm;
+  text: string;
+  fontSizeMm: number;
+}
+
+export interface RevisionCloudEntity {
+  id: string;
+  sheetId: string;
+  viewId?: number;
+  layerId: number;
+  p0: Point2DMm;
+  p1: Point2DMm;
+  arcRadiusMm?: number;
+  label?: string;
+}
+
+export interface GeneralTableEntity {
+  id: string;
+  sheetId: string;
+  title: string;
+  originMm: Point2DMm;
+  headers: string[];
+  rows: string[][];
+  colWidthsMm?: number[];
+  rowHeightMm?: number;
 }
 
 // 4. Associative BOM, Ballooning & Tables
@@ -543,7 +649,14 @@ export interface VectorExportSheetConfig {
 export interface VectorExportViewTransform {
   originMm: [number, number];
   scale: number;
+  rotationDeg?: number;
+  displayStyle?: ViewDisplayStyle;
   clipRectMm?: [number, number, number, number];
+}
+
+export interface VectorExportExtraView {
+  ed2dPath: string;
+  viewTransform: VectorExportViewTransform;
 }
 
 export interface VectorExportLayerConfig {
@@ -624,6 +737,7 @@ export interface VectorExportOverlayPayload {
   mode: "sheet" | "model";
   sheet?: VectorExportSheetConfig;
   viewTransform?: VectorExportViewTransform;
+  extraViews?: VectorExportExtraView[];
   layers: VectorExportLayerConfig[];
   hiddenNodeIds: number[];
   lines: VectorExportLine[];

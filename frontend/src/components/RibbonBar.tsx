@@ -35,16 +35,27 @@ import {
   IconUndo,
   IconWeld,
 } from "@/components/CadIcons";
+import { alignBalloonsMagnetically, generateAutoBalloons } from "@/engine/balloonLayout";
 import { buildBomTable, buildBomWithNodeIndex } from "@/engine/bomGenerator";
 import { geometryStore } from "@/engine/geometryStore";
-import { STANDARD_VIEW_PRESETS, type StandardPresetKey } from "@/engine/viewPresets";
+import {
+  CAD_SCALE_PRESETS,
+  formatScaleRatio,
+  parseScaleInput,
+  STANDARD_VIEW_PRESETS,
+  VIEW_DISPLAY_STYLES,
+  type StandardPresetKey,
+} from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore, type RibbonTab } from "@/store/viewportStore";
 import {
   PAPER_DIMENSIONS_MM,
+  type DisplayUnits,
   type PaperStandard,
+  type ProjectionAngleStandard,
   type ProjectionTier,
   type StandardViewOrientation,
+  type ViewDisplayStyle,
 } from "@/types/cad";
 
 export interface RibbonBarProps {
@@ -58,6 +69,7 @@ export interface RibbonBarProps {
   onApplyZCut: (enabled: boolean, zMinMm: number, zMaxMm: number) => void;
   onCancelProjection: () => void;
   onOpenDerivedViewDialog: () => void;
+  onCreateThreeViewLayout: () => void;
   onOpenTitleBlockDesigner: (initialTab?: "design" | "import" | "page") => void;
   onSelectView: (viewId: number) => void;
 }
@@ -94,6 +106,7 @@ export function RibbonBar({
   onApplyZCut,
   onCancelProjection,
   onOpenDerivedViewDialog,
+  onCreateThreeViewLayout,
   onOpenTitleBlockDesigner,
   onSelectView,
 }: RibbonBarProps) {
@@ -111,6 +124,7 @@ export function RibbonBar({
   const toggleRightInspector = useViewportStore((s) => s.toggleRightInspector);
   const activeProjectionJobId = useViewportStore((s) => s.activeProjectionJobId);
   const setStatus = useViewportStore((s) => s.setStatusMessage);
+  const setSelection = useViewportStore((s) => s.setSelection);
 
   const doc = useDocumentStore((s) => s.doc);
   const undo = useDocumentStore((s) => s.undo);
@@ -120,12 +134,23 @@ export function RibbonBar({
   const addSheet = useDocumentStore((s) => s.addSheet);
   const updateSheet = useDocumentStore((s) => s.updateSheet);
   const updateTitleBlock = useDocumentStore((s) => s.updateTitleBlock);
+  const updateView = useDocumentStore((s) => s.updateView);
+  const setViewScaleAndResize = useDocumentStore((s) => s.setViewScaleAndResize);
+  const setViewAlignmentLocked = useDocumentStore((s) => s.setViewAlignmentLocked);
+  const setProjectionStandard = useDocumentStore((s) => s.setProjectionStandard);
+  const setDisplayUnits = useDocumentStore((s) => s.setDisplayUnits);
+  const addProjectionSymbol = useDocumentStore((s) => s.addProjectionSymbol);
+  const addBalloon = useDocumentStore((s) => s.addBalloon);
+  const updateBalloon = useDocumentStore((s) => s.updateBalloon);
   const upsertBomTable = useDocumentStore((s) => s.upsertBomTable);
   const upsertRevisionTable = useDocumentStore((s) => s.upsertRevisionTable);
   const upsertHoleTable = useDocumentStore((s) => s.upsertHoleTable);
+  const upsertGeneralTable = useDocumentStore((s) => s.upsertGeneralTable);
 
   const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
   const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
+  const projectionStandard: ProjectionAngleStandard = doc.projectionStandard ?? "third_angle";
+  const displayUnits: DisplayUnits = doc.displayUnits ?? "mm";
 
   const [zMinDraft, setZMinDraft] = useState(String(activeView?.zCut.zMinMm ?? 1000));
   const [zMaxDraft, setZMaxDraft] = useState(String(activeView?.zCut.zMaxMm ?? 2500));
@@ -157,6 +182,53 @@ export function RibbonBar({
     }
   };
 
+  const handleScaleSelectChange = (raw: string) => {
+    if (!activeView) return;
+    if (raw === "__custom__") {
+      const entered = window.prompt("Enter view scale ratio (e.g. 1:50, 2:1, 1/75, or 0.02):", formatScaleRatio(activeView.scale));
+      if (!entered) return;
+      const parsed = parseScaleInput(entered);
+      if (parsed === null) {
+        setStatus(`Invalid scale "${entered}" — expected e.g. 1:50 or 0.02`);
+        return;
+      }
+      const bbox = geometryStore.getViewSnapshot(activeView.id)?.bbox2d;
+      setViewScaleAndResize(activeView.id, parsed, bbox);
+      setStatus(`Scaled ${activeView.name} to ${formatScaleRatio(parsed)}`);
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed <= 0) return;
+    const bbox = geometryStore.getViewSnapshot(activeView.id)?.bbox2d;
+    setViewScaleAndResize(activeView.id, parsed, bbox);
+    setStatus(`Scaled ${activeView.name} to ${formatScaleRatio(parsed)}`);
+  };
+
+  const handlePlaceProjectionSymbol = (standard: ProjectionAngleStandard) => {
+    if (!activeSheet) return;
+    const count = (doc.projectionSymbols ?? []).filter((p) => p.sheetId === activeSheet.id).length;
+    const tbW = activeSheet.titleBlock.widthMm ?? 180;
+    const marginR = activeSheet.titleBlock.marginRightMm ?? 10;
+    const marginB = activeSheet.titleBlock.marginBottomMm ?? 10;
+    const x = Math.max(60, activeSheet.widthMm - marginR - tbW - 44 - (count % 4) * 68);
+    const y = Math.max(24, marginB + 22 + Math.floor(count / 4) * 32);
+    const id = `psym-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    addProjectionSymbol({
+      id,
+      sheetId: activeSheet.id,
+      standard,
+      positionMm: { x, y },
+      sizeMm: 12,
+      showLabel: true,
+    });
+    setWorkspaceMode("sheet");
+    setActiveTool("select");
+    setSelection({ kind: "projection_symbol", id });
+    setStatus(
+      `Placed movable ${standard === "third_angle" ? "3rd Angle" : "1st Angle"} symbol — drag anywhere on sheet`
+    );
+  };
+
   const handlePlaceBom = () => {
     if (!activeSheet) return;
     const bom = buildBomWithNodeIndex(doc.xcafNodes, doc.bomOverrides);
@@ -165,6 +237,35 @@ export function RibbonBar({
     upsertBomTable(buildBomTable(activeSheet.id, { x, y }, bom.rows));
     setWorkspaceMode("sheet");
     setStatus(`Placed BOM table (${bom.rows.length} rows) on ${activeSheet.number}`);
+  };
+
+  const handleAutoBalloon = () => {
+    if (!activeView) return;
+    const bom = buildBomWithNodeIndex(doc.xcafNodes, doc.bomOverrides);
+    const snap = geometryStore.getViewSnapshot(activeView.id) ?? geometryStore.getSnapshot();
+    const bbox: [number, number, number, number] =
+      snap.segmentCount > 0 ? snap.bbox2d : [0, 0, 48000, 24000];
+    const generated = generateAutoBalloons(bom.rows, activeView.id, bbox, doc.balloons);
+    if (generated.length === 0) {
+      setStatus("All BOM items already have balloons on this view");
+      return;
+    }
+    for (const b of generated) addBalloon(b);
+    setStatus(`Auto-placed ${generated.length} BOM balloon(s) on ${activeView.name}`);
+  };
+
+  const handleAlignBalloons = () => {
+    if (!activeView) return;
+    const viewBalloons = doc.balloons.filter((b) => b.viewId === activeView.id);
+    if (viewBalloons.length < 2) {
+      setStatus("Need at least 2 balloons on active view to align");
+      return;
+    }
+    const updates = alignBalloonsMagnetically(viewBalloons, "vertical");
+    for (const u of updates) {
+      updateBalloon(u.id, { bubbleCenterMm: u.bubbleCenterMm, magneticLineId: u.magneticLineId });
+    }
+    setStatus(`Magnetically aligned ${updates.length} balloon(s)`);
   };
 
   const handlePlaceRevisionTable = () => {
@@ -176,7 +277,10 @@ export function RibbonBar({
     upsertRevisionTable({
       id: existing?.id ?? `rev-${activeSheet.id}`,
       sheetId: activeSheet.id,
-      originMm: existing?.originMm ?? { x: (activeSheet.titleBlock.marginLeftMm ?? 20) + 6, y: activeSheet.heightMm - 26 - (rows.length + 1) * 6.5 },
+      originMm: existing?.originMm ?? {
+        x: (activeSheet.titleBlock.marginLeftMm ?? 20) + 6,
+        y: activeSheet.heightMm - 26 - (rows.length + 1) * 6.5,
+      },
       rows,
     });
     setWorkspaceMode("sheet");
@@ -186,16 +290,17 @@ export function RibbonBar({
   const handlePlaceHoleTable = () => {
     if (!activeSheet || !activeView) return;
     const circles = doc.sketchEntities.filter((s) => s.kind === "circle");
-    const rows = circles.length > 0
-      ? circles.map((c, idx) => ({
-          tag: `H${idx + 1}`,
-          xMm: c.kind === "circle" ? c.center.x : 0,
-          yMm: c.kind === "circle" ? c.center.y : 0,
-          diameterMm: c.kind === "circle" ? c.radiusMm * 2 : 0,
-          depthMm: null,
-          threadSpec: "THRU",
-        }))
-      : [{ tag: "H1", xMm: 0, yMm: 0, diameterMm: 24, depthMm: null, threadSpec: "M24" }];
+    const rows =
+      circles.length > 0
+        ? circles.map((c, idx) => ({
+            tag: `H${idx + 1}`,
+            xMm: c.kind === "circle" ? c.center.x : 0,
+            yMm: c.kind === "circle" ? c.center.y : 0,
+            diameterMm: c.kind === "circle" ? c.radiusMm * 2 : 0,
+            depthMm: null,
+            threadSpec: "THRU",
+          }))
+        : [{ tag: "H1", xMm: 0, yMm: 0, diameterMm: 24, depthMm: null, threadSpec: "M24" }];
     upsertHoleTable({
       id: `hole-${activeView.id}`,
       viewId: activeView.id,
@@ -204,6 +309,28 @@ export function RibbonBar({
     });
     setWorkspaceMode("sheet");
     setStatus(`Placed Hole Table (${rows.length} entries)`);
+  };
+
+  const handlePlaceGeneralTable = () => {
+    if (!activeSheet) return;
+    const id = `gtbl-${Date.now().toString(36)}`;
+    upsertGeneralTable({
+      id,
+      sheetId: activeSheet.id,
+      title: "General Notes",
+      originMm: { x: (activeSheet.titleBlock.marginLeftMm ?? 20) + 8, y: 120 },
+      headers: ["ITEM", "SPEC", "NOTES"],
+      colWidthsMm: [18, 34, 82],
+      rows: [
+        ["1", "MATERIAL", "S355 STRUCTURAL STEEL"],
+        ["2", "FINISH", "HOT-DIP GALVANIZED"],
+        ["3", "TOLERANCE", "ISO 2768-mK"],
+      ],
+    });
+    setWorkspaceMode("sheet");
+    setActiveTool("select");
+    setSelection({ kind: "general_table", id });
+    setStatus(`Placed General Table on ${activeSheet.number} — drag to reposition`);
   };
 
   const toolBtn = (id: typeof activeTool, label: string, icon: React.ReactNode, title?: string) => (
@@ -217,6 +344,10 @@ export function RibbonBar({
       <span className="rib-label">{label}</span>
     </button>
   );
+
+  const scalePresetMatched = activeView
+    ? CAD_SCALE_PRESETS.some((p) => Math.abs(p.value - activeView.scale) < 1e-5)
+    : false;
 
   return (
     <header className="fusion-header">
@@ -317,19 +448,22 @@ export function RibbonBar({
                   <span className="rib-icon"><IconCube /></span>
                   <span className="rib-label">{isTauriRuntime() ? "Base Model" : "Reload Demo"}</span>
                 </button>
-                <button className="rib-btn" onClick={() => setActiveTool("section_view")}>
-                  <span className="rib-icon"><IconSection /></span>
-                  <span className="rib-label">Section</span>
+                {toolBtn("projected_view", "Projected", <IconSheet />, "Place Projected Orthographic/Iso View (Shift+P)")}
+                <button
+                  type="button"
+                  className="rib-btn accent"
+                  disabled={isBusy}
+                  onClick={onCreateThreeViewLayout}
+                  title="Generate Front + Top + Side + Shaded Isometric layout using active projection standard"
+                >
+                  <span className="rib-icon"><IconRect /></span>
+                  <span className="rib-label">3-View + Iso</span>
                 </button>
-                <button className="rib-btn" onClick={() => setActiveTool("detail_view")}>
-                  <span className="rib-icon"><IconDetail /></span>
-                  <span className="rib-label">Detail</span>
-                </button>
-                <button className="rib-btn" onClick={() => setActiveTool("break_view")}>
-                  <span className="rib-icon"><IconBreak /></span>
-                  <span className="rib-label">Break</span>
-                </button>
-                <button className="rib-btn" onClick={onOpenDerivedViewDialog}>
+                {toolBtn("auxiliary_view", "Auxiliary", <IconAngle />, "Auxiliary View from inclined edge")}
+                {toolBtn("section_view", "Section", <IconSection />, "Section View (X)")}
+                {toolBtn("detail_view", "Detail", <IconDetail />, "Detail View (T)")}
+                {toolBtn("break_view", "Break", <IconBreak />, "Break View (J)")}
+                <button type="button" className="rib-btn" onClick={onOpenDerivedViewDialog}>
                   <span className="rib-icon"><IconSheet /></span>
                   <span className="rib-label">Derived…</span>
                 </button>
@@ -359,8 +493,63 @@ export function RibbonBar({
                       ))}
                       {activeView.orientation === "custom" && <option value="custom">Custom</option>}
                     </select>
+                    <span>Scale</span>
+                    <select
+                      className="cad-select"
+                      aria-label="View Scale"
+                      value={
+                        scalePresetMatched
+                          ? String(CAD_SCALE_PRESETS.find((p) => Math.abs(p.value - activeView.scale) < 1e-5)!.value)
+                          : "__current__"
+                      }
+                      onChange={(e) => handleScaleSelectChange(e.target.value)}
+                    >
+                      {!scalePresetMatched && (
+                        <option value="__current__">{formatScaleRatio(activeView.scale)}</option>
+                      )}
+                      {CAD_SCALE_PRESETS.map((p) => (
+                        <option key={p.label} value={String(p.value)}>{p.label}</option>
+                      ))}
+                      <option value="__custom__">Custom…</option>
+                    </select>
+                    <span>Style</span>
+                    <select
+                      className="cad-select"
+                      aria-label="View Display Style"
+                      value={activeView.displayStyle ?? "wireframe_color"}
+                      onChange={(e) =>
+                        updateView(activeView.id, { displayStyle: e.target.value as ViewDisplayStyle })
+                      }
+                    >
+                      {VIEW_DISPLAY_STYLES.map((st) => (
+                        <option key={st.id} value={st.id}>{st.label}</option>
+                      ))}
+                    </select>
                   </div>
                   <div className="rib-inline-row">
+                    <span>Angle</span>
+                    <div className="rib-mini-seg" role="group" aria-label="Projection Angle Standard">
+                      <button
+                        type="button"
+                        className={projectionStandard === "third_angle" ? "active" : ""}
+                        onClick={() => {
+                          setProjectionStandard("third_angle");
+                          setStatus("Projection standard: 3rd Angle (ASME/AU/US)");
+                        }}
+                      >
+                        3rd
+                      </button>
+                      <button
+                        type="button"
+                        className={projectionStandard === "first_angle" ? "active" : ""}
+                        onClick={() => {
+                          setProjectionStandard("first_angle");
+                          setStatus("Projection standard: 1st Angle (ISO/EU)");
+                        }}
+                      >
+                        1st
+                      </button>
+                    </div>
                     <span>Tier</span>
                     <select
                       className="cad-select"
@@ -400,15 +589,37 @@ export function RibbonBar({
                       onKeyDown={(e) => e.key === "Enter" && commitZBounds()}
                       title="Z Max (mm)"
                     />
+                    {activeView.parentViewId !== undefined && (
+                      <button
+                        type="button"
+                        className={`btn-mini ${activeView.alignmentLocked ? "active" : ""}`}
+                        onClick={() => setViewAlignmentLocked(activeView.id, !activeView.alignmentLocked)}
+                        title="Toggle projection alignment lock to parent view"
+                      >
+                        {activeView.alignmentLocked ? "Unlock Align" : "Lock Align"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-mini"
+                      onClick={() =>
+                        updateView(activeView.id, {
+                          rotationDeg: (((activeView.rotationDeg ?? 0) + 90) % 360),
+                        })
+                      }
+                      title="Rotate view 90° counter-clockwise"
+                    >
+                      ↻ 90°
+                    </button>
                   </div>
                 </div>
-                <div className="rib-panel-title">Projection & Z-Cut</div>
+                <div className="rib-panel-title">Scale, Style & Projection</div>
               </div>
             )}
 
             <div className="rib-panel">
               <div className="rib-controls">
-                <button className="rib-btn" onClick={handleFit}>
+                <button type="button" className="rib-btn" onClick={handleFit}>
                   <span className="rib-icon"><IconFit /></span>
                   <span className="rib-label">Fit View</span>
                 </button>
@@ -428,6 +639,7 @@ export function RibbonBar({
                 {toolBtn("sketch_rect", "Rectangle", <IconRect />, "Rectangle (R)")}
                 {toolBtn("sketch_circle", "Circle", <IconCircle />, "Circle (C)")}
                 {toolBtn("sketch_arc", "Arc", <IconArc />, "3-Point Arc (U)")}
+                {toolBtn("sketch_spline", "Spline", <IconPolyline />, "Smooth Spline")}
                 {toolBtn("sketch_hatch", "Hatch", <IconHatch />, "Hatch Region (K)")}
               </div>
               <div className="rib-panel-title">2D Geometry</div>
@@ -435,8 +647,12 @@ export function RibbonBar({
             <div className="rib-panel">
               <div className="rib-controls">
                 {toolBtn("modify_move", "Move", <IconMove />, "Move Selected Sketch (Shift+M)")}
+                {toolBtn("modify_rotate", "Rotate", <IconArc />, "Rotate Selected Sketch (Shift+E)")}
                 {toolBtn("modify_offset", "Offset", <IconOffset />, "Offset Selected Sketch (Shift+F)")}
                 {toolBtn("modify_mirror", "Mirror", <IconMirror />, "Mirror Selected Sketch (Shift+I)")}
+                {toolBtn("modify_trim", "Trim", <IconBreak />, "Trim Line Segment")}
+                {toolBtn("modify_fillet", "Fillet", <IconArc />, "Fillet Corner Between 2 Lines")}
+                {toolBtn("modify_array", "Pattern", <IconRect />, "Linear Pattern Selected Sketch")}
               </div>
               <div className="rib-panel-title">Modify Sketch</div>
             </div>
@@ -449,12 +665,24 @@ export function RibbonBar({
               <div className="rib-controls">
                 {toolBtn("dimension_linear", "Linear", <IconDim />, "Linear Dimension (D)")}
                 {toolBtn("dimension_baseline", "Baseline", <IconDim />, "Baseline Dimension (Shift+D)")}
+                {toolBtn("dimension_chain", "Chain", <IconDim />, "Chain / Continuous Dimension")}
                 {toolBtn("dimension_ordinate", "Ordinate", <IconDim />, "Ordinate Dimension (O)")}
                 {toolBtn("dimension_angular", "Angular", <IconAngle />, "Angular Dimension (A)")}
                 {toolBtn("dimension_radial", "Radial", <IconCircle />, "Radial Dimension (Shift+R)")}
                 {toolBtn("dimension_diameter", "Diameter", <IconCircle />, "Diameter Dimension (Shift+O)")}
+                {toolBtn("hole_callout", "Hole Callout", <IconCircle />, "Hole / Thread Callout")}
               </div>
               <div className="rib-panel-title">Dimensions</div>
+            </div>
+            <div className="rib-panel">
+              <div className="rib-controls">
+                {toolBtn("center_mark", "Center Mark", <IconCircle />, "Center Mark Crosshair")}
+                {toolBtn("centerline", "Centerline", <IconLine />, "Centerline Segment")}
+                {toolBtn("text_note", "Text", <IconSheet />, "Place Movable Text Note (Shift+T)")}
+                {toolBtn("leader_note", "Leader", <IconBalloon />, "Leader Note with Arrow")}
+                {toolBtn("revision_cloud", "Rev Cloud", <IconRect />, "Revision Cloud Box")}
+              </div>
+              <div className="rib-panel-title">Centerlines & Notes</div>
             </div>
             <div className="rib-panel">
               <div className="rib-controls">
@@ -462,6 +690,24 @@ export function RibbonBar({
                 {toolBtn("datum_tag", "Datum", <IconDatum />, "Datum Identifier (Shift+A)")}
                 {toolBtn("surface_finish", "Surface", <IconSurface />, "Surface Finish (F)")}
                 {toolBtn("weld_symbol", "Weld", <IconWeld />, "Weld Symbol (W)")}
+                <button
+                  type="button"
+                  className="rib-btn"
+                  onClick={() => handlePlaceProjectionSymbol("third_angle")}
+                  title="Place movable ISO 128-30 3rd Angle Projection symbol"
+                >
+                  <span className="rib-icon"><IconAngle /></span>
+                  <span className="rib-label">+ 3rd Angle Sym</span>
+                </button>
+                <button
+                  type="button"
+                  className="rib-btn"
+                  onClick={() => handlePlaceProjectionSymbol("first_angle")}
+                  title="Place movable ISO 128-30 1st Angle Projection symbol"
+                >
+                  <span className="rib-icon"><IconAngle /></span>
+                  <span className="rib-label">+ 1st Angle Sym</span>
+                </button>
               </div>
               <div className="rib-panel-title">GD&T & Symbols</div>
             </div>
@@ -472,23 +718,35 @@ export function RibbonBar({
           <>
             <div className="rib-panel">
               <div className="rib-controls">
-                <button className="rib-btn" onClick={handlePlaceBom}>
+                <button type="button" className="rib-btn" onClick={handlePlaceBom}>
                   <span className="rib-icon"><IconTable /></span>
                   <span className="rib-label">Parts List / BOM</span>
                 </button>
                 {toolBtn("balloon", "Balloon", <IconBalloon />, "Balloon Callout (B)")}
+                <button type="button" className="rib-btn" onClick={handleAutoBalloon} title="Auto-place BOM balloons on active view">
+                  <span className="rib-icon"><IconBalloon /></span>
+                  <span className="rib-label">Auto-Balloon</span>
+                </button>
+                <button type="button" className="rib-btn" onClick={handleAlignBalloons} title="Align balloons magnetically">
+                  <span className="rib-icon"><IconLine /></span>
+                  <span className="rib-label">Align Balloons</span>
+                </button>
               </div>
               <div className="rib-panel-title">Bill of Materials</div>
             </div>
             <div className="rib-panel">
               <div className="rib-controls">
-                <button className="rib-btn" onClick={handlePlaceRevisionTable}>
+                <button type="button" className="rib-btn" onClick={handlePlaceRevisionTable}>
                   <span className="rib-icon"><IconTable /></span>
                   <span className="rib-label">Revision Table</span>
                 </button>
-                <button className="rib-btn" onClick={handlePlaceHoleTable}>
+                <button type="button" className="rib-btn" onClick={handlePlaceHoleTable}>
                   <span className="rib-icon"><IconTable /></span>
                   <span className="rib-label">Hole Table</span>
+                </button>
+                <button type="button" className="rib-btn" onClick={handlePlaceGeneralTable}>
+                  <span className="rib-icon"><IconTable /></span>
+                  <span className="rib-label">General Table</span>
                 </button>
               </div>
               <div className="rib-panel-title">Engineering Tables</div>
@@ -500,20 +758,63 @@ export function RibbonBar({
           <>
             <div className="rib-panel">
               <div className="rib-controls">
-                <button className="rib-btn accent" onClick={() => onOpenTitleBlockDesigner("design")}>
+                <button type="button" className="rib-btn accent" onClick={() => onOpenTitleBlockDesigner("design")}>
                   <span className="rib-icon"><IconSheet /></span>
                   <span className="rib-label">Title Block Designer</span>
                 </button>
-                <button className="rib-btn" onClick={() => onOpenTitleBlockDesigner("import")}>
+                <button type="button" className="rib-btn" onClick={() => onOpenTitleBlockDesigner("import")}>
                   <span className="rib-icon"><IconImport /></span>
                   <span className="rib-label">Import DXF/SVG</span>
                 </button>
-                <button className="rib-btn" onClick={() => onOpenTitleBlockDesigner("page")}>
+                <button type="button" className="rib-btn" onClick={() => onOpenTitleBlockDesigner("page")}>
                   <span className="rib-icon"><IconRect /></span>
                   <span className="rib-label">Margins & Outline</span>
                 </button>
               </div>
               <div className="rib-panel-title">Title Blocks</div>
+            </div>
+            <div className="rib-panel">
+              <div className="rib-stack">
+                <div className="rib-inline-row">
+                  <span>Standard</span>
+                  <select
+                    className="cad-select"
+                    value={projectionStandard}
+                    onChange={(e) => setProjectionStandard(e.target.value as ProjectionAngleStandard)}
+                  >
+                    <option value="third_angle">3rd Angle (ASME)</option>
+                    <option value="first_angle">1st Angle (ISO)</option>
+                  </select>
+                  <span>Units</span>
+                  <select
+                    className="cad-select"
+                    value={displayUnits}
+                    onChange={(e) => setDisplayUnits(e.target.value as DisplayUnits)}
+                  >
+                    <option value="mm">mm</option>
+                    <option value="cm">cm</option>
+                    <option value="m">m</option>
+                    <option value="in">in</option>
+                  </select>
+                </div>
+                <div className="rib-inline-row">
+                  <button
+                    type="button"
+                    className="btn-mini"
+                    onClick={() => handlePlaceProjectionSymbol("third_angle")}
+                  >
+                    + 3rd Angle Sym
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-mini"
+                    onClick={() => handlePlaceProjectionSymbol("first_angle")}
+                  >
+                    + 1st Angle Sym
+                  </button>
+                </div>
+              </div>
+              <div className="rib-panel-title">Standards & Symbols</div>
             </div>
             <div className="rib-panel">
               <div className="rib-stack">
@@ -533,6 +834,7 @@ export function RibbonBar({
                     ))}
                   </select>
                   <button
+                    type="button"
                     className="btn-mini"
                     onClick={() => addSheet(`Sheet ${doc.sheets.length + 1}`, activeSheet.paperStandard)}
                   >
@@ -575,15 +877,15 @@ export function RibbonBar({
           <>
             <div className="rib-panel">
               <div className="rib-controls">
-                <button className="rib-btn accent" disabled={isBusy} onClick={() => onExportVector("pdf")}>
+                <button type="button" className="rib-btn accent" disabled={isBusy} onClick={() => onExportVector("pdf")}>
                   <span className="rib-icon"><IconExport /></span>
                   <span className="rib-label">Export PDF</span>
                 </button>
-                <button className="rib-btn" disabled={isBusy} onClick={() => onExportVector("dxf")}>
+                <button type="button" className="rib-btn" disabled={isBusy} onClick={() => onExportVector("dxf")}>
                   <span className="rib-icon"><IconExport /></span>
                   <span className="rib-label">Export DXF</span>
                 </button>
-                <button className="rib-btn" disabled={isBusy} onClick={() => onExportVector("svg")}>
+                <button type="button" className="rib-btn" disabled={isBusy} onClick={() => onExportVector("svg")}>
                   <span className="rib-icon"><IconExport /></span>
                   <span className="rib-label">Export SVG</span>
                 </button>
@@ -592,11 +894,11 @@ export function RibbonBar({
             </div>
             <div className="rib-panel">
               <div className="rib-controls">
-                <button className="rib-btn" disabled={isBusy} onClick={onSaveEdraw}>
+                <button type="button" className="rib-btn" disabled={isBusy} onClick={onSaveEdraw}>
                   <span className="rib-icon"><IconSave /></span>
                   <span className="rib-label">Save .edraw</span>
                 </button>
-                <button className="rib-btn" disabled={isBusy} onClick={onOpenEdraw}>
+                <button type="button" className="rib-btn" disabled={isBusy} onClick={onOpenEdraw}>
                   <span className="rib-icon"><IconOpen /></span>
                   <span className="rib-label">Open .edraw</span>
                 </button>

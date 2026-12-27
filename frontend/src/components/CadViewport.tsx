@@ -7,7 +7,11 @@ import {
   computeViewSheetRects,
 } from "@/engine/sheetLayout";
 import { spatialIndex, type SnapCandidate } from "@/engine/spatialIndex";
-import { WebGL2CadRenderer, type SheetViewportTransform } from "@/engine/webgl2Renderer";
+import {
+  WebGL2CadRenderer,
+  type RenderViewPass,
+  type SheetViewportTransform,
+} from "@/engine/webgl2Renderer";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import {
@@ -27,7 +31,27 @@ import {
   OrdinateDimensionTool,
   RadialDimensionTool,
 } from "@/tools/dimensionTools";
-import { MirrorSketchTool, MoveSketchTool, OffsetSketchTool } from "@/tools/modifyTools";
+import {
+  AuxiliaryViewTool,
+  CenterlineTool,
+  CenterMarkTool,
+  ChainDimensionTool,
+  HoleCalloutTool,
+  LeaderNoteTool,
+  ProjectedViewTool,
+  RevisionCloudTool,
+  SketchSplineTool,
+  TextNoteTool,
+} from "@/tools/inventorTools";
+import {
+  FilletSketchTool,
+  LinearPatternSketchTool,
+  MirrorSketchTool,
+  MoveSketchTool,
+  OffsetSketchTool,
+  RotateSketchTool,
+  TrimSketchTool,
+} from "@/tools/modifyTools";
 import {
   SketchCircleTool,
   SketchHatchTool,
@@ -39,6 +63,7 @@ import type { DrawingView, XcafTreeNode } from "@/types/cad";
 import {
   ToolRegistry,
   type ToolContext,
+  type ToolId,
   type ToolOverlaySegment,
   type ToolPreviewAnnotation,
 } from "@/types/tools";
@@ -49,17 +74,27 @@ toolRegistry.register(new SketchPolylineTool());
 toolRegistry.register(new SketchRectTool());
 toolRegistry.register(new SketchCircleTool());
 toolRegistry.register(new SketchArcTool());
+toolRegistry.register(new SketchSplineTool());
 toolRegistry.register(new SketchHatchTool());
 toolRegistry.register(new LinearDimensionTool());
 toolRegistry.register(new BaselineDimensionTool());
+toolRegistry.register(new ChainDimensionTool());
 toolRegistry.register(new OrdinateDimensionTool());
 toolRegistry.register(new AngularDimensionTool());
 toolRegistry.register(new RadialDimensionTool());
 toolRegistry.register(new DiameterDimensionTool());
+toolRegistry.register(new HoleCalloutTool());
 toolRegistry.register(new BalloonTool());
 toolRegistry.register(new SectionViewTool());
 toolRegistry.register(new DetailViewTool());
 toolRegistry.register(new BreakViewTool());
+toolRegistry.register(new ProjectedViewTool());
+toolRegistry.register(new AuxiliaryViewTool());
+toolRegistry.register(new CenterMarkTool());
+toolRegistry.register(new CenterlineTool());
+toolRegistry.register(new TextNoteTool());
+toolRegistry.register(new LeaderNoteTool());
+toolRegistry.register(new RevisionCloudTool());
 toolRegistry.register(new GdtTool());
 toolRegistry.register(new DatumTagTool());
 toolRegistry.register(new SurfaceFinishTool());
@@ -67,6 +102,17 @@ toolRegistry.register(new WeldSymbolTool());
 toolRegistry.register(new MoveSketchTool());
 toolRegistry.register(new OffsetSketchTool());
 toolRegistry.register(new MirrorSketchTool());
+toolRegistry.register(new RotateSketchTool());
+toolRegistry.register(new TrimSketchTool());
+toolRegistry.register(new FilletSketchTool());
+toolRegistry.register(new LinearPatternSketchTool());
+
+const SHEET_SPACE_TOOLS = new Set<ToolId>([
+  "projected_view",
+  "text_note",
+  "leader_note",
+  "revision_cloud",
+]);
 
 function expandHiddenNodes(
   nodes: readonly XcafTreeNode[],
@@ -99,22 +145,29 @@ function expandHiddenNodes(
 function getActiveSheetContext(bbox: readonly [number, number, number, number]): {
   paperRect: [number, number, number, number];
   vt: SheetViewportTransform;
+  viewRect?: { x: number; y: number; width: number; height: number };
 } | null {
   const { doc } = useDocumentStore.getState();
   const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
   const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
   if (!activeSheet) return null;
   const layout = computeSheetLayout(activeSheet, doc, activeView);
-  const sheetViews = doc.views.filter((v) => v.sheetId === activeSheet.id);
+  const sheetViews = doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
   const rects = computeViewSheetRects(
     layout,
     sheetViews.length > 0 ? sheetViews : activeView ? [activeView] : []
   );
   const viewRect = activeView ? rects.get(activeView.id) : undefined;
-  const vt = computeSharedSheetVt(layout, activeView, bbox, viewRect);
+  const viewSnapBbox = activeView ? geometryStore.getViewSnapshot(activeView.id)?.bbox2d ?? bbox : bbox;
+  const vt = computeSharedSheetVt(layout, activeView, viewSnapBbox, viewRect);
   return {
     paperRect: [0, 0, activeSheet.widthMm, activeSheet.heightMm],
-    vt,
+    vt: {
+      ...vt,
+      displayStyle: activeView?.displayStyle,
+      rotationDeg: activeView?.rotationDeg,
+    },
+    viewRect,
   };
 }
 
@@ -162,6 +215,7 @@ export function CadViewport({
     camX: number;
     camY: number;
   }>({ active: false, startX: 0, startY: 0, camX: 0, camY: 0 });
+  const lastDrawAnchorRef = useRef<{ x: number; y: number } | null>(null);
 
   const buildToolContext = (): ToolContext => {
     const vp = useViewportStore.getState();
@@ -196,6 +250,7 @@ export function CadViewport({
       addSketchEntity: (entity) => useDocumentStore.getState().addSketchEntity(entity),
       updateSketchEntity: (id, patch) =>
         useDocumentStore.getState().updateSketchEntity(id, patch),
+      deleteSketchEntity: (id) => useDocumentStore.getState().deleteSketchEntity(id),
       getSketchEntities: () => useDocumentStore.getState().doc.sketchEntities,
       getSelectedSketchId: () => {
         const sel = useViewportStore.getState().selection;
@@ -208,6 +263,14 @@ export function CadViewport({
       addDatumTag: (tag) => useDocumentStore.getState().addDatumTag(tag),
       addSurfaceFinish: (sym) => useDocumentStore.getState().addSurfaceFinish(sym),
       addWeldSymbol: (sym) => useDocumentStore.getState().addWeldSymbol(sym),
+      addCenterMark: (cm) => useDocumentStore.getState().addCenterMark(cm),
+      addCenterline: (cl) => useDocumentStore.getState().addCenterline(cl),
+      addTextNote: (note) => useDocumentStore.getState().addTextNote(note),
+      addLeaderNote: (note) => useDocumentStore.getState().addLeaderNote(note),
+      addRevisionCloud: (cloud) => useDocumentStore.getState().addRevisionCloud(cloud),
+      getProjectionStandard: () => useDocumentStore.getState().doc.projectionStandard ?? "third_angle",
+      getViews: () => useDocumentStore.getState().doc.views,
+      getActiveViewRectMm: () => sheetCtx?.viewRect ?? null,
       createDerivedView: (view) => {
         if (onCreateDerivedViewRef.current) {
           onCreateDerivedViewRef.current(view);
@@ -237,6 +300,7 @@ export function CadViewport({
 
       const vp = useViewportStore.getState();
       const doc = useDocumentStore.getState().doc;
+      geometryStore.setActiveViewId(doc.activeViewId);
       const snapshot = geometryStore.getSnapshot();
       const activeTool = toolRegistry.get(vp.activeTool);
       const rawOverlaySegments = activeTool.getOverlaySegments?.() ?? [];
@@ -244,13 +308,53 @@ export function CadViewport({
       const isLight = vp.uiTheme === "light";
       const hiddenExpanded = expandHiddenNodes(doc.xcafNodes, doc.hiddenNodeIds);
 
+      const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
+      const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
       const sheetCtx = isSheet ? getActiveSheetContext(snapshot.bbox2d) : null;
       const vt = sheetCtx?.vt ?? null;
+
+      // Multi-view passes on Sheet workspace
+      let viewPasses: RenderViewPass[] | undefined;
+      if (isSheet && activeSheet) {
+        const layout = computeSheetLayout(activeSheet, doc, activeView);
+        const sheetViews = doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
+        const viewRects = computeViewSheetRects(
+          layout,
+          sheetViews.length > 0 ? sheetViews : activeView ? [activeView] : []
+        );
+        viewPasses = [];
+        for (const sv of sheetViews) {
+          let snap = geometryStore.getViewSnapshot(sv.id);
+          if (!snap && !doc.cachePath) {
+            // Auto-populate 3D demo projection in browser preview so every view renders immediately
+            snap = geometryStore.loadDemoProjectionForOrientation(
+              sv.id,
+              sv.orientation ?? "top",
+              sv.viewMatrix
+            );
+          }
+          if (!snap || snap.segmentCount === 0) continue;
+          const rect = viewRects.get(sv.id) ?? layout.viewportRect;
+          const svVt = computeSharedSheetVt(layout, sv, snap.bbox2d, rect);
+          viewPasses.push({
+            viewId: sv.id,
+            snapshot: snap,
+            viewTransform: {
+              ...svVt,
+              displayStyle: sv.displayStyle,
+              rotationDeg: sv.rotationDeg,
+            },
+            displayStyle: sv.displayStyle,
+            rotationDeg: sv.rotationDeg,
+          });
+        }
+      }
 
       // Transform model-space rubber-band overlay & snap markers into sheet mm when in Sheet mode
       let overlaySegments: ToolOverlaySegment[] = rawOverlaySegments;
       let snapCandidate: SnapCandidate | null = vp.snapEnabled ? vp.activeSnap : null;
-      if (vt) {
+      const toolIsSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+      if (vt && !toolIsSheetSpace) {
         const s = vt.scale;
         const ox = vt.originMm.x;
         const oy = vt.originMm.y;
@@ -274,8 +378,8 @@ export function CadViewport({
       const t0 = performance.now();
       const backgroundColor: [number, number, number, number] = isSheet
         ? isLight
-          ? [0.835, 0.863, 0.902, 1.0] // Autodesk-style drafting desk (#d5dce6)
-          : [0.09, 0.11, 0.14, 1.0] // Dark slate desk (#171c24)
+          ? [0.835, 0.863, 0.902, 1.0]
+          : [0.09, 0.11, 0.14, 1.0]
         : isLight
         ? [0.95, 0.965, 0.98, 1.0]
         : [0.051, 0.067, 0.09, 1.0];
@@ -297,7 +401,11 @@ export function CadViewport({
         sheetPaperRectMm: sheetCtx?.paperRect ?? null,
         sheetPaperColor: [1.0, 1.0, 1.0, 1.0],
         viewTransform: vt,
+        displayStyle: activeView?.displayStyle,
+        rotationDeg: activeView?.rotationDeg,
+        views: viewPasses,
       });
+
       const elapsed = Math.max(performance.now() - t0, 1);
       const approxFps = Math.min(120, Math.max(1, Math.round(1000 / elapsed)));
       if (vp.segmentCount !== snapshot.segmentCount || Math.abs(vp.fps - approxFps) >= 5) {
@@ -356,7 +464,13 @@ export function CadViewport({
         state.doc.sheets !== prev.doc.sheets ||
         state.doc.views !== prev.doc.views
       ) {
-        if (state.doc.activeSheetId !== prev.doc.activeSheetId && useViewportStore.getState().workspaceMode === "sheet") {
+        if (state.doc.activeViewId !== prev.doc.activeViewId) {
+          geometryStore.setActiveViewId(state.doc.activeViewId);
+        }
+        if (
+          state.doc.activeSheetId !== prev.doc.activeSheetId &&
+          useViewportStore.getState().workspaceMode === "sheet"
+        ) {
           fitSheetNow();
         }
         scheduleRender();
@@ -364,10 +478,11 @@ export function CadViewport({
     });
     const unsubVp = useViewportStore.subscribe((state, prev) => {
       if (state.activeTool !== lastToolId) {
+        lastDrawAnchorRef.current = null;
         try {
           toolRegistry.get(lastToolId).onDeactivate?.(buildToolContext());
         } catch {
-          // ignore unregistered
+          // ignore
         }
         lastToolId = state.activeTool;
         try {
@@ -390,7 +505,6 @@ export function CadViewport({
         }
       }
 
-      // Explicitly ignore fps, statusMessage, and segmentCount to prevent render loops
       if (
         state.cameraCenterXMm !== prev.cameraCenterXMm ||
         state.cameraCenterYMm !== prev.cameraCenterYMm ||
@@ -433,6 +547,7 @@ export function CadViewport({
       );
       if (handled) {
         e.preventDefault();
+        lastDrawAnchorRef.current = null;
         setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
         scheduleRender();
       }
@@ -457,7 +572,7 @@ export function CadViewport({
     ro.observe(canvas);
 
     if (geometryStore.getSnapshot().segmentCount === 0) {
-      geometryStore.loadDemoFacilityFloorplan();
+      geometryStore.loadDemoFacilityFloorplan(useDocumentStore.getState().doc.activeViewId);
     } else {
       syncGeometry();
     }
@@ -499,16 +614,41 @@ export function CadViewport({
     };
   };
 
+  const applyGridAndOrtho = (
+    pt: { x: number; y: number },
+    shiftKey: boolean,
+    isSheetSpace: boolean
+  ): { x: number; y: number } => {
+    const vp = useViewportStore.getState();
+    let x = pt.x;
+    let y = pt.y;
+    if (vp.gridSnapEnabled) {
+      const step = isSheetSpace ? vp.gridSpacingMm : vp.gridSpacingMm * 100;
+      x = Math.round(x / step) * step;
+      y = Math.round(y / step) * step;
+    }
+    if ((vp.orthoEnabled || shiftKey) && lastDrawAnchorRef.current) {
+      const a = lastDrawAnchorRef.current;
+      if (Math.abs(x - a.x) >= Math.abs(y - a.y)) y = a.y;
+      else x = a.x;
+    }
+    return { x, y };
+  };
+
   const screenToModelMm = (clientX: number, clientY: number) => {
     const camPt = screenToCameraMm(clientX, clientY);
     const vp = useViewportStore.getState();
-    if (vp.workspaceMode !== "sheet") return { ...camPt, effScale: 1 };
+    if (vp.workspaceMode !== "sheet") {
+      return { ...camPt, sheetX: camPt.x, sheetY: camPt.y, effScale: 1 };
+    }
     const ctx = getActiveSheetContext(geometryStore.getSnapshot().bbox2d);
-    if (!ctx) return { ...camPt, effScale: 1 };
+    if (!ctx) return { ...camPt, sheetX: camPt.x, sheetY: camPt.y, effScale: 1 };
     const s = Math.max(ctx.vt.scale, 1e-6);
     return {
       x: (camPt.x - ctx.vt.originMm.x) / s,
       y: (camPt.y - ctx.vt.originMm.y) / s,
+      sheetX: camPt.x,
+      sheetY: camPt.y,
       localX: camPt.localX,
       localY: camPt.localY,
       effScale: s,
@@ -531,11 +671,41 @@ export function CadViewport({
       return;
     }
 
-    const snapped = vp.snapEnabled && vp.activeSnap ? vp.activeSnap.pointMm : { x: pt.x, y: pt.y };
+    // In Sheet mode with Select tool, clicking inside another view frame activates that view
+    if (e.button === 0 && vp.activeTool === "select" && vp.workspaceMode === "sheet") {
+      const docStore = useDocumentStore.getState();
+      const sheet = docStore.doc.sheets.find((s) => s.id === docStore.doc.activeSheetId) ?? docStore.doc.sheets[0];
+      const activeView = docStore.doc.views.find((v) => v.id === docStore.doc.activeViewId) ?? docStore.doc.views[0];
+      if (sheet) {
+        const layout = computeSheetLayout(sheet, docStore.doc, activeView);
+        const sheetViews = docStore.doc.views.filter((v) => v.sheetId === sheet.id && !v.suppressed);
+        const rects = computeViewSheetRects(layout, sheetViews);
+        for (const sv of sheetViews) {
+          const r = rects.get(sv.id);
+          if (r && pt.sheetX >= r.x && pt.sheetX <= r.x + r.width && pt.sheetY >= r.y && pt.sheetY <= r.y + r.height) {
+            if (sv.id !== docStore.doc.activeViewId) {
+              docStore.setActiveView(sv.id);
+              geometryStore.setActiveViewId(sv.id);
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
+    const snapped =
+      !isSheetSpace && vp.snapEnabled && vp.activeSnap
+        ? vp.activeSnap.pointMm
+        : applyGridAndOrtho(rawTarget, e.shiftKey, isSheetSpace);
+
+    lastDrawAnchorRef.current = { x: snapped.x, y: snapped.y };
     const tool = toolRegistry.get(vp.activeTool);
     tool.onPointerDown?.(
       {
         worldMm: snapped,
+        sheetMm: { x: pt.sheetX, y: pt.sheetY },
         screenX: pt.localX,
         screenY: pt.localY,
         button: e.button,
@@ -572,12 +742,18 @@ export function CadViewport({
           sketchEntities: doc.sketchEntities,
         })
       : null;
-    vp.setCursorMm(snap ? snap.pointMm : { x: pt.x, y: pt.y }, snap);
+
+    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
+    const effectivePt =
+      !isSheetSpace && snap ? snap.pointMm : applyGridAndOrtho(rawTarget, ev.shiftKey, isSheetSpace);
+    vp.setCursorMm(effectivePt, snap);
 
     const tool = toolRegistry.get(vp.activeTool);
     tool.onPointerMove?.(
       {
-        worldMm: snap ? snap.pointMm : { x: pt.x, y: pt.y },
+        worldMm: effectivePt,
+        sheetMm: { x: pt.sheetX, y: pt.sheetY },
         screenX: pt.localX,
         screenY: pt.localY,
         button: ev.button,

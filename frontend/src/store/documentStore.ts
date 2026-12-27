@@ -6,30 +6,41 @@ import {
   type BalloonCallout,
   type BomOverride,
   type BomTable,
+  type CenterlineEntity,
+  type CenterMarkEntity,
   type CutSectionLoop,
   type DatumTag,
   type DimensionEntity,
+  type DisplayUnits,
   type DrawingSheet,
   type DrawingView,
   type GdtFeatureControlFrame,
+  type GeneralTableEntity,
   type HatchRegion,
   type HoleTable,
   type LayerEntry,
   type LayerTable,
+  type LeaderNoteEntity,
   type PaperStandard,
+  type Point2DMm,
+  type ProjectionAngleStandard,
+  type ProjectionAngleSymbol,
   type ProjectionTier,
+  type RevisionCloudEntity,
   type RevisionTable,
   type SketchEntity,
   type StandardViewOrientation,
   type SurfaceFinishSymbol,
   type SymbolBlockDefinition,
   type SymbolBlockInstance,
+  type TextNoteEntity,
   type TitleBlockTemplate,
   type ViewKind,
   type WeldSymbol,
   type XcafTreeNode,
   type ZCutPlaneConfig,
 } from "@/types/cad";
+import { resizeViewRectKeepingCenter } from "@/engine/sheetLayout";
 
 /**
  * Immer-safe recursive deep clone that unwraps nested Immer Draft proxies via
@@ -129,6 +140,16 @@ export interface CadDocumentData {
   holeTables?: HoleTable[];
   symbolBlocks?: SymbolBlockDefinition[];
   symbolInstances?: SymbolBlockInstance[];
+  // Phase 4: Free-positioning, 1st/3rd angle, Inventor/Fusion annotations & tables
+  projectionStandard?: ProjectionAngleStandard;
+  displayUnits?: DisplayUnits;
+  projectionSymbols?: ProjectionAngleSymbol[];
+  centerMarks?: CenterMarkEntity[];
+  centerlines?: CenterlineEntity[];
+  textNotes?: TextNoteEntity[];
+  leaderNotes?: LeaderNoteEntity[];
+  revisionClouds?: RevisionCloudEntity[];
+  generalTables?: GeneralTableEntity[];
 }
 
 function createInitialDocument(): CadDocumentData {
@@ -409,6 +430,37 @@ export interface DocumentStoreState {
   deleteRevisionTable: (id: string) => void;
   upsertHoleTable: (table: HoleTable) => void;
   deleteHoleTable: (id: string) => void;
+
+  // Phase 4: Free view dragging, alignment locks, 1st/3rd angle, units & Inventor/Fusion entities
+  setProjectionStandard: (standard: ProjectionAngleStandard) => void;
+  setDisplayUnits: (units: DisplayUnits) => void;
+  moveViewWithAlignment: (viewId: number, deltaSheetMm: Point2DMm) => void;
+  setViewAlignmentLocked: (viewId: number, locked: boolean) => void;
+  setViewScaleAndResize: (
+    viewId: number,
+    scale: number,
+    modelBbox2d?: readonly [number, number, number, number]
+  ) => void;
+  addProjectionSymbol: (sym: ProjectionAngleSymbol) => void;
+  updateProjectionSymbol: (id: string, patch: Partial<Omit<ProjectionAngleSymbol, "id">>) => void;
+  deleteProjectionSymbol: (id: string) => void;
+  addCenterMark: (cm: CenterMarkEntity) => void;
+  updateCenterMark: (id: string, patch: Partial<Omit<CenterMarkEntity, "id">>) => void;
+  deleteCenterMark: (id: string) => void;
+  addCenterline: (cl: CenterlineEntity) => void;
+  updateCenterline: (id: string, patch: Partial<Omit<CenterlineEntity, "id">>) => void;
+  deleteCenterline: (id: string) => void;
+  addTextNote: (note: TextNoteEntity) => void;
+  updateTextNote: (id: string, patch: Partial<Omit<TextNoteEntity, "id">>) => void;
+  deleteTextNote: (id: string) => void;
+  addLeaderNote: (note: LeaderNoteEntity) => void;
+  updateLeaderNote: (id: string, patch: Partial<Omit<LeaderNoteEntity, "id">>) => void;
+  deleteLeaderNote: (id: string) => void;
+  addRevisionCloud: (cloud: RevisionCloudEntity) => void;
+  updateRevisionCloud: (id: string, patch: Partial<Omit<RevisionCloudEntity, "id">>) => void;
+  deleteRevisionCloud: (id: string) => void;
+  upsertGeneralTable: (table: GeneralTableEntity) => void;
+  deleteGeneralTable: (id: string) => void;
 
   resetForTests: () => void;
 }
@@ -1952,6 +2004,527 @@ export const useDocumentStore = create<DocumentStoreState>()(
             arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
             d.holeTables = arr;
           },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    setProjectionStandard: (standard) =>
+      set((state) => {
+        const prev = state.doc.projectionStandard ?? "third_angle";
+        if (prev === standard) return;
+        const cmd: DocumentCommand = {
+          label: `Set projection standard (${standard})`,
+          apply: (d) => { d.projectionStandard = standard; },
+          revert: (d) => { d.projectionStandard = prev; },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    setDisplayUnits: (units) =>
+      set((state) => {
+        const prev = state.doc.displayUnits ?? "mm";
+        if (prev === units) return;
+        const cmd: DocumentCommand = {
+          label: `Set display units (${units})`,
+          apply: (d) => { d.displayUnits = units; },
+          revert: (d) => { d.displayUnits = prev; },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    moveViewWithAlignment: (viewId, deltaSheetMm) =>
+      set((state) => {
+        const target = state.doc.views.find((v) => v.id === viewId);
+        if (!target) return;
+        let dx = deltaSheetMm.x;
+        let dy = deltaSheetMm.y;
+        if (target.alignmentLocked && target.parentViewId !== undefined) {
+          const dir = target.projectionDirection;
+          if (dir === "above" || dir === "below") dx = 0;
+          else if (dir === "left" || dir === "right") dy = 0;
+        }
+        if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
+
+        const sheet =
+          state.doc.sheets.find((s) => s.id === target.sheetId) ?? state.doc.sheets[0];
+        const fallbackRect = (() => {
+          const W = sheet?.widthMm ?? 841;
+          const H = sheet?.heightMm ?? 594;
+          const mL = sheet?.titleBlock.marginLeftMm ?? 20;
+          const mR = sheet?.titleBlock.marginRightMm ?? 10;
+          const mT = sheet?.titleBlock.marginTopMm ?? 10;
+          const mB = sheet?.titleBlock.marginBottomMm ?? 10;
+          const tbH = sheet?.titleBlock.heightMm ?? 52;
+          return {
+            x: mL + 6,
+            y: mB + tbH + 6,
+            width: Math.max(40, W - mL - mR - 12),
+            height: Math.max(40, H - mT - mB - tbH - 12),
+          };
+        })();
+
+        // Collect target + any alignment-locked orthogonal children transitively
+        const movedIds: number[] = [viewId];
+        const queue: Array<{ id: number; ddx: number; ddy: number }> = [{ id: viewId, ddx: dx, ddy: dy }];
+        const deltas = new Map<number, { ddx: number; ddy: number }>([[viewId, { ddx: dx, ddy: dy }]]);
+
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          for (const child of state.doc.views) {
+            if (child.parentViewId !== cur.id || !child.alignmentLocked) continue;
+            if (deltas.has(child.id)) continue;
+            const cdir = child.projectionDirection;
+            const cdx = cdir === "above" || cdir === "below" ? cur.ddx : 0;
+            const cdy = cdir === "left" || cdir === "right" ? cur.ddy : 0;
+            if (Math.abs(cdx) > 1e-6 || Math.abs(cdy) > 1e-6) {
+              deltas.set(child.id, { ddx: cdx, ddy: cdy });
+              movedIds.push(child.id);
+              queue.push({ id: child.id, ddx: cdx, ddy: cdy });
+            }
+          }
+        }
+
+        const prevRects = movedIds.map((id) => {
+          const v = state.doc.views.find((x) => x.id === id)!;
+          return { id, rect: v.viewportRectMm ? deepClone(v.viewportRectMm) : undefined };
+        });
+        const nextRects = movedIds.map((id) => {
+          const v = state.doc.views.find((x) => x.id === id)!;
+          const base = v.viewportRectMm ?? fallbackRect;
+          const d = deltas.get(id)!;
+          return {
+            id,
+            rect: {
+              x: Number((base.x + d.ddx).toFixed(2)),
+              y: Number((base.y + d.ddy).toFixed(2)),
+              width: base.width,
+              height: base.height,
+            },
+          };
+        });
+
+        const cmd: DocumentCommand = {
+          label: `Move view ${target.name}`,
+          apply: (d) => {
+            for (const nr of nextRects) {
+              const v = d.views.find((x) => x.id === nr.id);
+              if (v) v.viewportRectMm = deepClone(nr.rect);
+            }
+          },
+          revert: (d) => {
+            for (const pr of prevRects) {
+              const v = d.views.find((x) => x.id === pr.id);
+              if (v) v.viewportRectMm = pr.rect ? deepClone(pr.rect) : undefined;
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    setViewAlignmentLocked: (viewId, locked) =>
+      set((state) => {
+        const v = state.doc.views.find((x) => x.id === viewId);
+        if (!v) return;
+        const prevLocked = v.alignmentLocked;
+        const prevRect = v.viewportRectMm ? deepClone(v.viewportRectMm) : undefined;
+        let nextRect = prevRect ? deepClone(prevRect) : undefined;
+        if (locked && v.parentViewId !== undefined && nextRect) {
+          const parent = state.doc.views.find((x) => x.id === v.parentViewId);
+          if (parent?.viewportRectMm) {
+            const pcx = parent.viewportRectMm.x + parent.viewportRectMm.width * 0.5;
+            const pcy = parent.viewportRectMm.y + parent.viewportRectMm.height * 0.5;
+            if (v.projectionDirection === "above" || v.projectionDirection === "below") {
+              nextRect.x = Number((pcx - nextRect.width * 0.5).toFixed(2));
+            } else if (v.projectionDirection === "left" || v.projectionDirection === "right") {
+              nextRect.y = Number((pcy - nextRect.height * 0.5).toFixed(2));
+            }
+          }
+        }
+        const cmd: DocumentCommand = {
+          label: locked ? `Lock alignment (${v.name})` : `Unlock alignment (${v.name})`,
+          apply: (d) => {
+            const t = d.views.find((x) => x.id === viewId);
+            if (!t) return;
+            t.alignmentLocked = locked;
+            if (nextRect) t.viewportRectMm = deepClone(nextRect);
+          },
+          revert: (d) => {
+            const t = d.views.find((x) => x.id === viewId);
+            if (!t) return;
+            t.alignmentLocked = prevLocked;
+            t.viewportRectMm = prevRect ? deepClone(prevRect) : undefined;
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    setViewScaleAndResize: (viewId, scale, modelBbox2d) =>
+      set((state) => {
+        const v = state.doc.views.find((x) => x.id === viewId);
+        if (!v) return;
+        const safeScale = Math.max(0.0001, Math.min(100, Number(scale) || 0.01));
+        const prevScale = v.scale;
+        const prevRect = v.viewportRectMm ? deepClone(v.viewportRectMm) : undefined;
+        let nextRect = prevRect ? deepClone(prevRect) : undefined;
+        if (prevRect && modelBbox2d && modelBbox2d[2] > modelBbox2d[0] && modelBbox2d[3] > modelBbox2d[1]) {
+          nextRect = resizeViewRectKeepingCenter(prevRect, modelBbox2d, safeScale);
+          const sheet = state.doc.sheets.find((s) => s.id === v.sheetId) ?? state.doc.sheets[0];
+          if (sheet) {
+            const mL = sheet.titleBlock.marginLeftMm ?? 20;
+            const mR = sheet.titleBlock.marginRightMm ?? 10;
+            const mT = sheet.titleBlock.marginTopMm ?? 10;
+            const mB = sheet.titleBlock.marginBottomMm ?? 10;
+            const maxW = Math.max(28, sheet.widthMm - mL - mR - 8);
+            const maxH = Math.max(28, sheet.heightMm - mT - mB - 12);
+            const clampedW = Math.min(nextRect.width, maxW);
+            const clampedH = Math.min(nextRect.height, maxH);
+            const minX = mL + 4;
+            const minY = mB + 4;
+            const maxX = mL + 4 + maxW - clampedW;
+            const maxY = mB + 4 + maxH - clampedH;
+            nextRect = {
+              x: Number(Math.max(minX, Math.min(maxX, nextRect.x)).toFixed(2)),
+              y: Number(Math.max(minY, Math.min(maxY, nextRect.y)).toFixed(2)),
+              width: Number(clampedW.toFixed(2)),
+              height: Number(clampedH.toFixed(2)),
+            };
+          }
+        }
+        const cmd: DocumentCommand = {
+          label: `Scale view ${v.name}`,
+          apply: (d) => {
+            const t = d.views.find((x) => x.id === viewId);
+            if (!t) return;
+            t.scale = safeScale;
+            if (nextRect) t.viewportRectMm = deepClone(nextRect);
+          },
+          revert: (d) => {
+            const t = d.views.find((x) => x.id === viewId);
+            if (!t) return;
+            t.scale = prevScale;
+            t.viewportRectMm = prevRect ? deepClone(prevRect) : undefined;
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addProjectionSymbol: (sym) =>
+      set((state) => {
+        const item = deepClone(sym);
+        const cmd: DocumentCommand = {
+          label: `Add ${sym.standard} symbol`,
+          apply: (d) => { d.projectionSymbols = [...(d.projectionSymbols ?? []), deepClone(item)]; },
+          revert: (d) => { d.projectionSymbols = (d.projectionSymbols ?? []).filter((x) => x.id !== item.id); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    updateProjectionSymbol: (id, patch) =>
+      set((state) => {
+        const list = state.doc.projectionSymbols ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...patch, id });
+        const cmd: DocumentCommand = {
+          label: "Update projection symbol",
+          apply: (d) => { const arr = d.projectionSymbols ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(next); },
+          revert: (d) => { const arr = d.projectionSymbols ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    deleteProjectionSymbol: (id) =>
+      set((state) => {
+        const list = state.doc.projectionSymbols ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete projection symbol",
+          apply: (d) => { d.projectionSymbols = (d.projectionSymbols ?? []).filter((x) => x.id !== id); },
+          revert: (d) => { const arr = d.projectionSymbols ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.projectionSymbols = arr; },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addCenterMark: (cm) =>
+      set((state) => {
+        const item = deepClone(cm);
+        const cmd: DocumentCommand = {
+          label: "Add center mark",
+          apply: (d) => { d.centerMarks = [...(d.centerMarks ?? []), deepClone(item)]; },
+          revert: (d) => { d.centerMarks = (d.centerMarks ?? []).filter((x) => x.id !== item.id); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    updateCenterMark: (id, patch) =>
+      set((state) => {
+        const list = state.doc.centerMarks ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...patch, id });
+        const cmd: DocumentCommand = {
+          label: "Update center mark",
+          apply: (d) => { const arr = d.centerMarks ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(next); },
+          revert: (d) => { const arr = d.centerMarks ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    deleteCenterMark: (id) =>
+      set((state) => {
+        const list = state.doc.centerMarks ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete center mark",
+          apply: (d) => { d.centerMarks = (d.centerMarks ?? []).filter((x) => x.id !== id); },
+          revert: (d) => { const arr = d.centerMarks ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.centerMarks = arr; },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addCenterline: (cl) =>
+      set((state) => {
+        const item = deepClone(cl);
+        const cmd: DocumentCommand = {
+          label: "Add centerline",
+          apply: (d) => { d.centerlines = [...(d.centerlines ?? []), deepClone(item)]; },
+          revert: (d) => { d.centerlines = (d.centerlines ?? []).filter((x) => x.id !== item.id); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    updateCenterline: (id, patch) =>
+      set((state) => {
+        const list = state.doc.centerlines ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...patch, id });
+        const cmd: DocumentCommand = {
+          label: "Update centerline",
+          apply: (d) => { const arr = d.centerlines ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(next); },
+          revert: (d) => { const arr = d.centerlines ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    deleteCenterline: (id) =>
+      set((state) => {
+        const list = state.doc.centerlines ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete centerline",
+          apply: (d) => { d.centerlines = (d.centerlines ?? []).filter((x) => x.id !== id); },
+          revert: (d) => { const arr = d.centerlines ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.centerlines = arr; },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addTextNote: (note) =>
+      set((state) => {
+        const item = deepClone(note);
+        const cmd: DocumentCommand = {
+          label: "Add text note",
+          apply: (d) => { d.textNotes = [...(d.textNotes ?? []), deepClone(item)]; },
+          revert: (d) => { d.textNotes = (d.textNotes ?? []).filter((x) => x.id !== item.id); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    updateTextNote: (id, patch) =>
+      set((state) => {
+        const list = state.doc.textNotes ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...patch, id });
+        const cmd: DocumentCommand = {
+          label: "Update text note",
+          apply: (d) => { const arr = d.textNotes ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(next); },
+          revert: (d) => { const arr = d.textNotes ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    deleteTextNote: (id) =>
+      set((state) => {
+        const list = state.doc.textNotes ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete text note",
+          apply: (d) => { d.textNotes = (d.textNotes ?? []).filter((x) => x.id !== id); },
+          revert: (d) => { const arr = d.textNotes ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.textNotes = arr; },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addLeaderNote: (note) =>
+      set((state) => {
+        const item = deepClone(note);
+        const cmd: DocumentCommand = {
+          label: "Add leader note",
+          apply: (d) => { d.leaderNotes = [...(d.leaderNotes ?? []), deepClone(item)]; },
+          revert: (d) => { d.leaderNotes = (d.leaderNotes ?? []).filter((x) => x.id !== item.id); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    updateLeaderNote: (id, patch) =>
+      set((state) => {
+        const list = state.doc.leaderNotes ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...patch, id });
+        const cmd: DocumentCommand = {
+          label: "Update leader note",
+          apply: (d) => { const arr = d.leaderNotes ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(next); },
+          revert: (d) => { const arr = d.leaderNotes ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    deleteLeaderNote: (id) =>
+      set((state) => {
+        const list = state.doc.leaderNotes ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete leader note",
+          apply: (d) => { d.leaderNotes = (d.leaderNotes ?? []).filter((x) => x.id !== id); },
+          revert: (d) => { const arr = d.leaderNotes ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.leaderNotes = arr; },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addRevisionCloud: (cloud) =>
+      set((state) => {
+        const item = deepClone(cloud);
+        const cmd: DocumentCommand = {
+          label: "Add revision cloud",
+          apply: (d) => { d.revisionClouds = [...(d.revisionClouds ?? []), deepClone(item)]; },
+          revert: (d) => { d.revisionClouds = (d.revisionClouds ?? []).filter((x) => x.id !== item.id); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    updateRevisionCloud: (id, patch) =>
+      set((state) => {
+        const list = state.doc.revisionClouds ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...patch, id });
+        const cmd: DocumentCommand = {
+          label: "Update revision cloud",
+          apply: (d) => { const arr = d.revisionClouds ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(next); },
+          revert: (d) => { const arr = d.revisionClouds ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    deleteRevisionCloud: (id) =>
+      set((state) => {
+        const list = state.doc.revisionClouds ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete revision cloud",
+          apply: (d) => { d.revisionClouds = (d.revisionClouds ?? []).filter((x) => x.id !== id); },
+          revert: (d) => { const arr = d.revisionClouds ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.revisionClouds = arr; },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    upsertGeneralTable: (table) =>
+      set((state) => {
+        const list = state.doc.generalTables ?? [];
+        const idx = list.findIndex((t) => t.id === table.id);
+        const prev = idx !== -1 ? deepClone(list[idx]) : undefined;
+        const next = deepClone(table);
+        const cmd: DocumentCommand = {
+          label: prev ? "Update general table" : "Add general table",
+          apply: (d) => {
+            const arr = d.generalTables ?? [];
+            const i = arr.findIndex((t) => t.id === next.id);
+            if (i !== -1) arr[i] = deepClone(next);
+            else arr.push(deepClone(next));
+            d.generalTables = arr;
+          },
+          revert: (d) => {
+            const arr = d.generalTables ?? [];
+            if (prev) {
+              const i = arr.findIndex((t) => t.id === prev.id);
+              if (i !== -1) arr[i] = deepClone(prev);
+              else arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
+              d.generalTables = arr;
+            } else {
+              d.generalTables = arr.filter((t) => t.id !== next.id);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+    deleteGeneralTable: (id) =>
+      set((state) => {
+        const list = state.doc.generalTables ?? [];
+        const idx = list.findIndex((t) => t.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete general table",
+          apply: (d) => { d.generalTables = (d.generalTables ?? []).filter((t) => t.id !== id); },
+          revert: (d) => { const arr = d.generalTables ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.generalTables = arr; },
         };
         cmd.apply(state.doc);
         state.undoStack.push(cmd);

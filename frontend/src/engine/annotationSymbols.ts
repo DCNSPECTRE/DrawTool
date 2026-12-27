@@ -312,3 +312,183 @@ export function buildHoleTableGrid(table: HoleTable): TableGridGeometry {
     rows,
   };
 }
+
+/**
+ * ISO 128-30 Projection Angle Symbol (truncated cone + concentric end circles + centerlines).
+ * Third Angle: concentric circles on the LEFT, cone small-end pointing LEFT toward circles.
+ * First Angle: cone on the LEFT (small-end pointing RIGHT), concentric circles on the RIGHT.
+ */
+export function buildProjectionAngleSymbolPrimitives(
+  sym: import("@/types/cad").ProjectionAngleSymbol
+): SymbolPrimitives {
+  const s = Math.max(8, sym.sizeMm);
+  const cx = sym.positionMm.x;
+  const cy = sym.positionMm.y;
+  const hOuter = s * 0.52;
+  const hInner = s * 0.28;
+  const coneW = s * 0.7;
+  const gap = s * 0.22;
+  const rOuter = hOuter * 0.5;
+  const rInner = hInner * 0.5;
+
+  const lines: SymbolLinePrimitive[] = [];
+  const circles: SymbolCirclePrimitive[] = [];
+  const polygons: SymbolPolygonPrimitive[] = [];
+  const texts: SymbolTextPrimitive[] = [];
+
+  if (sym.standard === "third_angle") {
+    const circleX = cx - coneW * 0.5 - gap * 0.5;
+    const coneLeft = cx + gap * 0.5;
+    const coneRight = coneLeft + coneW;
+    circles.push(
+      { center: { x: circleX, y: cy }, radiusMm: rOuter },
+      { center: { x: circleX, y: cy }, radiusMm: rInner }
+    );
+    polygons.push({
+      points: [
+        { x: coneLeft, y: cy - rInner },
+        { x: coneLeft, y: cy + rInner },
+        { x: coneRight, y: cy + rOuter },
+        { x: coneRight, y: cy - rOuter },
+      ],
+    });
+    // Centerlines across both
+    lines.push(
+      { p0: { x: circleX - rOuter * 1.45, y: cy }, p1: { x: coneRight + rOuter * 0.45, y: cy }, lineweightMm: 0.18 },
+      { p0: { x: circleX, y: cy - rOuter * 1.45 }, p1: { x: circleX, y: cy + rOuter * 1.45 }, lineweightMm: 0.18 }
+    );
+  } else {
+    const coneRight = cx - gap * 0.5;
+    const coneLeft = coneRight - coneW;
+    const circleX = cx + gap * 0.5 + rOuter;
+    polygons.push({
+      points: [
+        { x: coneLeft, y: cy - rOuter },
+        { x: coneLeft, y: cy + rOuter },
+        { x: coneRight, y: cy + rInner },
+        { x: coneRight, y: cy - rInner },
+      ],
+    });
+    circles.push(
+      { center: { x: circleX, y: cy }, radiusMm: rOuter },
+      { center: { x: circleX, y: cy }, radiusMm: rInner }
+    );
+    lines.push(
+      { p0: { x: coneLeft - rOuter * 0.45, y: cy }, p1: { x: circleX + rOuter * 1.45, y: cy }, lineweightMm: 0.18 },
+      { p0: { x: circleX, y: cy - rOuter * 1.45 }, p1: { x: circleX, y: cy + rOuter * 1.45 }, lineweightMm: 0.18 }
+    );
+  }
+
+  if (sym.showLabel) {
+    texts.push({
+      x: cx + (sym.standard === "third_angle" ? coneW * 0.05 : -coneW * 0.05),
+      y: cy - rOuter * 1.9 - 1.5,
+      text: sym.standard === "third_angle" ? "THIRD ANGLE PROJECTION" : "FIRST ANGLE PROJECTION",
+      heightMm: Math.max(2.0, s * 0.16),
+      align: "center",
+      bold: true,
+    });
+  }
+
+  return { lines, circles, polygons, texts };
+}
+
+export function buildCenterMarkPrimitives(
+  cm: import("@/types/cad").CenterMarkEntity
+): SymbolPrimitives {
+  const { x, y } = cm.centerMm;
+  const r = Math.max(2, cm.radiusMm) + (cm.extensionMm ?? Math.max(2.5, cm.radiusMm * 0.35));
+  const gap = Math.max(0.8, Math.min(2.5, r * 0.15));
+  return {
+    lines: [
+      { p0: { x: x - r, y }, p1: { x: x - gap, y }, lineweightMm: 0.18 },
+      { p0: { x: x + gap, y }, p1: { x: x + r, y }, lineweightMm: 0.18 },
+      { p0: { x: x - gap * 0.65, y }, p1: { x: x + gap * 0.65, y }, lineweightMm: 0.18 },
+      { p0: { x, y: y - r }, p1: { x, y: y - gap }, lineweightMm: 0.18 },
+      { p0: { x, y: y + gap }, p1: { x, y: y + r }, lineweightMm: 0.18 },
+      { p0: { x, y: y - gap * 0.65 }, p1: { x, y: y + gap * 0.65 }, lineweightMm: 0.18 },
+    ],
+    circles: [],
+    polygons: [],
+    texts: [],
+  };
+}
+
+export function buildCenterlinePrimitives(
+  cl: import("@/types/cad").CenterlineEntity
+): SymbolPrimitives {
+  return {
+    lines: [{ p0: cl.p0, p1: cl.p1, lineweightMm: 0.18 }],
+    circles: [],
+    polygons: [],
+    texts: [],
+  };
+}
+
+export function buildRevisionCloudPoints(
+  cloud: import("@/types/cad").RevisionCloudEntity
+): Point2DMm[] {
+  const x0 = Math.min(cloud.p0.x, cloud.p1.x);
+  const y0 = Math.min(cloud.p0.y, cloud.p1.y);
+  const x1 = Math.max(cloud.p0.x, cloud.p1.x);
+  const y1 = Math.max(cloud.p0.y, cloud.p1.y);
+  const arcR = Math.max(2.5, cloud.arcRadiusMm ?? 6);
+  const pts: Point2DMm[] = [];
+
+  const addEdge = (ax: number, ay: number, bx: number, by: number, nx: number, ny: number) => {
+    const len = Math.hypot(bx - ax, by - ay);
+    if (len < 1e-3) return;
+    const count = Math.max(2, Math.round(len / (arcR * 1.8)));
+    const stepsPerArc = 5;
+    for (let i = 0; i < count; i++) {
+      const t0 = i / count;
+      const t1 = (i + 1) / count;
+      const sx = ax + (bx - ax) * t0;
+      const sy = ay + (by - ay) * t0;
+      const ex = ax + (bx - ax) * t1;
+      const ey = ay + (by - ay) * t1;
+      const mx = (sx + ex) * 0.5;
+      const my = (sy + ey) * 0.5;
+      const bulge = Math.hypot(ex - sx, ey - sy) * 0.42;
+      for (let s = 0; s < stepsPerArc; s++) {
+        const u = s / stepsPerArc;
+        const angle = Math.PI * (1 - u);
+        const along = Math.cos(angle) * 0.5;
+        const out = Math.sin(angle) * bulge;
+        pts.push({
+          x: mx + (ex - sx) * along + nx * out,
+          y: my + (ey - sy) * along + ny * out,
+        });
+      }
+    }
+  };
+
+  addEdge(x0, y0, x1, y0, 0, -1); // bottom outward -Y
+  addEdge(x1, y0, x1, y1, 1, 0);  // right outward +X
+  addEdge(x1, y1, x0, y1, 0, 1);  // top outward +Y
+  addEdge(x0, y1, x0, y0, -1, 0); // left outward -X
+  return pts;
+}
+
+export function buildGeneralTableGrid(
+  table: import("@/types/cad").GeneralTableEntity
+): TableGridGeometry {
+  const colCount = Math.max(1, table.headers.length);
+  const colWidths =
+    table.colWidthsMm && table.colWidthsMm.length === colCount
+      ? table.colWidthsMm
+      : Array.from({ length: colCount }, (_, i) => (i === colCount - 1 ? 58 : 34));
+  const rowHeight = table.rowHeightMm ?? 6.5;
+  const width = colWidths.reduce((a, b) => a + b, 0);
+  const height = (table.rows.length + 1) * rowHeight;
+  return {
+    x0: table.originMm.x,
+    yBottom: table.originMm.y,
+    width,
+    height,
+    rowHeight,
+    colWidths,
+    headers: table.headers,
+    rows: table.rows,
+  };
+}

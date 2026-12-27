@@ -20,7 +20,14 @@ export type SelectionKind =
   | "surface_finish"
   | "weld"
   | "revision_table"
-  | "hole_table";
+  | "hole_table"
+  | "projection_symbol"
+  | "center_mark"
+  | "centerline"
+  | "text_note"
+  | "leader_note"
+  | "revision_cloud"
+  | "general_table";
 
 export interface TypedSelection {
   kind: SelectionKind;
@@ -68,6 +75,9 @@ function createInitialViewportState() {
     rightInspectorOpen: true,
     activeLayerId: 0,
     snapEnabled: true,
+    orthoEnabled: false,
+    gridSnapEnabled: false,
+    gridSpacingMm: 5,
     osnapModes: { ...DEFAULT_OSNAP_MODES },
     activeSnap: null as SnapCandidate | null,
     selectedEntityId: null as number | null,
@@ -95,6 +105,9 @@ export interface ViewportState {
   rightInspectorOpen: boolean;
   activeLayerId: number;
   snapEnabled: boolean;
+  orthoEnabled: boolean;
+  gridSnapEnabled: boolean;
+  gridSpacingMm: number;
   osnapModes: OsnapModes;
   activeSnap: SnapCandidate | null;
   selectedEntityId: number | null;
@@ -119,6 +132,9 @@ export interface ViewportState {
   toggleRightInspector: () => void;
   setActiveLayerId: (layerId: number) => void;
   toggleSnap: () => void;
+  toggleOrtho: () => void;
+  toggleGridSnap: () => void;
+  setGridSpacingMm: (mm: number) => void;
   toggleOsnapMode: (mode: keyof OsnapModes) => void;
   setOsnapModes: (patch: Partial<OsnapModes>) => void;
   setSelectedEntityId: (entityId: number | null) => void;
@@ -171,6 +187,9 @@ export const useViewportStore = create<ViewportState>((set) => ({
   toggleRightInspector: () => set((s) => ({ rightInspectorOpen: !s.rightInspectorOpen })),
   setActiveLayerId: (activeLayerId) => set({ activeLayerId }),
   toggleSnap: () => set((s) => ({ snapEnabled: !s.snapEnabled })),
+  toggleOrtho: () => set((s) => ({ orthoEnabled: !s.orthoEnabled })),
+  toggleGridSnap: () => set((s) => ({ gridSnapEnabled: !s.gridSnapEnabled })),
+  setGridSpacingMm: (mm) => set({ gridSpacingMm: Math.max(0.5, Number(mm) || 5) }),
   toggleOsnapMode: (mode) =>
     set((s) => ({
       osnapModes: {

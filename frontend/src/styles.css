@@ -1874,3 +1874,72 @@ button.tb-preset-card {
     width: 210px;
   }
 }
+
+/* Phase 4: Free-Positioning, 3rd/1st Angle Controls, Lock Badges & Resize Handles */
+.rib-btn {
+  min-width: 44px;
+  padding: 4px 5px;
+}
+
+.rib-mini-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+  background: var(--ribbon-tab-bg);
+}
+
+.rib-mini-seg button {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.rib-mini-seg button.active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+[data-theme="dark"] .rib-mini-seg button.active {
+  color: #082f49;
+}
+
+.btn-mini.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.browser-view-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 13px;
+  height: 13px;
+  margin-right: 4px;
+  border-radius: 2px;
+  font-size: 8.5px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.browser-view-tag.locked {
+  background: #dbeafe;
+  color: #0369a1;
+  border: 1px solid #38bdf8;
+}
+
+.browser-view-tag.free {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+}
+
+.view-resize-handle:hover {
+  fill: #0284c7;
+}
+

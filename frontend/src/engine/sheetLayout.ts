@@ -303,10 +303,7 @@ export function computeSheetViewportTransform(
     const spanX = Math.max(modelBbox2d[2] - modelBbox2d[0], 1e-3);
     const spanY = Math.max(modelBbox2d[3] - modelBbox2d[1], 1e-3);
     const fitScale = Math.min((vr.width * 0.92) / spanX, (vr.height * 0.92) / spanY);
-    scale =
-      activeView && activeView.scale > 0 && activeView.scale <= fitScale * 1.05
-        ? activeView.scale
-        : fitScale;
+    scale = activeView && activeView.scale > 0 ? activeView.scale : fitScale;
     const cx = 0.5 * (modelBbox2d[0] + modelBbox2d[2]);
     const cy = 0.5 * (modelBbox2d[1] + modelBbox2d[3]);
     originX = vr.x + vr.width * 0.5 - cx * scale;
@@ -317,6 +314,37 @@ export function computeSheetViewportTransform(
     originMm: { x: originX, y: originY },
     scale,
     clipRectMm: [vr.x, vr.y, vr.x + vr.width, vr.y + vr.height],
+  };
+}
+
+export function computeViewFrameSizeForScale(
+  modelBbox2d: readonly [number, number, number, number],
+  scale: number,
+  minMm = 28
+): { width: number; height: number } {
+  const spanX = Math.max(modelBbox2d[2] - modelBbox2d[0], 1e-3);
+  const spanY = Math.max(modelBbox2d[3] - modelBbox2d[1], 1e-3);
+  const s = Math.max(1e-4, scale);
+  return {
+    width: Math.max(minMm, Number((spanX * s * 1.12 + 8).toFixed(2))),
+    height: Math.max(minMm, Number((spanY * s * 1.12 + 12).toFixed(2))),
+  };
+}
+
+export function resizeViewRectKeepingCenter(
+  rect: SheetRectMm,
+  modelBbox2d: readonly [number, number, number, number],
+  nextScale: number,
+  minMm = 28
+): SheetRectMm {
+  const cx = rect.x + rect.width * 0.5;
+  const cy = rect.y + rect.height * 0.5;
+  const sz = computeViewFrameSizeForScale(modelBbox2d, nextScale, minMm);
+  return {
+    x: Number((cx - sz.width * 0.5).toFixed(2)),
+    y: Number((cy - sz.height * 0.5).toFixed(2)),
+    width: sz.width,
+    height: sz.height,
   };
 }
 

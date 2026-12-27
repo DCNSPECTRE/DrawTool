@@ -1,12 +1,25 @@
-import { getViewPresetMatrix } from "@/engine/viewPresets";
+import { useEffect, useState } from "react";
+import { geometryStore } from "@/engine/geometryStore";
+import { computeViewFrameSizeForScale, resizeViewRectKeepingCenter } from "@/engine/sheetLayout";
+import {
+  CAD_SCALE_PRESETS,
+  formatScaleRatio,
+  getViewPresetMatrix,
+  parseScaleInput,
+  STANDARD_VIEW_PRESETS,
+  VIEW_DISPLAY_STYLES,
+  type StandardPresetKey,
+} from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import type {
   BalloonShape,
   GdtCharacteristic,
   HatchRegion,
+  ProjectionAngleStandard,
   ProjectionTier,
   StandardViewOrientation,
+  ViewDisplayStyle,
   WeldSymbol,
 } from "@/types/cad";
 
@@ -39,7 +52,23 @@ export function PropertyInspector({
   const upsertRevisionTable = useDocumentStore((s) => s.upsertRevisionTable);
   const deleteRevisionTable = useDocumentStore((s) => s.deleteRevisionTable);
   const deleteHoleTable = useDocumentStore((s) => s.deleteHoleTable);
+  const upsertGeneralTable = useDocumentStore((s) => s.upsertGeneralTable);
+  const deleteGeneralTable = useDocumentStore((s) => s.deleteGeneralTable);
+  const updateProjectionSymbol = useDocumentStore((s) => s.updateProjectionSymbol);
+  const deleteProjectionSymbol = useDocumentStore((s) => s.deleteProjectionSymbol);
+  const updateTextNote = useDocumentStore((s) => s.updateTextNote);
+  const deleteTextNote = useDocumentStore((s) => s.deleteTextNote);
+  const updateLeaderNote = useDocumentStore((s) => s.updateLeaderNote);
+  const deleteLeaderNote = useDocumentStore((s) => s.deleteLeaderNote);
+  const updateCenterMark = useDocumentStore((s) => s.updateCenterMark);
+  const deleteCenterMark = useDocumentStore((s) => s.deleteCenterMark);
+  const deleteCenterline = useDocumentStore((s) => s.deleteCenterline);
+  const updateRevisionCloud = useDocumentStore((s) => s.updateRevisionCloud);
+  const deleteRevisionCloud = useDocumentStore((s) => s.deleteRevisionCloud);
   const updateView = useDocumentStore((s) => s.updateView);
+  const deleteView = useDocumentStore((s) => s.deleteView);
+  const setViewScaleAndResize = useDocumentStore((s) => s.setViewScaleAndResize);
+  const setViewAlignmentLocked = useDocumentStore((s) => s.setViewAlignmentLocked);
   const setViewOrientation = useDocumentStore((s) => s.setViewOrientation);
   const setViewProjectionTier = useDocumentStore((s) => s.setViewProjectionTier);
   const toggleNodesVisibility = useDocumentStore((s) => s.toggleNodesVisibility);
@@ -47,9 +76,36 @@ export function PropertyInspector({
 
   const selection = useViewportStore((s) => s.selection);
   const setSelection = useViewportStore((s) => s.setSelection);
+  const setStatus = useViewportStore((s) => s.setStatusMessage);
 
   const layers = Object.values(doc.layers).sort((a, b) => a.id - b.id);
   const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
+  const inspectedView =
+    selection?.kind === "view"
+      ? doc.views.find((v) => v.id === selection.id) ?? activeView
+      : activeView;
+
+  const [scaleDraft, setScaleDraft] = useState(
+    inspectedView ? formatScaleRatio(inspectedView.scale) : "1:100"
+  );
+
+  useEffect(() => {
+    if (inspectedView) {
+      setScaleDraft(formatScaleRatio(inspectedView.scale));
+    }
+  }, [inspectedView?.id, inspectedView?.scale]);
+
+  const applyCustomScale = () => {
+    if (!inspectedView) return;
+    const parsed = parseScaleInput(scaleDraft);
+    if (parsed === null) {
+      setScaleDraft(formatScaleRatio(inspectedView.scale));
+      return;
+    }
+    const bbox = geometryStore.getViewSnapshot(inspectedView.id)?.bbox2d;
+    setViewScaleAndResize(inspectedView.id, parsed, bbox);
+    setStatus(`Scaled ${inspectedView.name} to ${formatScaleRatio(parsed)}`);
+  };
 
   const renderLayerSelect = (value: number, onChange: (id: number) => void) => (
     <label className="insp-row">
@@ -166,6 +222,9 @@ export function PropertyInspector({
             <div className="insp-meta">
               Length: {Math.hypot(sk.p1.x - sk.p0.x, sk.p1.y - sk.p0.y).toFixed(2)} mm
             </div>
+          )}
+          {sk.kind === "spline" && (
+            <div className="insp-meta">Control Points: {sk.controlPoints.length}</div>
           )}
           {renderLayerSelect(sk.layerId, (layerId) => updateSketchEntity(sk.id, { layerId }))}
           <button
@@ -299,16 +358,319 @@ export function PropertyInspector({
               ))}
           </div>
           <div className="insp-btn-row">
-            <button
-              className="btn"
-              onClick={() => toggleNodesVisibility([node.nodeId], !hidden)}
-            >
+            <button className="btn" onClick={() => toggleNodesVisibility([node.nodeId], !hidden)}>
               {hidden ? "Show" : "Hide"}
             </button>
             <button className="btn" onClick={() => isolateNodes([node.nodeId])}>
               Isolate
             </button>
           </div>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "projection_symbol") {
+    const ps = (doc.projectionSymbols ?? []).find((x) => x.id === selection.id);
+    if (ps) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Projection Angle Symbol</div>
+          <label className="insp-row">
+            Standard
+            <select
+              value={ps.standard}
+              onChange={(e) =>
+                updateProjectionSymbol(ps.id, { standard: e.target.value as ProjectionAngleStandard })
+              }
+            >
+              <option value="third_angle">3rd Angle (ASME)</option>
+              <option value="first_angle">1st Angle (ISO)</option>
+            </select>
+          </label>
+          <label className="insp-row">
+            Size (mm)
+            <input
+              type="number"
+              min={6}
+              max={40}
+              step={1}
+              value={ps.sizeMm}
+              onChange={(e) => updateProjectionSymbol(ps.id, { sizeMm: Math.max(6, Number(e.target.value) || 12) })}
+            />
+          </label>
+          <label className="insp-row">
+            X (mm)
+            <input
+              type="number"
+              step={1}
+              value={ps.positionMm.x}
+              onChange={(e) => updateProjectionSymbol(ps.id, { positionMm: { ...ps.positionMm, x: Number(e.target.value) || 0 } })}
+            />
+          </label>
+          <label className="insp-row">
+            Y (mm)
+            <input
+              type="number"
+              step={1}
+              value={ps.positionMm.y}
+              onChange={(e) => updateProjectionSymbol(ps.id, { positionMm: { ...ps.positionMm, y: Number(e.target.value) || 0 } })}
+            />
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={ps.showLabel}
+              onChange={(e) => updateProjectionSymbol(ps.id, { showLabel: e.target.checked })}
+            />
+            Show label
+          </label>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteProjectionSymbol(ps.id);
+              setSelection(null);
+            }}
+          >
+            Delete Symbol
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "text_note") {
+    const tn = (doc.textNotes ?? []).find((x) => x.id === selection.id);
+    if (tn) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Text Note</div>
+          <label className="insp-row">
+            Text
+            <input
+              value={tn.text}
+              onChange={(e) => updateTextNote(tn.id, { text: e.target.value })}
+            />
+          </label>
+          <label className="insp-row">
+            Size (mm)
+            <input
+              type="number"
+              min={1.5}
+              max={30}
+              step={0.5}
+              value={tn.fontSizeMm}
+              onChange={(e) => updateTextNote(tn.id, { fontSizeMm: Math.max(1.5, Number(e.target.value) || 4) })}
+            />
+          </label>
+          <label className="insp-row">
+            Rotation°
+            <input
+              type="number"
+              step={15}
+              value={tn.rotationDeg ?? 0}
+              onChange={(e) => updateTextNote(tn.id, { rotationDeg: Number(e.target.value) || 0 })}
+            />
+          </label>
+          <label className="insp-row">
+            Align
+            <select
+              value={tn.align ?? "left"}
+              onChange={(e) => updateTextNote(tn.id, { align: e.target.value as "left" | "center" | "right" })}
+            >
+              <option value="left">Left</option>
+              <option value="center">Center</option>
+              <option value="right">Right</option>
+            </select>
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={!!tn.bold}
+              onChange={(e) => updateTextNote(tn.id, { bold: e.target.checked })}
+            />
+            Bold
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={!!tn.boxed}
+              onChange={(e) => updateTextNote(tn.id, { boxed: e.target.checked })}
+            />
+            Box outline
+          </label>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteTextNote(tn.id);
+              setSelection(null);
+            }}
+          >
+            Delete Note
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "leader_note") {
+    const ln = (doc.leaderNotes ?? []).find((x) => x.id === selection.id);
+    if (ln) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Leader Note</div>
+          <label className="insp-row">
+            Text
+            <input value={ln.text} onChange={(e) => updateLeaderNote(ln.id, { text: e.target.value })} />
+          </label>
+          <label className="insp-row">
+            Size (mm)
+            <input
+              type="number"
+              min={1.5}
+              max={20}
+              step={0.5}
+              value={ln.fontSizeMm}
+              onChange={(e) => updateLeaderNote(ln.id, { fontSizeMm: Math.max(1.5, Number(e.target.value) || 3.5) })}
+            />
+          </label>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteLeaderNote(ln.id);
+              setSelection(null);
+            }}
+          >
+            Delete Leader
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "center_mark") {
+    const cm = (doc.centerMarks ?? []).find((x) => x.id === selection.id);
+    if (cm) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Center Mark</div>
+          <label className="insp-row">
+            Radius
+            <input
+              type="number"
+              min={1}
+              step={1}
+              value={cm.radiusMm}
+              onChange={(e) => updateCenterMark(cm.id, { radiusMm: Math.max(1, Number(e.target.value) || 10) })}
+            />
+          </label>
+          <label className="insp-row">
+            Extension
+            <input
+              type="number"
+              min={0}
+              step={1}
+              value={cm.extensionMm ?? 4}
+              onChange={(e) => updateCenterMark(cm.id, { extensionMm: Math.max(0, Number(e.target.value) || 0) })}
+            />
+          </label>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteCenterMark(cm.id);
+              setSelection(null);
+            }}
+          >
+            Delete Center Mark
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "centerline") {
+    const cl = (doc.centerlines ?? []).find((x) => x.id === selection.id);
+    if (cl) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Centerline</div>
+          <div className="insp-meta">
+            Length: {Math.hypot(cl.p1.x - cl.p0.x, cl.p1.y - cl.p0.y).toFixed(1)} mm
+          </div>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteCenterline(cl.id);
+              setSelection(null);
+            }}
+          >
+            Delete Centerline
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "revision_cloud") {
+    const rc = (doc.revisionClouds ?? []).find((x) => x.id === selection.id);
+    if (rc) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Revision Cloud</div>
+          <label className="insp-row">
+            Label
+            <input
+              value={rc.label ?? ""}
+              onChange={(e) => updateRevisionCloud(rc.id, { label: e.target.value || undefined })}
+              placeholder="REV B"
+            />
+          </label>
+          <label className="insp-row">
+            Arc R (mm)
+            <input
+              type="number"
+              min={2.5}
+              step={0.5}
+              value={rc.arcRadiusMm ?? 6}
+              onChange={(e) => updateRevisionCloud(rc.id, { arcRadiusMm: Math.max(2.5, Number(e.target.value) || 6) })}
+            />
+          </label>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteRevisionCloud(rc.id);
+              setSelection(null);
+            }}
+          >
+            Delete Rev Cloud
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "general_table") {
+    const gt = (doc.generalTables ?? []).find((x) => x.id === selection.id);
+    if (gt) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">General Table ({gt.rows.length} rows)</div>
+          <label className="insp-row">
+            Title
+            <input
+              value={gt.title}
+              onChange={(e) => upsertGeneralTable({ ...gt, title: e.target.value })}
+            />
+          </label>
+          <button
+            className="btn"
+            onClick={() =>
+              upsertGeneralTable({
+                ...gt,
+                rows: [
+                  ...gt.rows,
+                  [String(gt.rows.length + 1), "ITEM", "DESCRIPTION"],
+                ],
+              })
+            }
+          >
+            + Add Row
+          </button>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteGeneralTable(gt.id);
+              setSelection(null);
+            }}
+          >
+            Delete Table
+          </button>
         </div>
       );
     }
@@ -466,57 +828,88 @@ export function PropertyInspector({
     }
   }
 
-  if (!body && activeView) {
+  if (!body && inspectedView) {
+    const rect = inspectedView.viewportRectMm;
+    const presetMatch = CAD_SCALE_PRESETS.find((p) => Math.abs(p.value - inspectedView.scale) < 1e-5);
     body = (
       <div className="insp-body">
-        <div className="insp-title">Active View</div>
+        <div className="insp-title">View: {inspectedView.name}</div>
         <label className="insp-row">
           Name
           <input
-            value={activeView.name}
-            onChange={(e) => updateView(activeView.id, { name: e.target.value })}
+            value={inspectedView.name}
+            onChange={(e) => updateView(inspectedView.id, { name: e.target.value })}
           />
         </label>
         <label className="insp-row">
-          Scale
+          Preset
+          <select
+            value={presetMatch ? String(presetMatch.value) : "__custom__"}
+            onChange={(e) => {
+              if (e.target.value === "__custom__") return;
+              const s = Number(e.target.value);
+              const bbox = geometryStore.getViewSnapshot(inspectedView.id)?.bbox2d;
+              setViewScaleAndResize(inspectedView.id, s, bbox);
+            }}
+          >
+            {!presetMatch && <option value="__custom__">{formatScaleRatio(inspectedView.scale)}</option>}
+            {CAD_SCALE_PRESETS.map((p) => (
+              <option key={p.label} value={String(p.value)}>{p.label}</option>
+            ))}
+          </select>
+        </label>
+        <label className="insp-row">
+          Ratio
           <input
-            type="number"
-            step="0.005"
-            min="0.0001"
-            value={activeView.scale}
-            onChange={(e) =>
-              updateView(activeView.id, { scale: Math.max(0.0001, Number(e.target.value) || 0.01) })
-            }
+            value={scaleDraft}
+            onChange={(e) => setScaleDraft(e.target.value)}
+            onBlur={applyCustomScale}
+            onKeyDown={(e) => e.key === "Enter" && applyCustomScale()}
+            placeholder="1:100 or 2:1"
           />
+        </label>
+        <label className="insp-row">
+          Style
+          <select
+            value={inspectedView.displayStyle ?? "wireframe_color"}
+            onChange={(e) =>
+              updateView(inspectedView.id, { displayStyle: e.target.value as ViewDisplayStyle })
+            }
+          >
+            {VIEW_DISPLAY_STYLES.map((st) => (
+              <option key={st.id} value={st.id}>{st.shortLabel}</option>
+            ))}
+          </select>
         </label>
         <label className="insp-row">
           Orient
           <select
-            value={activeView.orientation ?? "top"}
+            value={inspectedView.orientation ?? "top"}
             onChange={(e) => {
               const orientation = e.target.value as StandardViewOrientation;
               if (onChangeOrientation) {
                 onChangeOrientation(orientation);
               } else {
-                setViewOrientation(activeView.id, orientation, getViewPresetMatrix(orientation));
+                setViewOrientation(inspectedView.id, orientation, getViewPresetMatrix(orientation));
               }
             }}
           >
-            {(["top", "front", "back", "left", "right", "isometric"] as const).map((o) => (
-              <option key={o} value={o}>{o}</option>
+            {(Object.keys(STANDARD_VIEW_PRESETS) as StandardPresetKey[]).map((o) => (
+              <option key={o} value={o}>{STANDARD_VIEW_PRESETS[o].label}</option>
             ))}
+            {inspectedView.orientation === "custom" && <option value="custom">Custom</option>}
           </select>
         </label>
         <label className="insp-row">
           Tier
           <select
-            value={activeView.projectionTier}
+            value={inspectedView.projectionTier}
             onChange={(e) => {
               const tier = e.target.value as ProjectionTier;
               if (onChangeTier) {
                 onChangeTier(tier);
               } else {
-                setViewProjectionTier(activeView.id, tier);
+                setViewProjectionTier(inspectedView.id, tier);
               }
             }}
           >
@@ -525,13 +918,97 @@ export function PropertyInspector({
             <option value="HlrExact">HlrExact</option>
           </select>
         </label>
-        <div className="insp-meta">
-          <div>Kind: {activeView.kind}</div>
-          <div>Sketches: {doc.sketchEntities.length}</div>
-          <div>Dimensions: {doc.dimensions.length}</div>
-          <div>Hatches: {doc.hatches.length}</div>
-          <div>Balloons: {doc.balloons.length}</div>
+        <label className="insp-row">
+          Rotate°
+          <input
+            type="number"
+            step={15}
+            value={inspectedView.rotationDeg ?? 0}
+            onChange={(e) => updateView(inspectedView.id, { rotationDeg: Number(e.target.value) || 0 })}
+          />
+        </label>
+        {rect && (
+          <>
+            <div className="insp-meta">
+              Pos: ({rect.x.toFixed(1)}, {rect.y.toFixed(1)}) mm · Size: {rect.width.toFixed(1)}×{rect.height.toFixed(1)} mm
+            </div>
+            <button
+              className="btn"
+              onClick={() => {
+                const snap = geometryStore.getViewSnapshot(inspectedView.id);
+                if (snap && snap.segmentCount > 0) {
+                  updateView(inspectedView.id, {
+                    viewportRectMm: resizeViewRectKeepingCenter(rect, snap.bbox2d, inspectedView.scale),
+                  });
+                } else {
+                  const sz = computeViewFrameSizeForScale([0, 0, 48000, 24000], inspectedView.scale);
+                  updateView(inspectedView.id, {
+                    viewportRectMm: {
+                      x: rect.x + (rect.width - sz.width) * 0.5,
+                      y: rect.y + (rect.height - sz.height) * 0.5,
+                      width: sz.width,
+                      height: sz.height,
+                    },
+                  });
+                }
+              }}
+            >
+              Reset Frame to Scale
+            </button>
+          </>
+        )}
+        {inspectedView.parentViewId !== undefined && (
+          <div className="insp-btn-row">
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={!!inspectedView.alignmentLocked}
+                onChange={(e) => setViewAlignmentLocked(inspectedView.id, e.target.checked)}
+              />
+              Lock alignment to parent
+            </label>
+            <button
+              className="btn"
+              onClick={() => setViewAlignmentLocked(inspectedView.id, true)}
+            >
+              Re-align
+            </button>
+          </div>
+        )}
+        <div className="insp-btn-row">
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={inspectedView.showLabel !== false}
+              onChange={(e) => updateView(inspectedView.id, { showLabel: e.target.checked })}
+            />
+            Label
+          </label>
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={inspectedView.showBorder !== false}
+              onChange={(e) => updateView(inspectedView.id, { showBorder: e.target.checked })}
+            />
+            Border
+          </label>
         </div>
+        <div className="insp-meta">
+          <div>Kind: {inspectedView.kind} · Angle: {doc.projectionStandard === "first_angle" ? "1st" : "3rd"}</div>
+          <div>Sketches: {doc.sketchEntities.length} · Dims: {doc.dimensions.length}</div>
+          <div>Notes: {(doc.textNotes ?? []).length + (doc.leaderNotes ?? []).length} · Balloons: {doc.balloons.length}</div>
+        </div>
+        {doc.views.length > 1 && (
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteView(inspectedView.id);
+              setSelection(null);
+            }}
+          >
+            Delete View
+          </button>
+        )}
       </div>
     );
   }

@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { IconFit, IconPan, IconSelect, IconSheet } from "@/components/CadIcons";
+import { formatDimensionValue } from "@/engine/dimensionGeometry";
 import { geometryStore } from "@/engine/geometryStore";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
@@ -22,10 +23,15 @@ export function ViewportHud({
   const setWorkspaceMode = useViewportStore((s) => s.setWorkspaceMode);
   const snapEnabled = useViewportStore((s) => s.snapEnabled);
   const toggleSnap = useViewportStore((s) => s.toggleSnap);
+  const orthoEnabled = useViewportStore((s) => s.orthoEnabled);
+  const toggleOrtho = useViewportStore((s) => s.toggleOrtho);
+  const gridSnapEnabled = useViewportStore((s) => s.gridSnapEnabled);
+  const toggleGridSnap = useViewportStore((s) => s.toggleGridSnap);
   const osnapModes = useViewportStore((s) => s.osnapModes);
   const toggleOsnapMode = useViewportStore((s) => s.toggleOsnapMode);
   const measured = useViewportStore((s) => s.measuredDistanceMm);
 
+  const displayUnits = useDocumentStore((s) => s.doc.displayUnits ?? "mm");
   const activeView = useDocumentStore((s) =>
     s.doc.views.find((v) => v.id === s.doc.activeViewId)
   );
@@ -90,7 +96,13 @@ export function ViewportHud({
         </div>
         <div className="viewcube-bot-row">
           <button
-            className={`vc-face wide ${orientation === "back" ? "active" : ""}`}
+            className={`vc-face ${orientation === "bottom" ? "active" : ""}`}
+            onClick={() => onChangeOrientation("bottom")}
+          >
+            BOT
+          </button>
+          <button
+            className={`vc-face ${orientation === "back" ? "active" : ""}`}
             onClick={() => onChangeOrientation("back")}
           >
             BACK
@@ -98,11 +110,11 @@ export function ViewportHud({
         </div>
       </div>
 
-      {/* Bottom-Center Floating Navigation & OSNAP Bar */}
+      {/* Bottom-Center Floating Navigation, Ortho, Grid & OSNAP Bar */}
       <div className="viewport-navbar">
         <button
           className={`nav-btn ${activeTool === "select" ? "active" : ""}`}
-          title="Select (V)"
+          title="Select & Drag (V)"
           onClick={() => setActiveTool("select")}
         >
           <IconSelect size={15} />
@@ -133,6 +145,20 @@ export function ViewportHud({
           <IconSheet size={15} />
         </button>
         <span className="nav-sep" />
+        <button
+          className={`nav-btn wide ${orthoEnabled ? "active" : ""}`}
+          onClick={toggleOrtho}
+          title="Toggle Orthogonal Lock (F8)"
+        >
+          ORTHO
+        </button>
+        <button
+          className={`nav-btn wide ${gridSnapEnabled ? "active" : ""}`}
+          onClick={toggleGridSnap}
+          title="Toggle Grid Snap (F9)"
+        >
+          GRID
+        </button>
         <div className="osnap-wrap">
           <button
             className={`nav-btn wide ${snapEnabled ? "active" : ""}`}
@@ -164,7 +190,7 @@ export function ViewportHud({
           )}
         </div>
         {measured !== null && (
-          <span className="nav-measure">{measured.toFixed(1)} mm</span>
+          <span className="nav-measure">{formatDimensionValue(measured, displayUnits, 1)}</span>
         )}
       </div>
     </>
