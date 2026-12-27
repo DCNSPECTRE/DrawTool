@@ -229,6 +229,8 @@ export interface RenderParams {
   highlightedNodeIds?: readonly number[];
   selectedEntityId?: number | null;
   backgroundColor?: [number, number, number, number];
+  sheetPaperRectMm?: [number, number, number, number] | null;
+  sheetPaperColor?: [number, number, number, number];
   viewTransform?: SheetViewportTransform | null;
 }
 
@@ -541,6 +543,26 @@ export class WebGL2CadRenderer {
     const bg = params.backgroundColor ?? [0.051, 0.067, 0.09, 1.0];
     gl.clearColor(bg[0], bg[1], bg[2], bg[3]);
     gl.clear(gl.COLOR_BUFFER_BIT);
+
+    if (params.sheetPaperRectMm) {
+      const [px0, py0, px1, py1] = params.sheetPaperRectMm;
+      const sx0 = Math.floor((Math.min(px0, px1) - cameraCenterXMm) * pxPerMm + viewportWidthPx * 0.5);
+      const sx1 = Math.ceil((Math.max(px0, px1) - cameraCenterXMm) * pxPerMm + viewportWidthPx * 0.5);
+      const sy0 = Math.floor((Math.min(py0, py1) - cameraCenterYMm) * pxPerMm + viewportHeightPx * 0.5);
+      const sy1 = Math.ceil((Math.max(py0, py1) - cameraCenterYMm) * pxPerMm + viewportHeightPx * 0.5);
+      const paperCol = params.sheetPaperColor ?? [1.0, 1.0, 1.0, 1.0];
+      const clampedX = Math.max(0, sx0);
+      const clampedY = Math.max(0, sy0);
+      const clampedW = Math.max(0, Math.min(viewportWidthPx, sx1) - clampedX);
+      const clampedH = Math.max(0, Math.min(viewportHeightPx, sy1) - clampedY);
+      if (clampedW > 0 && clampedH > 0) {
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(clampedX, clampedY, clampedW, clampedH);
+        gl.clearColor(paperCol[0], paperCol[1], paperCol[2], paperCol[3]);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.disable(gl.SCISSOR_TEST);
+      }
+    }
 
     const vt = params.viewTransform ?? null;
     const modelOriginX = vt ? vt.originMm.x : 0;

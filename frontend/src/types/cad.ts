@@ -115,6 +115,7 @@ export interface DrawingView {
   breakAxis?: "x" | "y";
   breakIntervals?: BreakInterval[];
   hiddenNodeIds?: number[];
+  viewportRectMm?: { x: number; y: number; width: number; height: number };
 }
 
 // 3. Precision Dimensioning & GD&T
@@ -420,12 +421,38 @@ export const PAPER_DIMENSIONS_MM: Record<PaperStandard, { widthMm: number; heigh
   CUSTOM_ROLL: { widthMm: 2400, heightMm: 914.4 },
 };
 
+export interface TitleBlockLine {
+  x0Mm: number;
+  y0Mm: number;
+  x1Mm: number;
+  y1Mm: number;
+  lineweightMm?: number;
+  rgba?: number;
+  dashed?: boolean;
+}
+
+export interface TitleBlockRect {
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  heightMm: number;
+  fillRgba?: number;
+  strokeRgba?: number;
+  lineweightMm?: number;
+}
+
 export interface TitleBlockField {
   key: string;
+  label?: string;
   templateText: string;
   xMm: number;
   yMm: number;
   fontSizeMm: number;
+  align?: "left" | "center" | "right";
+  bold?: boolean;
+  widthMm?: number;
+  heightMm?: number;
+  rgba?: number;
 }
 
 export interface TitleBlockTemplate {
@@ -436,6 +463,20 @@ export interface TitleBlockTemplate {
   zoneRows: number;
   vectorLogoPaths: string[];
   fields: TitleBlockField[];
+  widthMm?: number;
+  heightMm?: number;
+  marginLeftMm?: number;
+  marginRightMm?: number;
+  marginTopMm?: number;
+  marginBottomMm?: number;
+  showCenterMarks?: boolean;
+  showCropMarks?: boolean;
+  outerBorderLineweightMm?: number;
+  lines?: TitleBlockLine[];
+  rects?: TitleBlockRect[];
+  logoBox?: { xMm: number; yMm: number; widthMm: number; heightMm: number };
+  logoViewBox?: [number, number, number, number];
+  sourceFormat?: "builtin" | "custom" | "dxf" | "svg" | "edtb";
 }
 
 export interface DrawingSheet {
@@ -456,6 +497,12 @@ export interface TitleBlockTokenContext {
   dateIso: string;
   author?: string;
   revision?: string;
+  sheetTotal?: string | number;
+  paperSize?: string;
+  drawingNumber?: string;
+  company?: string;
+  checkedBy?: string;
+  approvedBy?: string;
 }
 
 export function resolveTitleBlockTokens(
@@ -465,11 +512,17 @@ export function resolveTitleBlockTokens(
   const map: Record<string, string> = {
     "{{sheet.number}}": ctx.sheetNumber,
     "{{sheet.name}}": ctx.sheetName,
+    "{{sheet.total}}": String(ctx.sheetTotal ?? 1),
+    "{{paper.size}}": ctx.paperSize ?? "ISO_A1",
+    "{{drawing.number}}": ctx.drawingNumber ?? ctx.sheetNumber,
     "{{project.name}}": ctx.projectName,
     "{{scale}}": ctx.scaleLabel,
     "{{date}}": ctx.dateIso,
     "{{author}}": ctx.author ?? "DrawTool",
     "{{revision}}": ctx.revision ?? "A",
+    "{{company}}": ctx.company ?? "DrawTool Engineering",
+    "{{checkedBy}}": ctx.checkedBy ?? "",
+    "{{approvedBy}}": ctx.approvedBy ?? "",
   };
   return template.replace(/\{\{[a-zA-Z0-9_.]+\}\}/g, (token) => map[token] ?? token);
 }

@@ -1,8 +1,19 @@
 import { useMemo } from "react";
+import {
+  buildDatumTagPrimitives,
+  buildGdtFramePrimitives,
+  buildHoleTableGrid,
+  buildRevisionTableGrid,
+  buildSurfaceFinishPrimitives,
+  buildWeldSymbolPrimitives,
+  type SymbolPrimitives,
+  type TableGridGeometry,
+} from "@/engine/annotationSymbols";
 import { buildBreakLinesGeometry, buildDetailCalloutGeometry, buildSectionCalloutGeometry } from "@/engine/derivedViewGeometry";
 import { buildDimensionGeometry } from "@/engine/dimensionGeometry";
 import { generateHatchLines } from "@/engine/hatchGeometry";
-import { computeSheetLayout, computeSheetViewportTransform } from "@/engine/sheetLayout";
+import { computeSheetLayout, computeSheetViewportTransform, computeViewSheetRects } from "@/engine/sheetLayout";
+import { formatScaleRatio } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import type { LinetypeId, Point2DMm } from "@/types/cad";
@@ -13,6 +24,7 @@ export interface VectorOverlayLayerProps {
   heightPx: number;
   previewAnnotations: ToolPreviewAnnotation[];
   modelBbox2d?: [number, number, number, number];
+  onDoubleClickTitleBlock?: () => void;
 }
 
 function rgbaToCss(rgba: number, alphaOverride?: number): string {
@@ -43,8 +55,10 @@ export function VectorOverlayLayer({
   heightPx,
   previewAnnotations,
   modelBbox2d,
+  onDoubleClickTitleBlock,
 }: VectorOverlayLayerProps) {
   const doc = useDocumentStore((s) => s.doc);
+  const setActiveView = useDocumentStore((s) => s.setActiveView);
   const cameraCenterXMm = useViewportStore((s) => s.cameraCenterXMm);
   const cameraCenterYMm = useViewportStore((s) => s.cameraCenterYMm);
   const pxPerMm = useViewportStore((s) => s.pxPerMm);
@@ -65,10 +79,23 @@ export function VectorOverlayLayer({
     return computeSheetLayout(activeSheet, doc, activeView);
   }, [isSheet, activeSheet, doc, activeView]);
 
+  const sheetViews = useMemo(() => {
+    if (!isSheet || !activeSheet) return [];
+    const onSheet = doc.views.filter((v) => v.sheetId === activeSheet.id);
+    return onSheet.length > 0 ? onSheet : activeView ? [activeView] : [];
+  }, [isSheet, activeSheet, doc.views, activeView]);
+
+  const viewRects = useMemo(() => {
+    if (!sheetLayout) return new Map();
+    return computeViewSheetRects(sheetLayout, sheetViews);
+  }, [sheetLayout, sheetViews]);
+
+  const activeViewRect = activeView ? viewRects.get(activeView.id) : undefined;
+
   const sheetVt = useMemo(() => {
     if (!isSheet || !sheetLayout) return null;
-    return computeSheetViewportTransform(sheetLayout, activeView, modelBbox2d);
-  }, [isSheet, sheetLayout, activeView, modelBbox2d]);
+    return computeSheetViewportTransform(sheetLayout, activeView, modelBbox2d, activeViewRect);
+  }, [isSheet, sheetLayout, activeView, modelBbox2d, activeViewRect]);
 
   const toModelSx = (xMm: number) =>
     sheetVt ? toSx(sheetVt.originMm.x + xMm * sheetVt.scale) : toSx(xMm);
@@ -97,7 +124,151 @@ export function VectorOverlayLayer({
   if (widthPx <= 0 || heightPx <= 0) return null;
 
   const strokeDefault = isSheet ? "#0f172a" : "#e2e8f0";
-  const accentStroke = "#22d3ee";
+  const accentStroke = "#0284c7";
+  const lwPx = (lwMm: number, min = 0.9) => Math.max(min, lwMm * pxPerMm * 1.15);
+
+  const renderGridTable = (
+    key: string,
+    grid: TableGridGeometry,
+    isSel: boolean,
+    onClick: (e: React.MouseEvent) => void
+  ) => {
+    const yTop = grid.yBottom + grid.height;
+    return (
+      <g key={key} pointerEvents={canSelectSvg ? "auto" : "none"} onClick={onClick}>
+        <rect
+          x={toSx(grid.x0)}
+          y={toSy(yTop)}
+          width={grid.width * pxPerMm}
+          height={grid.height * pxPerMm}
+          fill="#ffffff"
+          stroke={isSel ? accentStroke : "#0f172a"}
+          strokeWidth={isSel ? 2 : 1.2}
+        />
+        {Array.from({ length: grid.rows.length + 2 }, (_, ri) => {
+          const y = yTop - ri * grid.rowHeight;
+          return (
+            <line
+              key={`r-${ri}`}
+              x1={toSx(grid.x0)}
+              y1={toSy(y)}
+              x2={toSx(grid.x0 + grid.width)}
+              y2={toSy(y)}
+              stroke="#334155"
+              strokeWidth={ri === 1 ? 1.1 : 0.7}
+            />
+          );
+        })}
+        {grid.headers.map((h, ci) => {
+          const cx = grid.x0 + grid.colWidths.slice(0, ci).reduce((a, b) => a + b, 0);
+          return (
+            <g key={`h-${ci}`}>
+              {ci > 0 && (
+                <line
+                  x1={toSx(cx)}
+                  y1={toSy(yTop)}
+                  x2={toSx(cx)}
+                  y2={toSy(grid.yBottom)}
+                  stroke="#334155"
+                  strokeWidth={0.7}
+                />
+              )}
+              <text
+                x={toSx(cx + 1.4)}
+                y={toSy(yTop - grid.rowHeight * 0.65)}
+                fill="#0f172a"
+                fontSize={Math.max(6, 2.5 * pxPerMm)}
+                fontWeight={700}
+                fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+              >
+                {h}
+              </text>
+            </g>
+          );
+        })}
+        {grid.rows.map((cells, ri) => {
+          const y = yTop - (ri + 1.65) * grid.rowHeight;
+          return (
+            <g key={`row-${ri}`}>
+              {cells.map((val, ci) => {
+                const cx = grid.x0 + grid.colWidths.slice(0, ci).reduce((a, b) => a + b, 0);
+                return (
+                  <text
+                    key={`c-${ci}`}
+                    x={toSx(cx + 1.4)}
+                    y={toSy(y)}
+                    fill="#0f172a"
+                    fontSize={Math.max(5.5, 2.3 * pxPerMm)}
+                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                  >
+                    {val.slice(0, 26)}
+                  </text>
+                );
+              })}
+            </g>
+          );
+        })}
+      </g>
+    );
+  };
+
+  const renderSymbolPrims = (
+    key: string,
+    prims: SymbolPrimitives,
+    color: string,
+    isSel: boolean,
+    onClick: (e: React.MouseEvent) => void
+  ) => (
+    <g key={key} pointerEvents={canSelectSvg ? "auto" : "none"} onClick={onClick} style={{ cursor: canSelectSvg ? "pointer" : "default" }}>
+      {prims.lines.map((l, i) => (
+        <line
+          key={`l-${i}`}
+          x1={toModelSx(l.p0.x)}
+          y1={toModelSy(l.p0.y)}
+          x2={toModelSx(l.p1.x)}
+          y2={toModelSy(l.p1.y)}
+          stroke={color}
+          strokeWidth={isSel ? 2.1 : 1.3}
+        />
+      ))}
+      {prims.circles.map((c, i) => (
+        <circle
+          key={`c-${i}`}
+          cx={toModelSx(c.center.x)}
+          cy={toModelSy(c.center.y)}
+          r={Math.max(2, c.radiusMm * modelPxPerMm)}
+          fill={c.filled ? color : "none"}
+          stroke={color}
+          strokeWidth={isSel ? 2.1 : 1.3}
+        />
+      ))}
+      {prims.polygons.map((pg, i) => (
+        <polygon
+          key={`p-${i}`}
+          points={modelPtsStr(pg.points)}
+          fill={pg.filled ? color : "none"}
+          stroke={color}
+          strokeWidth={1.1}
+        />
+      ))}
+      {prims.texts.map((t, i) => (
+        <text
+          key={`t-${i}`}
+          x={toModelSx(t.x)}
+          y={toModelSy(t.y)}
+          fill={color}
+          fontSize={Math.max(9, Math.min(18, t.heightMm * modelPxPerMm))}
+          fontWeight={t.bold ? 700 : 500}
+          textAnchor={t.align === "center" ? "middle" : t.align === "right" ? "end" : "start"}
+          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+        >
+          {t.text}
+        </text>
+      ))}
+    </g>
+  );
+
+  const clipRect = activeViewRect ?? sheetLayout?.viewportRect;
 
   return (
     <svg
@@ -106,30 +277,32 @@ export function VectorOverlayLayer({
       height={heightPx}
       viewBox={`0 0 ${widthPx} ${heightPx}`}
     >
-      {isSheet && sheetLayout && (
+      {isSheet && clipRect && (
         <defs>
           <clipPath id="sheet-viewport-clip">
             <rect
-              x={toSx(sheetLayout.viewportRect.x)}
-              y={toSy(sheetLayout.viewportRect.y + sheetLayout.viewportRect.height)}
-              width={Math.max(0, sheetLayout.viewportRect.width * pxPerMm)}
-              height={Math.max(0, sheetLayout.viewportRect.height * pxPerMm)}
+              x={toSx(clipRect.x)}
+              y={toSy(clipRect.y + clipRect.height)}
+              width={Math.max(0, clipRect.width * pxPerMm)}
+              height={Math.max(0, clipRect.height * pxPerMm)}
             />
           </clipPath>
         </defs>
       )}
-      {/* Sheet Paper Border, Zone Grid, Viewport Frame & Parametric Title Block */}
+      {/* Sheet Paper Border, Zone Grid, Center/Crop Marks, Multi-View Frames & Parametric Title Block */}
       {isSheet && sheetLayout && (
         <g className="sheet-frame-group" pointerEvents="none">
+          {/* Outer physical paper edge */}
           <rect
             x={toSx(sheetLayout.outerRect.x)}
             y={toSy(sheetLayout.outerRect.y + sheetLayout.outerRect.height)}
             width={sheetLayout.outerRect.width * pxPerMm}
             height={sheetLayout.outerRect.height * pxPerMm}
             fill="none"
-            stroke="#334155"
-            strokeWidth={1.5}
+            stroke="#1e293b"
+            strokeWidth={1.6}
           />
+          {/* Inner drawing border frame */}
           <rect
             x={toSx(sheetLayout.borderRect.x)}
             y={toSy(sheetLayout.borderRect.y + sheetLayout.borderRect.height)}
@@ -137,18 +310,70 @@ export function VectorOverlayLayer({
             height={sheetLayout.borderRect.height * pxPerMm}
             fill="none"
             stroke="#0f172a"
-            strokeWidth={2}
+            strokeWidth={lwPx(sheetLayout.outerBorderLineweightMm, 1.8)}
           />
-          <rect
-            x={toSx(sheetLayout.viewportRect.x)}
-            y={toSy(sheetLayout.viewportRect.y + sheetLayout.viewportRect.height)}
-            width={sheetLayout.viewportRect.width * pxPerMm}
-            height={sheetLayout.viewportRect.height * pxPerMm}
-            fill="none"
-            stroke="#64748b"
-            strokeDasharray="6,4"
-            strokeWidth={1}
-          />
+          {/* Corner crop / trim marks */}
+          {sheetLayout.cropMarkLines.map((cl, i) => (
+            <line
+              key={`crop-${i}`}
+              x1={toSx(cl.p0.x)}
+              y1={toSy(cl.p0.y)}
+              x2={toSx(cl.p1.x)}
+              y2={toSy(cl.p1.y)}
+              stroke="#0f172a"
+              strokeWidth={lwPx(cl.lineweightMm, 1.2)}
+            />
+          ))}
+          {/* ISO 5457 centering marks */}
+          {sheetLayout.centerMarkLines.map((cm, i) => (
+            <line
+              key={`cm-${i}`}
+              x1={toSx(cm.p0.x)}
+              y1={toSy(cm.p0.y)}
+              x2={toSx(cm.p1.x)}
+              y2={toSy(cm.p1.y)}
+              stroke="#0f172a"
+              strokeWidth={lwPx(cm.lineweightMm, 1.4)}
+            />
+          ))}
+          {/* View frames (supports multiple views per sheet) */}
+          {sheetViews.map((sv) => {
+            const vr = viewRects.get(sv.id) ?? sheetLayout.viewportRect;
+            const isAct = sv.id === activeView?.id;
+            return (
+              <g key={`vframe-${sv.id}`}>
+                <rect
+                  x={toSx(vr.x)}
+                  y={toSy(vr.y + vr.height)}
+                  width={vr.width * pxPerMm}
+                  height={vr.height * pxPerMm}
+                  fill="none"
+                  stroke={isAct ? "#0284c7" : "#94a3b8"}
+                  strokeDasharray={isAct ? "7,4" : "4,4"}
+                  strokeWidth={isAct ? 1.2 : 0.9}
+                />
+                <text
+                  x={toSx(vr.x + 2)}
+                  y={toSy(vr.y + 2)}
+                  fill={isAct ? "#0369a1" : "#475569"}
+                  fontSize={Math.max(8, 3.0 * pxPerMm)}
+                  fontWeight={600}
+                  fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                  pointerEvents={canSelectSvg ? "auto" : "none"}
+                  style={{ cursor: canSelectSvg ? "pointer" : "default" }}
+                  onClick={(e) => {
+                    if (!canSelectSvg) return;
+                    e.stopPropagation();
+                    setActiveView(sv.id);
+                    setSelection({ kind: "view", id: sv.id });
+                  }}
+                >
+                  {`${sv.name.toUpperCase()} — SCALE ${formatScaleRatio(sv.scale)}`}
+                </text>
+              </g>
+            );
+          })}
+          {/* Alphanumeric zone grid ticks & labels */}
           {sheetLayout.zoneLines.map((zl, i) => (
             <line
               key={`zl-${i}`}
@@ -166,7 +391,7 @@ export function VectorOverlayLayer({
               x={toSx(zt.x)}
               y={toSy(zt.y)}
               fill="#334155"
-              fontSize={Math.max(8, zt.heightMm * pxPerMm)}
+              fontSize={Math.max(7.5, zt.heightMm * pxPerMm)}
               textAnchor="middle"
               dominantBaseline="central"
               fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
@@ -174,40 +399,112 @@ export function VectorOverlayLayer({
               {zt.text}
             </text>
           ))}
-          <rect
-            x={toSx(sheetLayout.titleBlockRect.x)}
-            y={toSy(sheetLayout.titleBlockRect.y + sheetLayout.titleBlockRect.height)}
-            width={sheetLayout.titleBlockRect.width * pxPerMm}
-            height={sheetLayout.titleBlockRect.height * pxPerMm}
-            fill="#f8fafc"
-            stroke="#0f172a"
-            strokeWidth={1.5}
-          />
-          {sheetLayout.titleBlockLines.map((tl, i) => (
-            <line
-              key={`tl-${i}`}
-              x1={toSx(tl.p0.x)}
-              y1={toSy(tl.p0.y)}
-              x2={toSx(tl.p1.x)}
-              y2={toSy(tl.p1.y)}
+          {/* Custom Title Block container + double-click to edit */}
+          <g
+            pointerEvents={canSelectSvg ? "auto" : "none"}
+            style={{ cursor: canSelectSvg ? "pointer" : "default" }}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              onDoubleClickTitleBlock?.();
+            }}
+          >
+            <rect
+              x={toSx(sheetLayout.titleBlockRect.x)}
+              y={toSy(sheetLayout.titleBlockRect.y + sheetLayout.titleBlockRect.height)}
+              width={sheetLayout.titleBlockRect.width * pxPerMm}
+              height={sheetLayout.titleBlockRect.height * pxPerMm}
+              fill="#ffffff"
               stroke="#0f172a"
-              strokeWidth={1}
+              strokeWidth={1.6}
             />
-          ))}
-          {sheetLayout.titleBlockTexts.map((tt, i) => (
-            <text
-              key={`tt-${i}`}
-              x={toSx(tt.x)}
-              y={toSy(tt.y)}
-              fill="#0f172a"
-              fontSize={Math.max(7, tt.heightMm * pxPerMm)}
-              textAnchor="start"
-              fontFamily="Helvetica, Arial, sans-serif"
-              fontWeight={i === 0 ? 700 : 400}
-            >
-              {tt.text}
-            </text>
-          ))}
+            {sheetLayout.titleBlockRects.map((tr, i) => (
+              <rect
+                key={`tr-${i}`}
+                x={toSx(tr.x)}
+                y={toSy(tr.y + tr.height)}
+                width={tr.width * pxPerMm}
+                height={tr.height * pxPerMm}
+                fill={tr.fillRgba ? rgbaToCss(tr.fillRgba) : "none"}
+                stroke={tr.strokeRgba ? rgbaToCss(tr.strokeRgba) : "#0f172a"}
+                strokeWidth={lwPx(tr.lineweightMm, 1.0)}
+              />
+            ))}
+            {sheetLayout.titleBlockLines.map((tl, i) => (
+              <line
+                key={`tl-${i}`}
+                x1={toSx(tl.p0.x)}
+                y1={toSy(tl.p0.y)}
+                x2={toSx(tl.p1.x)}
+                y2={toSy(tl.p1.y)}
+                stroke={tl.rgba ? rgbaToCss(tl.rgba) : "#0f172a"}
+                strokeWidth={lwPx(tl.lineweightMm, 0.9)}
+                strokeDasharray={tl.dashed ? "5,3" : undefined}
+              />
+            ))}
+            {sheetLayout.titleBlockLogo && (() => {
+              const { box, viewBox, paths } = sheetLayout.titleBlockLogo;
+              const [vbX, vbY, vbW, vbH] = viewBox;
+              const bx = toSx(box.x);
+              const by = toSy(box.y + box.height);
+              const bw = Math.max(1, box.width * pxPerMm);
+              const bh = Math.max(1, box.height * pxPerMm);
+              return (
+                <svg
+                  x={bx}
+                  y={by}
+                  width={bw}
+                  height={bh}
+                  viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
+                  preserveAspectRatio="xMidYMid meet"
+                >
+                  {paths.map((d, pi) => (
+                    <path
+                      key={`logo-${pi}`}
+                      d={d}
+                      fill="#0f172a"
+                      fillOpacity={0.9}
+                      stroke="#0f172a"
+                      strokeWidth={0.5}
+                    />
+                  ))}
+                </svg>
+              );
+            })()}
+            {sheetLayout.titleBlockTexts.map((tt, i) => {
+              const anchor =
+                tt.align === "center" ? "middle" : tt.align === "right" ? "end" : "start";
+              const fs = Math.max(1.2, tt.heightMm * pxPerMm);
+              const labelFs = Math.max(0.8, 1.5 * pxPerMm);
+              return (
+                <g key={`tt-${i}`}>
+                  {tt.label && (
+                    <text
+                      x={toSx(tt.x)}
+                      y={toSy(tt.y + tt.heightMm + 0.9)}
+                      fill="#64748b"
+                      fontSize={labelFs}
+                      textAnchor={anchor}
+                      fontWeight={600}
+                      fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    >
+                      {tt.label}
+                    </text>
+                  )}
+                  <text
+                    x={toSx(tt.x)}
+                    y={toSy(tt.y)}
+                    fill={tt.rgba ? rgbaToCss(tt.rgba) : "#0f172a"}
+                    fontSize={fs}
+                    textAnchor={anchor}
+                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontWeight={tt.bold ? 700 : 400}
+                  >
+                    {tt.text}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
         </g>
       )}
 
@@ -791,9 +1088,117 @@ export function VectorOverlayLayer({
             </text>
           );
         }
+        if (pa.kind === "arc") {
+          const rPx = Math.max(1, pa.radiusMm * modelPxPerMm);
+          const sx = toModelSx(pa.center.x + pa.radiusMm * Math.cos(pa.startAngleRad));
+          const sy = toModelSy(pa.center.y + pa.radiusMm * Math.sin(pa.startAngleRad));
+          const ex = toModelSx(pa.center.x + pa.radiusMm * Math.cos(pa.endAngleRad));
+          const ey = toModelSy(pa.center.y + pa.radiusMm * Math.sin(pa.endAngleRad));
+          const sweep = pa.endAngleRad - pa.startAngleRad;
+          const largeArc = Math.abs(sweep) > Math.PI ? 1 : 0;
+          return (
+            <path
+              key={`pa-${i}`}
+              d={`M ${sx} ${sy} A ${rPx} ${rPx} 0 ${largeArc} ${sweep >= 0 ? 0 : 1} ${ex} ${ey}`}
+              fill="none"
+              stroke={stroke}
+              strokeWidth={1.5}
+              strokeDasharray={pa.dashed ? "6,4" : undefined}
+              pointerEvents="none"
+            />
+          );
+        }
         return null;
       })}
+
+      {/* Phase 3: GD&T Feature Control Frames, Datum Tags, Surface Finish & Weld Symbols */}
+      {(doc.gdtFrames ?? []).map((frame) => {
+        const isSel = selection?.kind === "gdt" && selection.id === frame.id;
+        return renderSymbolPrims(
+          `gdt-${frame.id}`,
+          buildGdtFramePrimitives(frame, isSheet ? 7 / Math.max(sheetVt?.scale ?? 1, 1e-5) : 260),
+          isSel ? accentStroke : strokeDefault,
+          isSel,
+          (e) => {
+            if (!canSelectSvg) return;
+            e.stopPropagation();
+            setSelection({ kind: "gdt", id: frame.id });
+          }
+        );
+      })}
+      {(doc.datumTags ?? []).map((tag) => {
+        const isSel = selection?.kind === "datum" && selection.id === tag.id;
+        return renderSymbolPrims(
+          `dat-${tag.id}`,
+          buildDatumTagPrimitives(tag, isSheet ? 7 / Math.max(sheetVt?.scale ?? 1, 1e-5) : 260),
+          isSel ? accentStroke : strokeDefault,
+          isSel,
+          (e) => {
+            if (!canSelectSvg) return;
+            e.stopPropagation();
+            setSelection({ kind: "datum", id: tag.id });
+          }
+        );
+      })}
+      {(doc.surfaceFinishes ?? []).map((sf) => {
+        const isSel = selection?.kind === "surface_finish" && selection.id === sf.id;
+        return renderSymbolPrims(
+          `sf-${sf.id}`,
+          buildSurfaceFinishPrimitives(sf, isSheet ? 7 / Math.max(sheetVt?.scale ?? 1, 1e-5) : 260),
+          isSel ? accentStroke : strokeDefault,
+          isSel,
+          (e) => {
+            if (!canSelectSvg) return;
+            e.stopPropagation();
+            setSelection({ kind: "surface_finish", id: sf.id });
+          }
+        );
+      })}
+      {(doc.weldSymbols ?? []).map((ws) => {
+        const isSel = selection?.kind === "weld" && selection.id === ws.id;
+        return renderSymbolPrims(
+          `ws-${ws.id}`,
+          buildWeldSymbolPrimitives(ws, isSheet ? 8 / Math.max(sheetVt?.scale ?? 1, 1e-5) : 300),
+          isSel ? accentStroke : strokeDefault,
+          isSel,
+          (e) => {
+            if (!canSelectSvg) return;
+            e.stopPropagation();
+            setSelection({ kind: "weld", id: ws.id });
+          }
+        );
+      })}
       </g>
+
+      {/* On-Sheet Revision Tables & Hole Tables */}
+      {isSheet &&
+        (doc.revisionTables ?? [])
+          .filter((rt) => rt.sheetId === activeSheet?.id)
+          .map((rt) =>
+            renderGridTable(
+              `rev-${rt.id}`,
+              buildRevisionTableGrid(rt),
+              selection?.kind === "revision_table" && selection.id === rt.id,
+              (e) => {
+                if (!canSelectSvg) return;
+                e.stopPropagation();
+                setSelection({ kind: "revision_table", id: rt.id });
+              }
+            )
+          )}
+      {isSheet &&
+        (doc.holeTables ?? []).map((ht) =>
+          renderGridTable(
+            `hole-${ht.id}`,
+            buildHoleTableGrid(ht),
+            selection?.kind === "hole_table" && selection.id === ht.id,
+            (e) => {
+              if (!canSelectSvg) return;
+              e.stopPropagation();
+              setSelection({ kind: "hole_table", id: ht.id });
+            }
+          )
+        )}
     </svg>
   );
 }

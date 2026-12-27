@@ -18,55 +18,92 @@ export interface SheetLineMm {
   p0: Point2DMm;
   p1: Point2DMm;
   lineweightMm: number;
+  rgba?: number;
+  dashed?: boolean;
+}
+
+export interface SheetStyledRectMm extends SheetRectMm {
+  fillRgba?: number;
+  strokeRgba?: number;
+  lineweightMm: number;
 }
 
 export interface SheetTextMm {
   x: number;
   y: number;
   text: string;
+  label?: string;
   heightMm: number;
   align: "left" | "center" | "right";
+  bold?: boolean;
+  rgba?: number;
+}
+
+export interface SheetLogoGeometry {
+  box: SheetRectMm;
+  viewBox: [number, number, number, number];
+  paths: string[];
 }
 
 export interface SheetLayoutGeometry {
   outerRect: SheetRectMm;
   borderRect: SheetRectMm;
+  outerBorderLineweightMm: number;
   viewportRect: SheetRectMm;
   titleBlockRect: SheetRectMm;
   zoneLines: SheetLineMm[];
   zoneLabels: SheetTextMm[];
+  centerMarkLines: SheetLineMm[];
+  cropMarkLines: SheetLineMm[];
+  titleBlockRects: SheetStyledRectMm[];
   titleBlockLines: SheetLineMm[];
   titleBlockTexts: SheetTextMm[];
+  titleBlockLogo?: SheetLogoGeometry;
   marginLeftMm: number;
+  marginRightMm: number;
+  marginTopMm: number;
+  marginBottomMm: number;
   marginMm: number;
 }
 
 export function computeSheetLayout(
   sheet: DrawingSheet,
-  doc: Pick<CadDocumentData, "projectName" | "author" | "revision" | "documentDateIso">,
+  doc: Pick<CadDocumentData, "projectName" | "author" | "revision" | "documentDateIso"> & {
+    sheets?: readonly DrawingSheet[];
+  },
   activeView?: Pick<DrawingView, "scale">
 ): SheetLayoutGeometry {
   const W = sheet.widthMm;
   const H = sheet.heightMm;
-  const marginLeftMm = W >= 400 ? 20 : 12;
-  const marginMm = 10;
+  const tb = sheet.titleBlock;
+
+  const defaultMarginLeft = W >= 400 ? 20 : 12;
+  const marginLeftMm = tb.marginLeftMm ?? defaultMarginLeft;
+  const marginRightMm = tb.marginRightMm ?? 10;
+  const marginTopMm = tb.marginTopMm ?? 10;
+  const marginBottomMm = tb.marginBottomMm ?? 10;
+  const outerBorderLineweightMm = tb.outerBorderLineweightMm ?? 0.5;
 
   const borderX = marginLeftMm;
-  const borderY = marginMm;
-  const borderW = Math.max(40, W - marginLeftMm - marginMm);
-  const borderH = Math.max(40, H - 2 * marginMm);
+  const borderY = marginBottomMm;
+  const borderW = Math.max(40, W - marginLeftMm - marginRightMm);
+  const borderH = Math.max(40, H - marginTopMm - marginBottomMm);
 
-  const tbW = Math.min(180, borderW * 0.45);
-  const tbH = Math.min(52, borderH * 0.25);
+  const rawTbW = tb.widthMm ?? Math.min(180, borderW * 0.45);
+  const rawTbH = tb.heightMm ?? Math.min(52, borderH * 0.25);
+  const tbW = Math.min(rawTbW, borderW);
+  const tbH = Math.min(rawTbH, borderH * 0.55);
   const tbX = borderX + borderW - tbW;
   const tbY = borderY;
+  const scaleX = rawTbW > 0 ? tbW / rawTbW : 1;
+  const scaleY = rawTbH > 0 ? tbH / rawTbH : 1;
 
   const zoneLines: SheetLineMm[] = [];
   const zoneLabels: SheetTextMm[] = [];
-  const cols = Math.max(0, sheet.titleBlock.zoneColumns || 8);
-  const rows = Math.max(0, sheet.titleBlock.zoneRows || 6);
+  const cols = Math.max(0, tb.zoneColumns || 8);
+  const rows = Math.max(0, tb.zoneRows || 6);
 
-  if (sheet.titleBlock.borderZoneGrid && cols > 0 && rows > 0) {
+  if (tb.borderZoneGrid && cols > 0 && rows > 0) {
     const colW = borderW / cols;
     const rowH = borderH / rows;
     const tickLen = 4;
@@ -81,8 +118,8 @@ export function computeSheetLayout(
       const cx = borderX + (c + 0.5) * colW;
       const num = String(c + 1);
       zoneLabels.push(
-        { x: cx, y: borderY - 4.5, text: num, heightMm: 3, align: "center" },
-        { x: cx, y: borderY + borderH + 2.5, text: num, heightMm: 3, align: "center" }
+        { x: cx, y: Math.max(2.5, borderY - 4.5), text: num, heightMm: 3, align: "center" },
+        { x: cx, y: Math.min(H - 2.5, borderY + borderH + 2.5), text: num, heightMm: 3, align: "center" }
       );
     }
     for (let r = 1; r < rows; r++) {
@@ -96,40 +133,124 @@ export function computeSheetLayout(
       const cy = borderY + borderH - (r + 0.5) * rowH - 1;
       const letter = String.fromCharCode(65 + (r % 26));
       zoneLabels.push(
-        { x: borderX - 4, y: cy, text: letter, heightMm: 3, align: "center" },
-        { x: borderX + borderW + 4, y: cy, text: letter, heightMm: 3, align: "center" }
+        { x: Math.max(3.5, borderX - 4), text: letter, y: cy, heightMm: 3, align: "center" },
+        { x: Math.min(W - 3.5, borderX + borderW + 4), y: cy, text: letter, heightMm: 3, align: "center" }
       );
     }
   }
 
-  const titleBlockLines: SheetLineMm[] = [
-    { p0: { x: tbX, y: tbY + tbH * 0.62 }, p1: { x: tbX + tbW, y: tbY + tbH * 0.62 }, lineweightMm: 0.35 },
-    { p0: { x: tbX, y: tbY + tbH * 0.31 }, p1: { x: tbX + tbW, y: tbY + tbH * 0.31 }, lineweightMm: 0.25 },
-    { p0: { x: tbX + tbW * 0.62, y: tbY }, p1: { x: tbX + tbW * 0.62, y: tbY + tbH * 0.31 }, lineweightMm: 0.25 },
-  ];
+  // ISO 5457 centering marks on all four edges
+  const centerMarkLines: SheetLineMm[] = [];
+  if (tb.showCenterMarks) {
+    const cx = borderX + borderW * 0.5;
+    const cy = borderY + borderH * 0.5;
+    const ext = 5;
+    centerMarkLines.push(
+      { p0: { x: cx, y: Math.max(0, borderY - ext) }, p1: { x: cx, y: borderY + ext }, lineweightMm: 0.5 },
+      { p0: { x: cx, y: borderY + borderH - ext }, p1: { x: cx, y: Math.min(H, borderY + borderH + ext) }, lineweightMm: 0.5 },
+      { p0: { x: Math.max(0, borderX - ext), y: cy }, p1: { x: borderX + ext, y: cy }, lineweightMm: 0.5 },
+      { p0: { x: borderX + borderW - ext, y: cy }, p1: { x: Math.min(W, borderX + borderW + ext), y: cy }, lineweightMm: 0.5 }
+    );
+  }
+
+  // Corner crop/trim marks at paper perimeter
+  const cropMarkLines: SheetLineMm[] = [];
+  if (tb.showCropMarks) {
+    const len = 8;
+    cropMarkLines.push(
+      { p0: { x: 0, y: 0 }, p1: { x: len, y: 0 }, lineweightMm: 0.5 },
+      { p0: { x: 0, y: 0 }, p1: { x: 0, y: len }, lineweightMm: 0.5 },
+      { p0: { x: W - len, y: 0 }, p1: { x: W, y: 0 }, lineweightMm: 0.5 },
+      { p0: { x: W, y: 0 }, p1: { x: W, y: len }, lineweightMm: 0.5 },
+      { p0: { x: 0, y: H }, p1: { x: len, y: H }, lineweightMm: 0.5 },
+      { p0: { x: 0, y: H - len }, p1: { x: 0, y: H }, lineweightMm: 0.5 },
+      { p0: { x: W - len, y: H }, p1: { x: W, y: H }, lineweightMm: 0.5 },
+      { p0: { x: W, y: H - len }, p1: { x: W, y: H }, lineweightMm: 0.5 }
+    );
+  }
 
   const tokenCtx = {
     projectName: doc.projectName,
     sheetNumber: sheet.number,
     sheetName: sheet.name,
+    sheetTotal: doc.sheets?.length ?? 1,
+    paperSize: sheet.paperStandard,
+    drawingNumber: sheet.number,
     scaleLabel: formatScaleRatio(activeView?.scale ?? 0.01),
     dateIso: doc.documentDateIso,
     author: doc.author,
     revision: doc.revision,
   };
 
-  const titleBlockTexts: SheetTextMm[] = sheet.titleBlock.fields.map((f, idx) => {
-    const resolved = resolveTitleBlockTokens(f.templateText, tokenCtx);
-    // Anchor fields cleanly inside the computed lower-right title block box
-    const relY = idx === 0 ? tbH * 0.76 : idx === 1 ? tbH * 0.43 : tbH * 0.12;
-    return {
-      x: tbX + 5,
-      y: tbY + relY,
-      text: resolved,
-      heightMm: Math.min(f.fontSizeMm || 4, tbH * 0.2),
-      align: "left",
+  let titleBlockRects: SheetStyledRectMm[] = [];
+  let titleBlockLines: SheetLineMm[] = [];
+  let titleBlockTexts: SheetTextMm[] = [];
+  let titleBlockLogo: SheetLogoGeometry | undefined;
+
+  const hasCustomGeometry = (tb.lines && tb.lines.length > 0) || (tb.rects && tb.rects.length > 0);
+  if (hasCustomGeometry) {
+    titleBlockRects = (tb.rects ?? []).map((r) => ({
+      x: tbX + r.xMm * scaleX,
+      y: tbY + r.yMm * scaleY,
+      width: r.widthMm * scaleX,
+      height: r.heightMm * scaleY,
+      fillRgba: r.fillRgba,
+      strokeRgba: r.strokeRgba,
+      lineweightMm: r.lineweightMm ?? 0.35,
+    }));
+    titleBlockLines = (tb.lines ?? []).map((l) => ({
+      p0: { x: tbX + l.x0Mm * scaleX, y: tbY + l.y0Mm * scaleY },
+      p1: { x: tbX + l.x1Mm * scaleX, y: tbY + l.y1Mm * scaleY },
+      lineweightMm: l.lineweightMm ?? 0.25,
+      rgba: l.rgba,
+      dashed: l.dashed,
+    }));
+    titleBlockTexts = tb.fields.map((f) => ({
+      x: tbX + f.xMm * scaleX,
+      y: tbY + f.yMm * scaleY,
+      text: resolveTitleBlockTokens(f.templateText, tokenCtx),
+      label: f.label,
+      heightMm: Math.max(1.6, (f.fontSizeMm || 3.2) * Math.min(scaleX, scaleY)),
+      align: f.align ?? "left",
+      bold: f.bold,
+      rgba: f.rgba,
+    }));
+  } else {
+    // Backward-compatible default layout when custom lines/rects are absent
+    titleBlockLines = [
+      { p0: { x: tbX, y: tbY + tbH * 0.62 }, p1: { x: tbX + tbW, y: tbY + tbH * 0.62 }, lineweightMm: 0.35 },
+      { p0: { x: tbX, y: tbY + tbH * 0.31 }, p1: { x: tbX + tbW, y: tbY + tbH * 0.31 }, lineweightMm: 0.25 },
+      { p0: { x: tbX + tbW * 0.62, y: tbY }, p1: { x: tbX + tbW * 0.62, y: tbY + tbH * 0.31 }, lineweightMm: 0.25 },
+    ];
+    titleBlockTexts = tb.fields.map((f, idx) => {
+      const resolved = resolveTitleBlockTokens(f.templateText, tokenCtx);
+      const relY = idx === 0 ? tbH * 0.76 : idx === 1 ? tbH * 0.43 : tbH * 0.12;
+      return {
+        x: tbX + 5,
+        y: tbY + relY,
+        text: resolved,
+        label: f.label,
+        heightMm: Math.min(f.fontSizeMm || 4, tbH * 0.2),
+        align: f.align ?? "left",
+        bold: f.bold ?? idx === 0,
+        rgba: f.rgba,
+      };
+    });
+  }
+
+  if (tb.vectorLogoPaths.length > 0) {
+    const lb = tb.logoBox ?? { xMm: 2, yMm: Math.max(2, rawTbH - 17), widthMm: 34, heightMm: 14 };
+    titleBlockLogo = {
+      box: {
+        x: tbX + lb.xMm * scaleX,
+        y: tbY + lb.yMm * scaleY,
+        width: lb.widthMm * scaleX,
+        height: lb.heightMm * scaleY,
+      },
+      viewBox: tb.logoViewBox ?? [0, 0, 100, 100],
+      paths: tb.vectorLogoPaths,
     };
-  });
+  }
 
   // Primary model viewport inside the border, above the title block
   const viewportRect: SheetRectMm = {
@@ -142,14 +263,22 @@ export function computeSheetLayout(
   return {
     outerRect: { x: 0, y: 0, width: W, height: H },
     borderRect: { x: borderX, y: borderY, width: borderW, height: borderH },
+    outerBorderLineweightMm,
     viewportRect,
     titleBlockRect: { x: tbX, y: tbY, width: tbW, height: tbH },
     zoneLines,
     zoneLabels,
+    centerMarkLines,
+    cropMarkLines,
+    titleBlockRects,
     titleBlockLines,
     titleBlockTexts,
+    titleBlockLogo,
     marginLeftMm,
-    marginMm,
+    marginRightMm,
+    marginTopMm,
+    marginBottomMm,
+    marginMm: marginBottomMm,
   };
 }
 
@@ -161,10 +290,11 @@ export interface SheetViewportTransformResult {
 
 export function computeSheetViewportTransform(
   layout: SheetLayoutGeometry,
-  activeView?: Pick<DrawingView, "scale">,
-  modelBbox2d?: readonly [number, number, number, number]
+  activeView?: Pick<DrawingView, "scale" | "viewportRectMm">,
+  modelBbox2d?: readonly [number, number, number, number],
+  rectOverride?: SheetRectMm
 ): SheetViewportTransformResult {
-  const vr = layout.viewportRect;
+  const vr = rectOverride ?? activeView?.viewportRectMm ?? layout.viewportRect;
   let originX = vr.x + vr.width * 0.5;
   let originY = vr.y + vr.height * 0.5;
   let scale = activeView?.scale && activeView.scale > 0 ? activeView.scale : 0.01;
@@ -188,4 +318,38 @@ export function computeSheetViewportTransform(
     scale,
     clipRectMm: [vr.x, vr.y, vr.x + vr.width, vr.y + vr.height],
   };
+}
+
+export function computeViewSheetRects(
+  layout: SheetLayoutGeometry,
+  views: readonly Pick<DrawingView, "id" | "viewportRectMm">[]
+): Map<number, SheetRectMm> {
+  const map = new Map<number, SheetRectMm>();
+  if (views.length === 0) return map;
+  if (views.length === 1) {
+    map.set(views[0].id, views[0].viewportRectMm ?? layout.viewportRect);
+    return map;
+  }
+  const vr = layout.viewportRect;
+  const cols = Math.ceil(Math.sqrt(views.length));
+  const rows = Math.ceil(views.length / cols);
+  const gap = 8;
+  const cellW = Math.max(20, (vr.width - gap * (cols - 1)) / cols);
+  const cellH = Math.max(20, (vr.height - gap * (rows - 1)) / rows);
+
+  views.forEach((v, idx) => {
+    if (v.viewportRectMm) {
+      map.set(v.id, v.viewportRectMm);
+      return;
+    }
+    const c = idx % cols;
+    const r = Math.floor(idx / cols);
+    map.set(v.id, {
+      x: vr.x + c * (cellW + gap),
+      y: vr.y + vr.height - (r + 1) * cellH - r * gap,
+      width: cellW,
+      height: cellH,
+    });
+  });
+  return map;
 }

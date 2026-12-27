@@ -22,15 +22,14 @@ import {
   type LaunchPayload,
   type SectionProjectionKind,
 } from "@/bridge/tauriBridge";
-import { AssemblyTreePanel } from "@/components/AssemblyTreePanel";
-import { BomTablePanel } from "@/components/BomTablePanel";
 import { CadViewport } from "@/components/CadViewport";
 import { DerivedViewDialog } from "@/components/DerivedViewDialog";
-import { LayerManagerPanel } from "@/components/LayerManagerPanel";
+import { ModelBrowser } from "@/components/ModelBrowser";
 import { PropertyInspector } from "@/components/PropertyInspector";
+import { RibbonBar } from "@/components/RibbonBar";
 import { SheetBar } from "@/components/SheetBar";
-import { TitleBlockEditorModal } from "@/components/TitleBlockEditorModal";
-import { Toolbar } from "@/components/Toolbar";
+import { TitleBlockDesignerModal } from "@/components/TitleBlockDesignerModal";
+import { ViewportHud } from "@/components/ViewportHud";
 import { generateAutoLayersFromXcaf } from "@/engine/autoLayering";
 import { buildExportOverlayPayload } from "@/engine/exportPayloadBuilder";
 import { geometryStore } from "@/engine/geometryStore";
@@ -49,8 +48,6 @@ import type {
   XcafTreeNode,
 } from "@/types/cad";
 import type { ToolId } from "@/types/tools";
-
-type LeftTab = "assembly" | "layers" | "bom";
 
 function waitNextFrame(): Promise<void> {
   return new Promise((resolve) => requestAnimationFrame(() => resolve()));
@@ -113,21 +110,36 @@ const SHORTCUT_TO_TOOL: Record<string, ToolId> = {
   p: "sketch_polyline",
   r: "sketch_rect",
   c: "sketch_circle",
+  u: "sketch_arc",
   k: "sketch_hatch",
   d: "dimension_linear",
   o: "dimension_ordinate",
   a: "dimension_angular",
+  g: "gdt_fcf",
+  f: "surface_finish",
+  w: "weld_symbol",
   b: "balloon",
   x: "section_view",
   t: "detail_view",
   j: "break_view",
 };
 
+type TitleBlockTab = "design" | "import" | "page";
+
 export function App() {
-  const [leftTab, setLeftTab] = useState<LeftTab>("assembly");
+  const uiTheme = useViewportStore((s) => s.uiTheme);
+  const leftBrowserOpen = useViewportStore((s) => s.leftBrowserOpen);
+  const rightInspectorOpen = useViewportStore((s) => s.rightInspectorOpen);
+
   const [isBusy, setIsBusy] = useState(false);
   const [titleBlockOpen, setTitleBlockOpen] = useState(false);
+  const [tbInitialTab, setTbInitialTab] = useState<TitleBlockTab>("design");
   const [derivedDialogOpen, setDerivedDialogOpen] = useState(false);
+
+  const openTbDesigner = useCallback((initialTab: TitleBlockTab = "design") => {
+    setTbInitialTab(initialTab);
+    setTitleBlockOpen(true);
+  }, []);
 
   const projectViewById = useCallback(
     async (viewId: number, overrides?: { cachePath?: string; sourcePath?: string | null }) => {
@@ -514,6 +526,9 @@ export function App() {
     let unlistenLaunch: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
 
+    // Launch into outlined Sheet workspace while keeping viewportStore initial state "model" for unit tests
+    useViewportStore.getState().setWorkspaceMode("sheet");
+
     void pingEngine().then((pong) => {
       useViewportStore
         .getState()
@@ -590,6 +605,10 @@ export function App() {
         if (lower === "d") useViewportStore.getState().setActiveTool("dimension_baseline");
         else if (lower === "r") useViewportStore.getState().setActiveTool("dimension_radial");
         else if (lower === "o") useViewportStore.getState().setActiveTool("dimension_diameter");
+        else if (lower === "a") useViewportStore.getState().setActiveTool("datum_tag");
+        else if (lower === "m") useViewportStore.getState().setActiveTool("modify_move");
+        else if (lower === "f") useViewportStore.getState().setActiveTool("modify_offset");
+        else if (lower === "i") useViewportStore.getState().setActiveTool("modify_mirror");
         return;
       }
 
@@ -604,8 +623,8 @@ export function App() {
   }, [handleSaveEdraw]);
 
   return (
-    <div className="app-shell">
-      <Toolbar
+    <div className="app-shell" data-theme={uiTheme}>
+      <RibbonBar
         isBusy={isBusy}
         onOpenModel={() => void handleOpenModel()}
         onOpenEdraw={() => void handleOpenEdrawDialog()}
@@ -616,47 +635,43 @@ export function App() {
         onApplyZCut={(en, zMin, zMax) => void handleApplyZCut(en, zMin, zMax)}
         onCancelProjection={() => void handleCancelProjection()}
         onOpenDerivedViewDialog={() => setDerivedDialogOpen(true)}
+        onOpenTitleBlockDesigner={openTbDesigner}
         onSelectView={(id) => void handleSelectView(id)}
       />
       <main className="workspace">
-        <div className="left-rail">
-          <div className="left-tabs">
-            <button
-              className={`left-tab ${leftTab === "assembly" ? "active" : ""}`}
-              onClick={() => setLeftTab("assembly")}
-            >
-              Assembly
-            </button>
-            <button
-              className={`left-tab ${leftTab === "layers" ? "active" : ""}`}
-              onClick={() => setLeftTab("layers")}
-            >
-              Layers
-            </button>
-            <button
-              className={`left-tab ${leftTab === "bom" ? "active" : ""}`}
-              onClick={() => setLeftTab("bom")}
-            >
-              BOM
-            </button>
-          </div>
-          {leftTab === "assembly" && <AssemblyTreePanel />}
-          {leftTab === "layers" && <LayerManagerPanel />}
-          {leftTab === "bom" && <BomTablePanel />}
-        </div>
+        {leftBrowserOpen && (
+          <ModelBrowser
+            onSelectView={(id) => void handleSelectView(id)}
+            onOpenTitleBlockDesigner={openTbDesigner}
+            onOpenDerivedViewDialog={() => setDerivedDialogOpen(true)}
+          />
+        )}
         <div className="viewport-host">
           <CadViewport
             onCreateDerivedView={handleCreateDerivedView}
             onCancelProjection={() => void handleCancelProjection()}
+            onOpenTitleBlockModal={() => openTbDesigner("design")}
+            hud={
+              <ViewportHud
+                onChangeOrientation={(o) => void handleChangeOrientation(o)}
+                onOpenTitleBlockDesigner={() => openTbDesigner("design")}
+              />
+            }
           />
         </div>
-        <PropertyInspector
-          onChangeOrientation={(o) => void handleChangeOrientation(o)}
-          onChangeTier={(t) => void handleChangeTier(t)}
-        />
+        {rightInspectorOpen && (
+          <PropertyInspector
+            onChangeOrientation={(o) => void handleChangeOrientation(o)}
+            onChangeTier={(t) => void handleChangeTier(t)}
+          />
+        )}
       </main>
-      <SheetBar onOpenTitleBlockModal={() => setTitleBlockOpen(true)} />
-      <TitleBlockEditorModal open={titleBlockOpen} onClose={() => setTitleBlockOpen(false)} />
+      <SheetBar onOpenTitleBlockModal={() => openTbDesigner("design")} />
+      <TitleBlockDesignerModal
+        open={titleBlockOpen}
+        initialTab={tbInitialTab}
+        onClose={() => setTitleBlockOpen(false)}
+      />
       <DerivedViewDialog
         open={derivedDialogOpen}
         onClose={() => setDerivedDialogOpen(false)}

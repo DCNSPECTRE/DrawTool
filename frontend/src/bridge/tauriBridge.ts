@@ -307,3 +307,46 @@ export async function listenForProjectionProgress(
   );
   return unlisten;
 }
+
+export async function openTitleBlockImportDialog(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    multiple: false,
+    filters: [
+      { name: "Title Block Templates", extensions: ["dxf", "svg", "json"] },
+      { name: "DXF Drawing", extensions: ["dxf"] },
+      { name: "SVG Vector", extensions: ["svg"] },
+      { name: "DrawTool Template", extensions: ["json"] },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function openSvgLogoDialog(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    multiple: false,
+    filters: [{ name: "SVG Vector Logo", extensions: ["svg"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function saveTitleBlockTemplateDialog(defaultName?: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const selected = await save({
+    defaultPath: defaultName ?? "custom-title-block.edtb.json",
+    filters: [{ name: "DrawTool Title Block Template", extensions: ["json"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function readTextFile(path: string): Promise<string> {
+  return tauriInvoke<string>("read_text_file", { path });
+}
+
+export async function writeTextFile(path: string, content: string): Promise<void> {
+  await tauriInvoke<void>("write_text_file", { path, content });
+}

@@ -4,6 +4,8 @@ import type { ToolId } from "@/types/tools";
 import type { SnapCandidate } from "@/engine/spatialIndex";
 
 export type WorkspaceMode = "model" | "sheet";
+export type UiTheme = "light" | "dark";
+export type RibbonTab = "create" | "sketch" | "annotate" | "tables" | "sheet" | "export";
 
 export type SelectionKind =
   | "xcaf"
@@ -12,7 +14,13 @@ export type SelectionKind =
   | "hatch"
   | "balloon"
   | "bom"
-  | "view";
+  | "view"
+  | "gdt"
+  | "datum"
+  | "surface_finish"
+  | "weld"
+  | "revision_table"
+  | "hole_table";
 
 export interface TypedSelection {
   kind: SelectionKind;
@@ -54,6 +62,10 @@ function createInitialViewportState() {
     cursorMm: { x: 0, y: 0 },
     activeTool: "select" as ToolId,
     workspaceMode: "model" as WorkspaceMode,
+    uiTheme: "light" as UiTheme,
+    ribbonTab: "create" as RibbonTab,
+    leftBrowserOpen: true,
+    rightInspectorOpen: true,
     activeLayerId: 0,
     snapEnabled: true,
     osnapModes: { ...DEFAULT_OSNAP_MODES },
@@ -77,6 +89,10 @@ export interface ViewportState {
   cursorMm: Point2DMm;
   activeTool: ToolId;
   workspaceMode: WorkspaceMode;
+  uiTheme: UiTheme;
+  ribbonTab: RibbonTab;
+  leftBrowserOpen: boolean;
+  rightInspectorOpen: boolean;
   activeLayerId: number;
   snapEnabled: boolean;
   osnapModes: OsnapModes;
@@ -96,6 +112,11 @@ export interface ViewportState {
   setCursorMm: (pt: Point2DMm, snap: SnapCandidate | null) => void;
   setActiveTool: (tool: ToolId) => void;
   setWorkspaceMode: (mode: WorkspaceMode) => void;
+  setUiTheme: (theme: UiTheme) => void;
+  toggleUiTheme: () => void;
+  setRibbonTab: (tab: RibbonTab) => void;
+  toggleLeftBrowser: () => void;
+  toggleRightInspector: () => void;
   setActiveLayerId: (layerId: number) => void;
   toggleSnap: () => void;
   toggleOsnapMode: (mode: keyof OsnapModes) => void;
@@ -143,6 +164,11 @@ export const useViewportStore = create<ViewportState>((set) => ({
     }),
   setActiveTool: (activeTool) => set({ activeTool }),
   setWorkspaceMode: (workspaceMode) => set({ workspaceMode }),
+  setUiTheme: (uiTheme) => set({ uiTheme }),
+  toggleUiTheme: () => set((s) => ({ uiTheme: s.uiTheme === "light" ? "dark" : "light" })),
+  setRibbonTab: (ribbonTab) => set({ ribbonTab }),
+  toggleLeftBrowser: () => set((s) => ({ leftBrowserOpen: !s.leftBrowserOpen })),
+  toggleRightInspector: () => set((s) => ({ rightInspectorOpen: !s.rightInspectorOpen })),
   setActiveLayerId: (activeLayerId) => set({ activeLayerId }),
   toggleSnap: () => set((s) => ({ snapEnabled: !s.snapEnabled })),
   toggleOsnapMode: (mode) =>

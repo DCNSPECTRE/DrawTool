@@ -15,10 +15,21 @@ import type {
   VectorExportViewTransform,
   XcafTreeNode,
 } from "@/types/cad";
+import {
+  buildDatumTagPrimitives,
+  buildGdtFramePrimitives,
+  buildHoleTableGrid,
+  buildRevisionTableGrid,
+  buildSurfaceFinishPrimitives,
+  buildWeldSymbolPrimitives,
+  type SymbolPrimitives,
+  type TableGridGeometry,
+} from "./annotationSymbols";
 import { buildBreakLinesGeometry, buildDetailCalloutGeometry, buildSectionCalloutGeometry } from "./derivedViewGeometry";
 import { buildDimensionGeometry } from "./dimensionGeometry";
 import { generateHatchLines } from "./hatchGeometry";
 import { computeSheetLayout, computeSheetViewportTransform } from "./sheetLayout";
+import { svgPathToPolylines } from "./titleBlockEngine";
 
 export interface BuildExportOverlayOptions {
   mode?: "sheet" | "model";
@@ -189,6 +200,19 @@ export function buildExportOverlayPayload(
         layerId: sheetLayerId,
       });
     }
+    // Centering marks (ISO 5457) & corner crop marks
+    for (const cm of [...layout.centerMarkLines, ...layout.cropMarkLines]) {
+      lines.push({
+        x0: cm.p0.x,
+        y0: cm.p0.y,
+        x1: cm.p1.x,
+        y1: cm.p1.y,
+        rgba: COLOR_DARK,
+        layerId: sheetLayerId,
+        lineweightMm: cm.lineweightMm,
+        linetype: "Continuous",
+      });
+    }
     polylines.push({
       points: rectToPolyline(
         layout.titleBlockRect.x,
@@ -202,19 +226,60 @@ export function buildExportOverlayPayload(
       lineweightMm: 0.5,
       linetype: "Continuous",
     });
+    for (const tr of layout.titleBlockRects) {
+      polylines.push({
+        points: rectToPolyline(tr.x, tr.y, tr.width, tr.height),
+        closed: true,
+        rgba: tr.strokeRgba ?? COLOR_DARK,
+        layerId: sheetLayerId,
+        lineweightMm: tr.lineweightMm,
+        linetype: "Continuous",
+      });
+    }
     for (const tl of layout.titleBlockLines) {
       lines.push({
         x0: tl.p0.x,
         y0: tl.p0.y,
         x1: tl.p1.x,
         y1: tl.p1.y,
-        rgba: COLOR_DARK,
+        rgba: tl.rgba ?? COLOR_DARK,
         layerId: sheetLayerId,
         lineweightMm: tl.lineweightMm,
-        linetype: "Continuous",
+        linetype: tl.dashed ? "Hidden" : "Continuous",
       });
     }
+    if (layout.titleBlockLogo) {
+      for (const pathD of layout.titleBlockLogo.paths) {
+        const logoPolys = svgPathToPolylines(
+          pathD,
+          layout.titleBlockLogo.box,
+          layout.titleBlockLogo.viewBox
+        );
+        for (const lp of logoPolys) {
+          polylines.push({
+            points: lp,
+            closed: false,
+            rgba: COLOR_DARK,
+            layerId: sheetLayerId,
+            lineweightMm: 0.25,
+            linetype: "Continuous",
+          });
+        }
+      }
+    }
     for (const tt of layout.titleBlockTexts) {
+      if (tt.label) {
+        texts.push({
+          x: tt.x,
+          y: tt.y + tt.heightMm + 1.0,
+          text: tt.label,
+          heightMm: Math.max(1.2, 1.5),
+          rotationDeg: 0,
+          align: tt.align,
+          rgba: COLOR_MUTED,
+          layerId: sheetLayerId,
+        });
+      }
       texts.push({
         x: tt.x,
         y: tt.y,
@@ -222,7 +287,7 @@ export function buildExportOverlayPayload(
         heightMm: tt.heightMm,
         rotationDeg: 0,
         align: tt.align,
-        rgba: COLOR_DARK,
+        rgba: tt.rgba ?? COLOR_DARK,
         layerId: sheetLayerId,
       });
     }
@@ -706,6 +771,140 @@ export function buildExportOverlayPayload(
         lineweightMm: 0.35,
         linetype: "Continuous",
       });
+    }
+  }
+
+  // Helper for emitting Phase 3 manufacturing symbols
+  const emitSymbol = (prims: SymbolPrimitives, layerId = 0) => {
+    for (const l of prims.lines) {
+      const [x0, y0] = tx(l.p0);
+      const [x1, y1] = tx(l.p1);
+      lines.push({
+        x0,
+        y0,
+        x1,
+        y1,
+        rgba: COLOR_DARK,
+        layerId,
+        lineweightMm: 0.25,
+        linetype: "Continuous",
+      });
+    }
+    for (const c of prims.circles) {
+      const [cx, cy] = tx(c.center);
+      circles.push({
+        cx,
+        cy,
+        radius: Math.max(0.4, ts(c.radiusMm)),
+        rgba: COLOR_DARK,
+        layerId,
+        lineweightMm: 0.25,
+        linetype: "Continuous",
+      });
+    }
+    for (const pg of prims.polygons) {
+      polygons.push({
+        points: pg.points.map(tx),
+        fillRgba: pg.filled ? COLOR_DARK : null,
+        strokeRgba: COLOR_DARK,
+        layerId,
+      });
+    }
+    for (const t of prims.texts) {
+      const [txX, txY] = tx({ x: t.x, y: t.y });
+      texts.push({
+        x: txX,
+        y: txY,
+        text: t.text,
+        heightMm: textH(t.heightMm),
+        rotationDeg: 0,
+        align: t.align,
+        rgba: COLOR_DARK,
+        layerId,
+      });
+    }
+  };
+
+  const symSize = mode === "sheet" ? 7 / Math.max(scale, 1e-5) : 260;
+  for (const frame of doc.gdtFrames ?? []) emitSymbol(buildGdtFramePrimitives(frame, symSize), frame.layerId);
+  for (const tag of doc.datumTags ?? []) emitSymbol(buildDatumTagPrimitives(tag, symSize), 0);
+  for (const sf of doc.surfaceFinishes ?? []) emitSymbol(buildSurfaceFinishPrimitives(sf, symSize), 0);
+  for (const ws of doc.weldSymbols ?? []) emitSymbol(buildWeldSymbolPrimitives(ws, symSize * 1.15), 0);
+
+  // On-sheet Revision & Hole tables
+  const emitGridTable = (grid: TableGridGeometry) => {
+    const yTop = grid.yBottom + grid.height;
+    polylines.push({
+      points: rectToPolyline(grid.x0, grid.yBottom, grid.width, grid.height),
+      closed: true,
+      rgba: COLOR_DARK,
+      layerId: 0,
+      lineweightMm: 0.35,
+      linetype: "Continuous",
+    });
+    for (let ri = 1; ri <= grid.rows.length; ri++) {
+      const y = yTop - ri * grid.rowHeight;
+      lines.push({
+        x0: grid.x0,
+        y0: y,
+        x1: grid.x0 + grid.width,
+        y1: y,
+        rgba: COLOR_MUTED,
+        layerId: 0,
+        lineweightMm: 0.18,
+        linetype: "Continuous",
+      });
+    }
+    let cx = grid.x0;
+    grid.headers.forEach((h, ci) => {
+      if (ci > 0) {
+        lines.push({
+          x0: cx,
+          y0: yTop,
+          x1: cx,
+          y1: grid.yBottom,
+          rgba: COLOR_MUTED,
+          layerId: 0,
+          lineweightMm: 0.18,
+          linetype: "Continuous",
+        });
+      }
+      texts.push({
+        x: cx + 1.4,
+        y: yTop - grid.rowHeight * 0.65,
+        text: h,
+        heightMm: 2.5,
+        rotationDeg: 0,
+        align: "left",
+        rgba: COLOR_DARK,
+        layerId: 0,
+      });
+      cx += grid.colWidths[ci] ?? 20;
+    });
+    grid.rows.forEach((cells, ri) => {
+      const y = yTop - (ri + 1.65) * grid.rowHeight;
+      let rx = grid.x0;
+      cells.forEach((val, ci) => {
+        texts.push({
+          x: rx + 1.4,
+          y,
+          text: val,
+          heightMm: 2.2,
+          rotationDeg: 0,
+          align: "left",
+          rgba: COLOR_DARK,
+          layerId: 0,
+        });
+        rx += grid.colWidths[ci] ?? 20;
+      });
+    });
+  };
+  if (mode === "sheet" && activeSheet) {
+    for (const rt of doc.revisionTables ?? []) {
+      if (rt.sheetId === activeSheet.id) emitGridTable(buildRevisionTableGrid(rt));
+    }
+    for (const ht of doc.holeTables ?? []) {
+      emitGridTable(buildHoleTableGrid(ht));
     }
   }
 

@@ -84,20 +84,10 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
+import { createIso7200TitleBlock } from "@/engine/titleBlockEngine";
+
 function createDefaultTitleBlock(): TitleBlockTemplate {
-  return {
-    id: "tb-iso-standard",
-    name: "DrawTool ISO Standard",
-    borderZoneGrid: true,
-    zoneColumns: 8,
-    zoneRows: 6,
-    vectorLogoPaths: [],
-    fields: [
-      { key: "project", templateText: "{{project.name}}", xMm: 640, yMm: 40, fontSizeMm: 6 },
-      { key: "sheet", templateText: "SHEET {{sheet.number}} — {{sheet.name}}", xMm: 640, yMm: 26, fontSizeMm: 4 },
-      { key: "scale", templateText: "SCALE {{scale}} | {{date}}", xMm: 640, yMm: 14, fontSizeMm: 3.5 },
-    ],
-  };
+  return deepClone(createIso7200TitleBlock());
 }
 
 export interface DocumentCommand {
@@ -400,6 +390,25 @@ export interface DocumentStoreState {
   updateBalloon: (id: string, patch: Partial<Omit<BalloonCallout, "id">>) => void;
   deleteBalloon: (id: string) => void;
   renumberBalloons: (updates: Array<{ id: string; itemNumber: number; quantity?: number }>) => void;
+
+  // Phase 3: Custom title block replacement & manufacturing symbols/tables
+  applyTitleBlockTemplate: (sheetId: string, template: TitleBlockTemplate, applyToAll?: boolean) => void;
+  addGdtFrame: (frame: GdtFeatureControlFrame) => void;
+  updateGdtFrame: (id: string, patch: Partial<Omit<GdtFeatureControlFrame, "id">>) => void;
+  deleteGdtFrame: (id: string) => void;
+  addDatumTag: (tag: DatumTag) => void;
+  updateDatumTag: (id: string, patch: Partial<Omit<DatumTag, "id">>) => void;
+  deleteDatumTag: (id: string) => void;
+  addSurfaceFinish: (sym: SurfaceFinishSymbol) => void;
+  updateSurfaceFinish: (id: string, patch: Partial<Omit<SurfaceFinishSymbol, "id">>) => void;
+  deleteSurfaceFinish: (id: string) => void;
+  addWeldSymbol: (sym: WeldSymbol) => void;
+  updateWeldSymbol: (id: string, patch: Partial<Omit<WeldSymbol, "id">>) => void;
+  deleteWeldSymbol: (id: string) => void;
+  upsertRevisionTable: (table: RevisionTable) => void;
+  deleteRevisionTable: (id: string) => void;
+  upsertHoleTable: (table: HoleTable) => void;
+  deleteHoleTable: (id: string) => void;
 
   resetForTests: () => void;
 }
@@ -1546,6 +1555,402 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
           revert: (d) => {
             d.balloons = deepClone(prevBalloons);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    applyTitleBlockTemplate: (sheetId, template, applyToAll = false) =>
+      set((state) => {
+        const nextTb = deepClone(template);
+        const targets = applyToAll
+          ? state.doc.sheets
+          : state.doc.sheets.filter((s) => s.id === sheetId);
+        if (targets.length === 0) return;
+        const prevMap = targets.map((s) => ({ id: s.id, tb: deepClone(s.titleBlock) }));
+        const cmd: DocumentCommand = {
+          label: applyToAll ? `Apply title block to all sheets` : `Apply title block (${nextTb.name})`,
+          apply: (d) => {
+            for (const entry of prevMap) {
+              const target = d.sheets.find((s) => s.id === entry.id);
+              if (target) target.titleBlock = deepClone(nextTb);
+            }
+          },
+          revert: (d) => {
+            for (const entry of prevMap) {
+              const target = d.sheets.find((s) => s.id === entry.id);
+              if (target) target.titleBlock = deepClone(entry.tb);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addGdtFrame: (frame) =>
+      set((state) => {
+        const next = deepClone(frame);
+        const cmd: DocumentCommand = {
+          label: "Add GD&T frame",
+          apply: (d) => {
+            d.gdtFrames = [...(d.gdtFrames ?? []).filter((x) => x.id !== next.id), deepClone(next)];
+          },
+          revert: (d) => {
+            d.gdtFrames = (d.gdtFrames ?? []).filter((x) => x.id !== next.id);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    updateGdtFrame: (id, patch) =>
+      set((state) => {
+        const list = state.doc.gdtFrames ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: "Update GD&T frame",
+          apply: (d) => {
+            const arr = d.gdtFrames ?? [];
+            const i = arr.findIndex((x) => x.id === id);
+            if (i !== -1) arr[i] = deepClone(next);
+          },
+          revert: (d) => {
+            const arr = d.gdtFrames ?? [];
+            const i = arr.findIndex((x) => x.id === id);
+            if (i !== -1) arr[i] = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteGdtFrame: (id) =>
+      set((state) => {
+        const list = state.doc.gdtFrames ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete GD&T frame",
+          apply: (d) => {
+            d.gdtFrames = (d.gdtFrames ?? []).filter((x) => x.id !== id);
+          },
+          revert: (d) => {
+            const arr = d.gdtFrames ?? [];
+            arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
+            d.gdtFrames = arr;
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addDatumTag: (tag) =>
+      set((state) => {
+        const next = deepClone(tag);
+        const cmd: DocumentCommand = {
+          label: `Add datum tag ${next.label}`,
+          apply: (d) => {
+            d.datumTags = [...(d.datumTags ?? []).filter((x) => x.id !== next.id), deepClone(next)];
+          },
+          revert: (d) => {
+            d.datumTags = (d.datumTags ?? []).filter((x) => x.id !== next.id);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    updateDatumTag: (id, patch) =>
+      set((state) => {
+        const list = state.doc.datumTags ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: "Update datum tag",
+          apply: (d) => {
+            const arr = d.datumTags ?? [];
+            const i = arr.findIndex((x) => x.id === id);
+            if (i !== -1) arr[i] = deepClone(next);
+          },
+          revert: (d) => {
+            const arr = d.datumTags ?? [];
+            const i = arr.findIndex((x) => x.id === id);
+            if (i !== -1) arr[i] = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteDatumTag: (id) =>
+      set((state) => {
+        const list = state.doc.datumTags ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete datum tag",
+          apply: (d) => {
+            d.datumTags = (d.datumTags ?? []).filter((x) => x.id !== id);
+          },
+          revert: (d) => {
+            const arr = d.datumTags ?? [];
+            arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
+            d.datumTags = arr;
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addSurfaceFinish: (sym) =>
+      set((state) => {
+        const next = deepClone(sym);
+        const cmd: DocumentCommand = {
+          label: "Add surface finish symbol",
+          apply: (d) => {
+            d.surfaceFinishes = [...(d.surfaceFinishes ?? []).filter((x) => x.id !== next.id), deepClone(next)];
+          },
+          revert: (d) => {
+            d.surfaceFinishes = (d.surfaceFinishes ?? []).filter((x) => x.id !== next.id);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    updateSurfaceFinish: (id, patch) =>
+      set((state) => {
+        const list = state.doc.surfaceFinishes ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: "Update surface finish",
+          apply: (d) => {
+            const arr = d.surfaceFinishes ?? [];
+            const i = arr.findIndex((x) => x.id === id);
+            if (i !== -1) arr[i] = deepClone(next);
+          },
+          revert: (d) => {
+            const arr = d.surfaceFinishes ?? [];
+            const i = arr.findIndex((x) => x.id === id);
+            if (i !== -1) arr[i] = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteSurfaceFinish: (id) =>
+      set((state) => {
+        const list = state.doc.surfaceFinishes ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete surface finish",
+          apply: (d) => {
+            d.surfaceFinishes = (d.surfaceFinishes ?? []).filter((x) => x.id !== id);
+          },
+          revert: (d) => {
+            const arr = d.surfaceFinishes ?? [];
+            arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
+            d.surfaceFinishes = arr;
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addWeldSymbol: (sym) =>
+      set((state) => {
+        const next = deepClone(sym);
+        const cmd: DocumentCommand = {
+          label: "Add weld symbol",
+          apply: (d) => {
+            d.weldSymbols = [...(d.weldSymbols ?? []).filter((x) => x.id !== next.id), deepClone(next)];
+          },
+          revert: (d) => {
+            d.weldSymbols = (d.weldSymbols ?? []).filter((x) => x.id !== next.id);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    updateWeldSymbol: (id, patch) =>
+      set((state) => {
+        const list = state.doc.weldSymbols ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const next = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: "Update weld symbol",
+          apply: (d) => {
+            const arr = d.weldSymbols ?? [];
+            const i = arr.findIndex((x) => x.id === id);
+            if (i !== -1) arr[i] = deepClone(next);
+          },
+          revert: (d) => {
+            const arr = d.weldSymbols ?? [];
+            const i = arr.findIndex((x) => x.id === id);
+            if (i !== -1) arr[i] = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteWeldSymbol: (id) =>
+      set((state) => {
+        const list = state.doc.weldSymbols ?? [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete weld symbol",
+          apply: (d) => {
+            d.weldSymbols = (d.weldSymbols ?? []).filter((x) => x.id !== id);
+          },
+          revert: (d) => {
+            const arr = d.weldSymbols ?? [];
+            arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
+            d.weldSymbols = arr;
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    upsertRevisionTable: (table) =>
+      set((state) => {
+        const list = state.doc.revisionTables ?? [];
+        const idx = list.findIndex((t) => t.id === table.id);
+        const prev = idx !== -1 ? deepClone(list[idx]) : undefined;
+        const next = deepClone(table);
+        const cmd: DocumentCommand = {
+          label: prev ? "Update revision table" : "Add revision table",
+          apply: (d) => {
+            const arr = d.revisionTables ?? [];
+            const i = arr.findIndex((t) => t.id === next.id);
+            if (i !== -1) arr[i] = deepClone(next);
+            else arr.push(deepClone(next));
+            d.revisionTables = arr;
+          },
+          revert: (d) => {
+            const arr = d.revisionTables ?? [];
+            if (prev) {
+              const i = arr.findIndex((t) => t.id === prev.id);
+              if (i !== -1) arr[i] = deepClone(prev);
+              else arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
+              d.revisionTables = arr;
+            } else {
+              d.revisionTables = arr.filter((t) => t.id !== next.id);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteRevisionTable: (id) =>
+      set((state) => {
+        const list = state.doc.revisionTables ?? [];
+        const idx = list.findIndex((t) => t.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete revision table",
+          apply: (d) => {
+            d.revisionTables = (d.revisionTables ?? []).filter((t) => t.id !== id);
+          },
+          revert: (d) => {
+            const arr = d.revisionTables ?? [];
+            arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
+            d.revisionTables = arr;
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    upsertHoleTable: (table) =>
+      set((state) => {
+        const list = state.doc.holeTables ?? [];
+        const idx = list.findIndex((t) => t.id === table.id);
+        const prev = idx !== -1 ? deepClone(list[idx]) : undefined;
+        const next = deepClone(table);
+        const cmd: DocumentCommand = {
+          label: prev ? "Update hole table" : "Add hole table",
+          apply: (d) => {
+            const arr = d.holeTables ?? [];
+            const i = arr.findIndex((t) => t.id === next.id);
+            if (i !== -1) arr[i] = deepClone(next);
+            else arr.push(deepClone(next));
+            d.holeTables = arr;
+          },
+          revert: (d) => {
+            const arr = d.holeTables ?? [];
+            if (prev) {
+              const i = arr.findIndex((t) => t.id === prev.id);
+              if (i !== -1) arr[i] = deepClone(prev);
+              else arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
+              d.holeTables = arr;
+            } else {
+              d.holeTables = arr.filter((t) => t.id !== next.id);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteHoleTable: (id) =>
+      set((state) => {
+        const list = state.doc.holeTables ?? [];
+        const idx = list.findIndex((t) => t.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(list[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete hole table",
+          apply: (d) => {
+            d.holeTables = (d.holeTables ?? []).filter((t) => t.id !== id);
+          },
+          revert: (d) => {
+            const arr = d.holeTables ?? [];
+            arr.splice(Math.min(idx, arr.length), 0, deepClone(prev));
+            d.holeTables = arr;
           },
         };
         cmd.apply(state.doc);

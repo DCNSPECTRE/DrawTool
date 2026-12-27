@@ -1,10 +1,14 @@
 import type {
   BalloonCallout,
+  DatumTag,
   DimensionEntity,
   DrawingView,
+  GdtFeatureControlFrame,
   HatchRegion,
   Point2DMm,
   SketchEntity,
+  SurfaceFinishSymbol,
+  WeldSymbol,
 } from "./cad";
 
 export type ToolId =
@@ -15,6 +19,7 @@ export type ToolId =
   | "sketch_polyline"
   | "sketch_rect"
   | "sketch_circle"
+  | "sketch_arc"
   | "sketch_hatch"
   | "dimension_linear"
   | "dimension_baseline"
@@ -25,7 +30,14 @@ export type ToolId =
   | "balloon"
   | "section_view"
   | "detail_view"
-  | "break_view";
+  | "break_view"
+  | "gdt_fcf"
+  | "datum_tag"
+  | "surface_finish"
+  | "weld_symbol"
+  | "modify_offset"
+  | "modify_mirror"
+  | "modify_move";
 
 export interface PointerEventMm {
   worldMm: Point2DMm;
@@ -96,9 +108,16 @@ export interface ToolContext {
   getPxPerMm?: () => number;
   setStatusMessage?: (msg: string) => void;
   addSketchEntity?: (entity: SketchEntity) => void;
+  updateSketchEntity?: (id: string, patch: Partial<SketchEntity>) => void;
+  getSketchEntities?: () => readonly SketchEntity[];
+  getSelectedSketchId?: () => string | null;
   addHatchRegion?: (hatch: HatchRegion) => void;
   addDimension?: (dimension: DimensionEntity) => void;
   addBalloon?: (balloon: BalloonCallout) => void;
+  addGdtFrame?: (frame: GdtFeatureControlFrame) => void;
+  addDatumTag?: (tag: DatumTag) => void;
+  addSurfaceFinish?: (sym: SurfaceFinishSymbol) => void;
+  addWeldSymbol?: (sym: WeldSymbol) => void;
   createDerivedView?: (view: Omit<DrawingView, "id"> & { id?: number }) => number;
   requestRender?: () => void;
 }

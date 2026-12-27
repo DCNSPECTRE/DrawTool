@@ -350,3 +350,51 @@ pub async fn export_vector(
 pub fn take_pending_launch_target(state: State<'_, PendingLaunchState>) -> Option<LaunchTarget> {
     state.0.lock().expect("pending launch mutex poisoned").take()
 }
+
+const MAX_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+#[tauri::command]
+pub async fn read_text_file(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(&path);
+        let meta = std::fs::metadata(&p).map_err(|e| format!("Failed to stat '{path}': {e}"))?;
+        if meta.len() > MAX_TEXT_FILE_BYTES {
+            return Err(format!(
+                "File '{path}' exceeds 16 MB limit ({} bytes)",
+                meta.len()
+            ));
+        }
+        std::fs::read_to_string(&p).map_err(|e| format!("Failed to read '{path}': {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn write_text_file(path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = PathBuf::from(&path);
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let tmp_name = format!(
+            ".{}.{}.tmp",
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("drawtool"),
+            uuid::Uuid::new_v4().simple()
+        );
+        let tmp_path = target.with_file_name(tmp_name);
+        std::fs::write(&tmp_path, content.as_bytes()).map_err(|e| e.to_string())?;
+        if let Err(err) = std::fs::rename(&tmp_path, &target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write '{path}': {err}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

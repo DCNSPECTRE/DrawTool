@@ -65,6 +65,8 @@ pub fn run() {
             commands::open_edraw_project,
             commands::export_vector,
             commands::take_pending_launch_target,
+            commands::read_text_file,
+            commands::write_text_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DrawTool Tauri application");

@@ -1,7 +1,14 @@
 import { getViewPresetMatrix } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
-import type { BalloonShape, HatchRegion, ProjectionTier, StandardViewOrientation } from "@/types/cad";
+import type {
+  BalloonShape,
+  GdtCharacteristic,
+  HatchRegion,
+  ProjectionTier,
+  StandardViewOrientation,
+  WeldSymbol,
+} from "@/types/cad";
 
 export interface PropertyInspectorProps {
   onChangeOrientation?: (orientation: StandardViewOrientation) => void;
@@ -21,6 +28,17 @@ export function PropertyInspector({
   const deleteHatchRegion = useDocumentStore((s) => s.deleteHatchRegion);
   const updateBalloon = useDocumentStore((s) => s.updateBalloon);
   const deleteBalloon = useDocumentStore((s) => s.deleteBalloon);
+  const updateGdtFrame = useDocumentStore((s) => s.updateGdtFrame);
+  const deleteGdtFrame = useDocumentStore((s) => s.deleteGdtFrame);
+  const updateDatumTag = useDocumentStore((s) => s.updateDatumTag);
+  const deleteDatumTag = useDocumentStore((s) => s.deleteDatumTag);
+  const updateSurfaceFinish = useDocumentStore((s) => s.updateSurfaceFinish);
+  const deleteSurfaceFinish = useDocumentStore((s) => s.deleteSurfaceFinish);
+  const updateWeldSymbol = useDocumentStore((s) => s.updateWeldSymbol);
+  const deleteWeldSymbol = useDocumentStore((s) => s.deleteWeldSymbol);
+  const upsertRevisionTable = useDocumentStore((s) => s.upsertRevisionTable);
+  const deleteRevisionTable = useDocumentStore((s) => s.deleteRevisionTable);
+  const deleteHoleTable = useDocumentStore((s) => s.deleteHoleTable);
   const updateView = useDocumentStore((s) => s.updateView);
   const setViewOrientation = useDocumentStore((s) => s.setViewOrientation);
   const setViewProjectionTier = useDocumentStore((s) => s.setViewProjectionTier);
@@ -291,6 +309,158 @@ export function PropertyInspector({
               Isolate
             </button>
           </div>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "gdt") {
+    const f = (doc.gdtFrames ?? []).find((x) => x.id === selection.id);
+    if (f) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">GD&T Feature Control</div>
+          <label className="insp-row">
+            Symbol
+            <select
+              value={f.characteristic}
+              onChange={(e) => updateGdtFrame(f.id, { characteristic: e.target.value as GdtCharacteristic })}
+            >
+              {(["position", "flatness", "straightness", "circularity", "cylindricity", "perpendicularity", "parallelism", "angularity", "concentricity", "runout"] as const).map((c) => (
+                <option key={c} value={c}>{c}</option>
+              ))}
+            </select>
+          </label>
+          <label className="insp-row">
+            Tolerance
+            <input type="number" step={0.05} value={f.toleranceMm} onChange={(e) => updateGdtFrame(f.id, { toleranceMm: Number(e.target.value) || 0 })} />
+          </label>
+          <label className="insp-row">
+            Modifier
+            <select value={f.materialModifier ?? ""} onChange={(e) => updateGdtFrame(f.id, { materialModifier: (e.target.value || undefined) as "M" | "L" | "S" | undefined })}>
+              <option value="">None</option>
+              <option value="M">MMC (M)</option>
+              <option value="L">LMC (L)</option>
+              <option value="S">RFS (S)</option>
+            </select>
+          </label>
+          <label className="insp-row">
+            Datums
+            <input value={f.datums.join(",")} onChange={(e) => updateGdtFrame(f.id, { datums: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })} />
+          </label>
+          <button className="btn danger" onClick={() => { deleteGdtFrame(f.id); setSelection(null); }}>
+            Delete GD&T
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "datum") {
+    const t = (doc.datumTags ?? []).find((x) => x.id === selection.id);
+    if (t) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Datum Tag</div>
+          <label className="insp-row">
+            Label
+            <input value={t.label} maxLength={3} onChange={(e) => updateDatumTag(t.id, { label: e.target.value.toUpperCase() })} />
+          </label>
+          <button className="btn danger" onClick={() => { deleteDatumTag(t.id); setSelection(null); }}>
+            Delete Datum
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "surface_finish") {
+    const sf = (doc.surfaceFinishes ?? []).find((x) => x.id === selection.id);
+    if (sf) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Surface Finish</div>
+          <label className="insp-row">
+            Ra (µm)
+            <input type="number" step={0.1} value={sf.raMicrons} onChange={(e) => updateSurfaceFinish(sf.id, { raMicrons: Number(e.target.value) || 0 })} />
+          </label>
+          <label className="checkbox-row">
+            <input type="checkbox" checked={sf.machiningRequired} onChange={(e) => updateSurfaceFinish(sf.id, { machiningRequired: e.target.checked })} />
+            Machining required
+          </label>
+          <button className="btn danger" onClick={() => { deleteSurfaceFinish(sf.id); setSelection(null); }}>
+            Delete Symbol
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "weld") {
+    const ws = (doc.weldSymbols ?? []).find((x) => x.id === selection.id);
+    if (ws) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Weld Symbol</div>
+          <label className="insp-row">
+            Type
+            <select value={ws.weldType} onChange={(e) => updateWeldSymbol(ws.id, { weldType: e.target.value as WeldSymbol["weldType"] })}>
+              <option value="fillet">Fillet</option>
+              <option value="groove_v">V-Groove</option>
+              <option value="plug">Plug</option>
+              <option value="seam">Seam</option>
+            </select>
+          </label>
+          <label className="insp-row">
+            Leg (mm)
+            <input type="number" step={0.5} value={ws.legSizeMm} onChange={(e) => updateWeldSymbol(ws.id, { legSizeMm: Number(e.target.value) || 0 })} />
+          </label>
+          <label className="checkbox-row">
+            <input type="checkbox" checked={ws.allAround} onChange={(e) => updateWeldSymbol(ws.id, { allAround: e.target.checked })} />
+            Weld all around
+          </label>
+          <label className="checkbox-row">
+            <input type="checkbox" checked={ws.fieldWeld} onChange={(e) => updateWeldSymbol(ws.id, { fieldWeld: e.target.checked })} />
+            Field weld
+          </label>
+          <button className="btn danger" onClick={() => { deleteWeldSymbol(ws.id); setSelection(null); }}>
+            Delete Weld
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "revision_table") {
+    const rt = (doc.revisionTables ?? []).find((x) => x.id === selection.id);
+    if (rt) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Revision Table ({rt.rows.length})</div>
+          <button
+            className="btn"
+            onClick={() =>
+              upsertRevisionTable({
+                ...rt,
+                rows: [
+                  ...rt.rows,
+                  {
+                    rev: String.fromCharCode(65 + rt.rows.length),
+                    date: doc.documentDateIso,
+                    author: doc.author,
+                    description: "Updated drawing",
+                  },
+                ],
+              })
+            }
+          >
+            + Add Revision Row
+          </button>
+          <button className="btn danger" onClick={() => { deleteRevisionTable(rt.id); setSelection(null); }}>
+            Delete Table
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "hole_table") {
+    const ht = (doc.holeTables ?? []).find((x) => x.id === selection.id);
+    if (ht) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Hole Table ({ht.rows.length})</div>
+          <button className="btn danger" onClick={() => { deleteHoleTable(ht.id); setSelection(null); }}>
+            Delete Table
+          </button>
         </div>
       );
     }
