@@ -1,11 +1,26 @@
 import { useEffect, useRef, useState } from "react";
 import { VectorOverlayLayer } from "@/components/VectorOverlayLayer";
 import { geometryStore } from "@/engine/geometryStore";
-import { computeSheetLayout, computeSheetViewportTransform as computeSharedSheetVt } from "@/engine/sheetLayout";
-import { spatialIndex } from "@/engine/spatialIndex";
-import { WebGL2CadRenderer, type SheetViewportTransform } from "@/engine/webgl2Renderer";
+import {
+  computeSheetLayout,
+  computeSheetViewportTransform as computeSharedSheetVt,
+  computeViewSheetRects,
+} from "@/engine/sheetLayout";
+import { spatialIndex, type SnapCandidate } from "@/engine/spatialIndex";
+import {
+  WebGL2CadRenderer,
+  type RenderViewPass,
+  type SheetViewportTransform,
+} from "@/engine/webgl2Renderer";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
+import {
+  DatumTagTool,
+  GdtTool,
+  SketchArcTool,
+  SurfaceFinishTool,
+  WeldSymbolTool,
+} from "@/tools/annotationTools";
 import { BalloonTool } from "@/tools/balloonTool";
 import { BreakViewTool, DetailViewTool, SectionViewTool } from "@/tools/derivedViewTools";
 import {
@@ -17,6 +32,27 @@ import {
   RadialDimensionTool,
 } from "@/tools/dimensionTools";
 import {
+  AuxiliaryViewTool,
+  CenterlineTool,
+  CenterMarkTool,
+  ChainDimensionTool,
+  HoleCalloutTool,
+  LeaderNoteTool,
+  ProjectedViewTool,
+  RevisionCloudTool,
+  SketchSplineTool,
+  TextNoteTool,
+} from "@/tools/inventorTools";
+import {
+  FilletSketchTool,
+  LinearPatternSketchTool,
+  MirrorSketchTool,
+  MoveSketchTool,
+  OffsetSketchTool,
+  RotateSketchTool,
+  TrimSketchTool,
+} from "@/tools/modifyTools";
+import {
   SketchCircleTool,
   SketchHatchTool,
   SketchLineTool,
@@ -24,24 +60,59 @@ import {
   SketchRectTool,
 } from "@/tools/sketchTools";
 import type { DrawingView, XcafTreeNode } from "@/types/cad";
-import { ToolRegistry, type ToolContext, type ToolPreviewAnnotation } from "@/types/tools";
+import {
+  ToolRegistry,
+  type ToolContext,
+  type ToolId,
+  type ToolOverlaySegment,
+  type ToolPreviewAnnotation,
+} from "@/types/tools";
 
 const toolRegistry = new ToolRegistry();
 toolRegistry.register(new SketchLineTool());
 toolRegistry.register(new SketchPolylineTool());
 toolRegistry.register(new SketchRectTool());
 toolRegistry.register(new SketchCircleTool());
+toolRegistry.register(new SketchArcTool());
+toolRegistry.register(new SketchSplineTool());
 toolRegistry.register(new SketchHatchTool());
 toolRegistry.register(new LinearDimensionTool());
 toolRegistry.register(new BaselineDimensionTool());
+toolRegistry.register(new ChainDimensionTool());
 toolRegistry.register(new OrdinateDimensionTool());
 toolRegistry.register(new AngularDimensionTool());
 toolRegistry.register(new RadialDimensionTool());
 toolRegistry.register(new DiameterDimensionTool());
+toolRegistry.register(new HoleCalloutTool());
 toolRegistry.register(new BalloonTool());
 toolRegistry.register(new SectionViewTool());
 toolRegistry.register(new DetailViewTool());
 toolRegistry.register(new BreakViewTool());
+toolRegistry.register(new ProjectedViewTool());
+toolRegistry.register(new AuxiliaryViewTool());
+toolRegistry.register(new CenterMarkTool());
+toolRegistry.register(new CenterlineTool());
+toolRegistry.register(new TextNoteTool());
+toolRegistry.register(new LeaderNoteTool());
+toolRegistry.register(new RevisionCloudTool());
+toolRegistry.register(new GdtTool());
+toolRegistry.register(new DatumTagTool());
+toolRegistry.register(new SurfaceFinishTool());
+toolRegistry.register(new WeldSymbolTool());
+toolRegistry.register(new MoveSketchTool());
+toolRegistry.register(new OffsetSketchTool());
+toolRegistry.register(new MirrorSketchTool());
+toolRegistry.register(new RotateSketchTool());
+toolRegistry.register(new TrimSketchTool());
+toolRegistry.register(new FilletSketchTool());
+toolRegistry.register(new LinearPatternSketchTool());
+
+const SHEET_SPACE_TOOLS = new Set<ToolId>([
+  "projected_view",
+  "text_note",
+  "leader_note",
+  "revision_cloud",
+]);
 
 function expandHiddenNodes(
   nodes: readonly XcafTreeNode[],
@@ -71,25 +142,48 @@ function expandHiddenNodes(
   return Array.from(hidden);
 }
 
-function computeSheetViewTransform(
-  viewTransformMode: boolean,
-  bbox: readonly [number, number, number, number]
-): SheetViewportTransform | null {
-  if (!viewTransformMode) return null;
+function getActiveSheetContext(bbox: readonly [number, number, number, number]): {
+  paperRect: [number, number, number, number];
+  vt: SheetViewportTransform;
+  viewRect?: { x: number; y: number; width: number; height: number };
+} | null {
   const { doc } = useDocumentStore.getState();
   const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
   const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
   if (!activeSheet) return null;
   const layout = computeSheetLayout(activeSheet, doc, activeView);
-  return computeSharedSheetVt(layout, activeView, bbox);
+  const sheetViews = doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
+  const rects = computeViewSheetRects(
+    layout,
+    sheetViews.length > 0 ? sheetViews : activeView ? [activeView] : []
+  );
+  const viewRect = activeView ? rects.get(activeView.id) : undefined;
+  const viewSnapBbox = activeView ? geometryStore.getViewSnapshot(activeView.id)?.bbox2d ?? bbox : bbox;
+  const vt = computeSharedSheetVt(layout, activeView, viewSnapBbox, viewRect);
+  return {
+    paperRect: [0, 0, activeSheet.widthMm, activeSheet.heightMm],
+    vt: {
+      ...vt,
+      displayStyle: activeView?.displayStyle,
+      rotationDeg: activeView?.rotationDeg,
+    },
+    viewRect,
+  };
 }
 
 export interface CadViewportProps {
   onCreateDerivedView?: (view: Omit<DrawingView, "id">) => void;
   onCancelProjection?: () => void;
+  onOpenTitleBlockModal?: () => void;
+  hud?: React.ReactNode;
 }
 
-export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadViewportProps) {
+export function CadViewport({
+  onCreateDerivedView,
+  onCancelProjection,
+  onOpenTitleBlockModal,
+  hud,
+}: CadViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<WebGL2CadRenderer | null>(null);
   const scheduleRenderRef = useRef<() => void>(() => {});
@@ -121,6 +215,7 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
     camX: number;
     camY: number;
   }>({ active: false, startX: 0, startY: 0, camX: 0, camY: 0 });
+  const lastDrawAnchorRef = useRef<{ x: number; y: number } | null>(null);
 
   const buildToolContext = (): ToolContext => {
     const vp = useViewportStore.getState();
@@ -134,7 +229,11 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
     const hiddenExpanded = new Set<number>(
       expandHiddenNodes(docStore.doc.xcafNodes, docStore.doc.hiddenNodeIds)
     );
-    const tolMm = 10 / Math.max(vp.pxPerMm, 1e-6);
+    const isSheet = vp.workspaceMode === "sheet";
+    const sheetCtx = isSheet ? getActiveSheetContext(geometryStore.getSnapshot().bbox2d) : null;
+    const effScale = sheetCtx ? sheetCtx.vt.scale : 1;
+    const tolMm = 10 / Math.max(vp.pxPerMm * effScale, 1e-6);
+
     return {
       setMeasuredDistanceMm: (d: number | null) => vp.setMeasuredDistanceMm(d),
       selectEntity: (id: number | null) => vp.setSelectedEntityId(id),
@@ -146,12 +245,32 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
       getActiveLayerId: () => useViewportStore.getState().activeLayerId,
       getActiveViewId: () => useDocumentStore.getState().doc.activeViewId,
       getActiveSheetId: () => useDocumentStore.getState().doc.activeSheetId,
-      getPxPerMm: () => useViewportStore.getState().pxPerMm,
+      getPxPerMm: () => useViewportStore.getState().pxPerMm * effScale,
       setStatusMessage: (msg) => useViewportStore.getState().setStatusMessage(msg),
       addSketchEntity: (entity) => useDocumentStore.getState().addSketchEntity(entity),
+      updateSketchEntity: (id, patch) =>
+        useDocumentStore.getState().updateSketchEntity(id, patch),
+      deleteSketchEntity: (id) => useDocumentStore.getState().deleteSketchEntity(id),
+      getSketchEntities: () => useDocumentStore.getState().doc.sketchEntities,
+      getSelectedSketchId: () => {
+        const sel = useViewportStore.getState().selection;
+        return sel?.kind === "sketch" && typeof sel.id === "string" ? sel.id : null;
+      },
       addHatchRegion: (hatch) => useDocumentStore.getState().addHatchRegion(hatch),
       addDimension: (dim) => useDocumentStore.getState().addDimension(dim),
       addBalloon: (bal) => useDocumentStore.getState().addBalloon(bal),
+      addGdtFrame: (frame) => useDocumentStore.getState().addGdtFrame(frame),
+      addDatumTag: (tag) => useDocumentStore.getState().addDatumTag(tag),
+      addSurfaceFinish: (sym) => useDocumentStore.getState().addSurfaceFinish(sym),
+      addWeldSymbol: (sym) => useDocumentStore.getState().addWeldSymbol(sym),
+      addCenterMark: (cm) => useDocumentStore.getState().addCenterMark(cm),
+      addCenterline: (cl) => useDocumentStore.getState().addCenterline(cl),
+      addTextNote: (note) => useDocumentStore.getState().addTextNote(note),
+      addLeaderNote: (note) => useDocumentStore.getState().addLeaderNote(note),
+      addRevisionCloud: (cloud) => useDocumentStore.getState().addRevisionCloud(cloud),
+      getProjectionStandard: () => useDocumentStore.getState().doc.projectionStandard ?? "third_angle",
+      getViews: () => useDocumentStore.getState().doc.views,
+      getActiveViewRectMm: () => sheetCtx?.viewRect ?? null,
       createDerivedView: (view) => {
         if (onCreateDerivedViewRef.current) {
           onCreateDerivedViewRef.current(view);
@@ -181,14 +300,90 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
 
       const vp = useViewportStore.getState();
       const doc = useDocumentStore.getState().doc;
+      geometryStore.setActiveViewId(doc.activeViewId);
       const snapshot = geometryStore.getSnapshot();
       const activeTool = toolRegistry.get(vp.activeTool);
-      const overlaySegments = activeTool.getOverlaySegments?.() ?? [];
+      const rawOverlaySegments = activeTool.getOverlaySegments?.() ?? [];
       const isSheet = vp.workspaceMode === "sheet";
+      const isLight = vp.uiTheme === "light";
       const hiddenExpanded = expandHiddenNodes(doc.xcafNodes, doc.hiddenNodeIds);
+
+      const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
+      const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
+      const sheetCtx = isSheet ? getActiveSheetContext(snapshot.bbox2d) : null;
+      const vt = sheetCtx?.vt ?? null;
+
+      // Multi-view passes on Sheet workspace
+      let viewPasses: RenderViewPass[] | undefined;
+      if (isSheet && activeSheet) {
+        const layout = computeSheetLayout(activeSheet, doc, activeView);
+        const sheetViews = doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
+        const viewRects = computeViewSheetRects(
+          layout,
+          sheetViews.length > 0 ? sheetViews : activeView ? [activeView] : []
+        );
+        viewPasses = [];
+        for (const sv of sheetViews) {
+          let snap = geometryStore.getViewSnapshot(sv.id);
+          if (!snap && !doc.cachePath) {
+            // Auto-populate 3D demo projection in browser preview so every view renders immediately
+            snap = geometryStore.loadDemoProjectionForOrientation(
+              sv.id,
+              sv.orientation ?? "top",
+              sv.viewMatrix
+            );
+          }
+          if (!snap || snap.segmentCount === 0) continue;
+          const rect = viewRects.get(sv.id) ?? layout.viewportRect;
+          const svVt = computeSharedSheetVt(layout, sv, snap.bbox2d, rect);
+          viewPasses.push({
+            viewId: sv.id,
+            snapshot: snap,
+            viewTransform: {
+              ...svVt,
+              displayStyle: sv.displayStyle,
+              rotationDeg: sv.rotationDeg,
+            },
+            displayStyle: sv.displayStyle,
+            rotationDeg: sv.rotationDeg,
+          });
+        }
+      }
+
+      // Transform model-space rubber-band overlay & snap markers into sheet mm when in Sheet mode
+      let overlaySegments: ToolOverlaySegment[] = rawOverlaySegments;
+      let snapCandidate: SnapCandidate | null = vp.snapEnabled ? vp.activeSnap : null;
+      const toolIsSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+      if (vt && !toolIsSheetSpace) {
+        const s = vt.scale;
+        const ox = vt.originMm.x;
+        const oy = vt.originMm.y;
+        overlaySegments = rawOverlaySegments.map((seg) => ({
+          ...seg,
+          p0: { x: ox + seg.p0.x * s, y: oy + seg.p0.y * s },
+          p1: { x: ox + seg.p1.x * s, y: oy + seg.p1.y * s },
+        }));
+        if (snapCandidate) {
+          snapCandidate = {
+            ...snapCandidate,
+            pointMm: {
+              x: ox + snapCandidate.pointMm.x * s,
+              y: oy + snapCandidate.pointMm.y * s,
+            },
+          };
+        }
+      }
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const t0 = performance.now();
+      const backgroundColor: [number, number, number, number] = isSheet
+        ? isLight
+          ? [0.835, 0.863, 0.902, 1.0]
+          : [0.09, 0.11, 0.14, 1.0]
+        : isLight
+        ? [0.95, 0.965, 0.98, 1.0]
+        : [0.051, 0.067, 0.09, 1.0];
+
       renderer.render({
         snapshot,
         layers: doc.layers,
@@ -197,14 +392,20 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
         pxPerMm: vp.pxPerMm * dpr,
         viewportWidthPx: canvas.width,
         viewportHeightPx: canvas.height,
-        snapCandidate: vp.snapEnabled ? vp.activeSnap : null,
+        snapCandidate,
         overlaySegments,
         hiddenNodeIds: hiddenExpanded,
         highlightedNodeIds: vp.highlightedNodeIds,
         selectedEntityId: vp.selectedEntityId,
-        backgroundColor: isSheet ? [0.96, 0.97, 0.985, 1.0] : [0.051, 0.067, 0.09, 1.0],
-        viewTransform: computeSheetViewTransform(isSheet, snapshot.bbox2d),
+        backgroundColor,
+        sheetPaperRectMm: sheetCtx?.paperRect ?? null,
+        sheetPaperColor: [1.0, 1.0, 1.0, 1.0],
+        viewTransform: vt,
+        displayStyle: activeView?.displayStyle,
+        rotationDeg: activeView?.rotationDeg,
+        views: viewPasses,
       });
+
       const elapsed = Math.max(performance.now() - t0, 1);
       const approxFps = Math.min(120, Math.max(1, Math.round(1000 / elapsed)));
       if (vp.segmentCount !== snapshot.segmentCount || Math.abs(vp.fps - approxFps) >= 5) {
@@ -235,13 +436,22 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
       const snap = geometryStore.getSnapshot();
       setModelBbox2d([...snap.bbox2d] as [number, number, number, number]);
       useViewportStore.getState().setMetrics(snap.segmentCount, useViewportStore.getState().fps);
-      if (snap.segmentCount > 0 && useViewportStore.getState().workspaceMode === "model") {
-        useViewportStore
-          .getState()
-          .fitBounds(snap.bbox2d, canvas.clientWidth, canvas.clientHeight);
+      const vp = useViewportStore.getState();
+      if (snap.segmentCount > 0 && vp.workspaceMode === "model") {
+        vp.fitBounds(snap.bbox2d, canvas.clientWidth, canvas.clientHeight);
       }
       scheduleRender();
       scheduleSpatialRebuild(snap);
+    };
+
+    const fitSheetNow = () => {
+      const doc = useDocumentStore.getState().doc;
+      const sheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
+      if (sheet && canvas.clientWidth > 0 && canvas.clientHeight > 0) {
+        useViewportStore
+          .getState()
+          .fitBounds([0, 0, sheet.widthMm, sheet.heightMm], canvas.clientWidth, canvas.clientHeight);
+      }
     };
 
     const unsubGeo = geometryStore.subscribe(syncGeometry);
@@ -254,15 +464,25 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
         state.doc.sheets !== prev.doc.sheets ||
         state.doc.views !== prev.doc.views
       ) {
+        if (state.doc.activeViewId !== prev.doc.activeViewId) {
+          geometryStore.setActiveViewId(state.doc.activeViewId);
+        }
+        if (
+          state.doc.activeSheetId !== prev.doc.activeSheetId &&
+          useViewportStore.getState().workspaceMode === "sheet"
+        ) {
+          fitSheetNow();
+        }
         scheduleRender();
       }
     });
     const unsubVp = useViewportStore.subscribe((state, prev) => {
       if (state.activeTool !== lastToolId) {
+        lastDrawAnchorRef.current = null;
         try {
           toolRegistry.get(lastToolId).onDeactivate?.(buildToolContext());
         } catch {
-          // ignore unregistered
+          // ignore
         }
         lastToolId = state.activeTool;
         try {
@@ -276,15 +496,7 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
 
       if (state.workspaceMode !== prev.workspaceMode) {
         if (state.workspaceMode === "sheet") {
-          const doc = useDocumentStore.getState().doc;
-          const sheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
-          if (sheet) {
-            state.fitBounds(
-              [0, 0, sheet.widthMm, sheet.heightMm],
-              canvas.clientWidth,
-              canvas.clientHeight
-            );
-          }
+          fitSheetNow();
         } else {
           const snap = geometryStore.getSnapshot();
           if (snap.segmentCount > 0) {
@@ -293,7 +505,6 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
         }
       }
 
-      // Explicitly ignore fps, statusMessage, and segmentCount to prevent render loops
       if (
         state.cameraCenterXMm !== prev.cameraCenterXMm ||
         state.cameraCenterYMm !== prev.cameraCenterYMm ||
@@ -304,6 +515,7 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
         state.selectedEntityId !== prev.selectedEntityId ||
         state.highlightedNodeIds !== prev.highlightedNodeIds ||
         state.workspaceMode !== prev.workspaceMode ||
+        state.uiTheme !== prev.uiTheme ||
         state.measuredDistanceMm !== prev.measuredDistanceMm
       ) {
         scheduleRender();
@@ -335,6 +547,7 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
       );
       if (handled) {
         e.preventDefault();
+        lastDrawAnchorRef.current = null;
         setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
         scheduleRender();
       }
@@ -359,9 +572,13 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
     ro.observe(canvas);
 
     if (geometryStore.getSnapshot().segmentCount === 0) {
-      geometryStore.loadDemoFacilityFloorplan();
+      geometryStore.loadDemoFacilityFloorplan(useDocumentStore.getState().doc.activeViewId);
     } else {
       syncGeometry();
+    }
+
+    if (useViewportStore.getState().workspaceMode === "sheet") {
+      fitSheetNow();
     }
 
     return () => {
@@ -383,7 +600,7 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
     };
   }, []);
 
-  const screenToWorldMm = (clientX: number, clientY: number) => {
+  const screenToCameraMm = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
     const vp = useViewportStore.getState();
@@ -397,9 +614,50 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
     };
   };
 
+  const applyGridAndOrtho = (
+    pt: { x: number; y: number },
+    shiftKey: boolean,
+    isSheetSpace: boolean
+  ): { x: number; y: number } => {
+    const vp = useViewportStore.getState();
+    let x = pt.x;
+    let y = pt.y;
+    if (vp.gridSnapEnabled) {
+      const step = isSheetSpace ? vp.gridSpacingMm : vp.gridSpacingMm * 100;
+      x = Math.round(x / step) * step;
+      y = Math.round(y / step) * step;
+    }
+    if ((vp.orthoEnabled || shiftKey) && lastDrawAnchorRef.current) {
+      const a = lastDrawAnchorRef.current;
+      if (Math.abs(x - a.x) >= Math.abs(y - a.y)) y = a.y;
+      else x = a.x;
+    }
+    return { x, y };
+  };
+
+  const screenToModelMm = (clientX: number, clientY: number) => {
+    const camPt = screenToCameraMm(clientX, clientY);
+    const vp = useViewportStore.getState();
+    if (vp.workspaceMode !== "sheet") {
+      return { ...camPt, sheetX: camPt.x, sheetY: camPt.y, effScale: 1 };
+    }
+    const ctx = getActiveSheetContext(geometryStore.getSnapshot().bbox2d);
+    if (!ctx) return { ...camPt, sheetX: camPt.x, sheetY: camPt.y, effScale: 1 };
+    const s = Math.max(ctx.vt.scale, 1e-6);
+    return {
+      x: (camPt.x - ctx.vt.originMm.x) / s,
+      y: (camPt.y - ctx.vt.originMm.y) / s,
+      sheetX: camPt.x,
+      sheetY: camPt.y,
+      localX: camPt.localX,
+      localY: camPt.localY,
+      effScale: s,
+    };
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const vp = useViewportStore.getState();
-    const pt = screenToWorldMm(e.clientX, e.clientY);
+    const pt = screenToModelMm(e.clientX, e.clientY);
 
     if (e.button === 1 || (e.button === 0 && vp.activeTool === "pan")) {
       panDragRef.current = {
@@ -413,11 +671,41 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
       return;
     }
 
-    const snapped = vp.snapEnabled && vp.activeSnap ? vp.activeSnap.pointMm : { x: pt.x, y: pt.y };
+    // In Sheet mode with Select tool, clicking inside another view frame activates that view
+    if (e.button === 0 && vp.activeTool === "select" && vp.workspaceMode === "sheet") {
+      const docStore = useDocumentStore.getState();
+      const sheet = docStore.doc.sheets.find((s) => s.id === docStore.doc.activeSheetId) ?? docStore.doc.sheets[0];
+      const activeView = docStore.doc.views.find((v) => v.id === docStore.doc.activeViewId) ?? docStore.doc.views[0];
+      if (sheet) {
+        const layout = computeSheetLayout(sheet, docStore.doc, activeView);
+        const sheetViews = docStore.doc.views.filter((v) => v.sheetId === sheet.id && !v.suppressed);
+        const rects = computeViewSheetRects(layout, sheetViews);
+        for (const sv of sheetViews) {
+          const r = rects.get(sv.id);
+          if (r && pt.sheetX >= r.x && pt.sheetX <= r.x + r.width && pt.sheetY >= r.y && pt.sheetY <= r.y + r.height) {
+            if (sv.id !== docStore.doc.activeViewId) {
+              docStore.setActiveView(sv.id);
+              geometryStore.setActiveViewId(sv.id);
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
+    const snapped =
+      !isSheetSpace && vp.snapEnabled && vp.activeSnap
+        ? vp.activeSnap.pointMm
+        : applyGridAndOrtho(rawTarget, e.shiftKey, isSheetSpace);
+
+    lastDrawAnchorRef.current = { x: snapped.x, y: snapped.y };
     const tool = toolRegistry.get(vp.activeTool);
     tool.onPointerDown?.(
       {
         worldMm: snapped,
+        sheetMm: { x: pt.sheetX, y: pt.sheetY },
         screenX: pt.localX,
         screenY: pt.localY,
         button: e.button,
@@ -439,14 +727,14 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
 
     const vp = useViewportStore.getState();
     const doc = useDocumentStore.getState().doc;
-    const pt = screenToWorldMm(ev.clientX, ev.clientY);
+    const pt = screenToModelMm(ev.clientX, ev.clientY);
     const enabled = new Set<number>(
       Object.values(doc.layers)
         .filter((l) => l.visible && !l.frozen)
         .map((l) => l.id)
     );
     const hiddenEntityIds = new Set<number>(expandHiddenNodes(doc.xcafNodes, doc.hiddenNodeIds));
-    const tolMm = 12 / Math.max(vp.pxPerMm, 1e-6);
+    const tolMm = 12 / Math.max(vp.pxPerMm * pt.effScale, 1e-6);
     const snap = vp.snapEnabled
       ? spatialIndex.findSnap({ x: pt.x, y: pt.y }, tolMm, enabled, {
           hiddenEntityIds,
@@ -454,12 +742,18 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
           sketchEntities: doc.sketchEntities,
         })
       : null;
-    vp.setCursorMm(snap ? snap.pointMm : { x: pt.x, y: pt.y }, snap);
+
+    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
+    const effectivePt =
+      !isSheetSpace && snap ? snap.pointMm : applyGridAndOrtho(rawTarget, ev.shiftKey, isSheetSpace);
+    vp.setCursorMm(effectivePt, snap);
 
     const tool = toolRegistry.get(vp.activeTool);
     tool.onPointerMove?.(
       {
-        worldMm: snap ? snap.pointMm : { x: pt.x, y: pt.y },
+        worldMm: effectivePt,
+        sheetMm: { x: pt.sheetX, y: pt.sheetY },
         screenX: pt.localX,
         screenY: pt.localY,
         button: ev.button,
@@ -512,7 +806,7 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
     e.preventDefault();
     const vp = useViewportStore.getState();
-    const before = screenToWorldMm(e.clientX, e.clientY);
+    const before = screenToCameraMm(e.clientX, e.clientY);
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
     const nextPxPerMm = Math.max(1e-5, Math.min(200, vp.pxPerMm * factor));
     const canvas = canvasRef.current!;
@@ -538,7 +832,9 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
         heightPx={viewportSize.height}
         previewAnnotations={previewAnnotations}
         modelBbox2d={modelBbox2d}
+        onDoubleClickTitleBlock={onOpenTitleBlockModal}
       />
+      {hud}
       {activeProjectionJobId !== null && (
         <div className="progress-overlay">
           <div className="progress-bar-track">

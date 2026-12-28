@@ -13,6 +13,7 @@ import {
   pingEngine,
   projectViewAndReadBuffer,
   readEd2dBinary,
+  readShadeBinary,
   saveEdrawProject,
   saveEdrawProjectDialog,
   saveVectorExportDialog,
@@ -22,15 +23,14 @@ import {
   type LaunchPayload,
   type SectionProjectionKind,
 } from "@/bridge/tauriBridge";
-import { AssemblyTreePanel } from "@/components/AssemblyTreePanel";
-import { BomTablePanel } from "@/components/BomTablePanel";
 import { CadViewport } from "@/components/CadViewport";
 import { DerivedViewDialog } from "@/components/DerivedViewDialog";
-import { LayerManagerPanel } from "@/components/LayerManagerPanel";
+import { ModelBrowser } from "@/components/ModelBrowser";
 import { PropertyInspector } from "@/components/PropertyInspector";
+import { RibbonBar } from "@/components/RibbonBar";
 import { SheetBar } from "@/components/SheetBar";
-import { TitleBlockEditorModal } from "@/components/TitleBlockEditorModal";
-import { Toolbar } from "@/components/Toolbar";
+import { TitleBlockDesignerModal } from "@/components/TitleBlockDesignerModal";
+import { ViewportHud } from "@/components/ViewportHud";
 import { generateAutoLayersFromXcaf } from "@/engine/autoLayering";
 import { buildExportOverlayPayload } from "@/engine/exportPayloadBuilder";
 import { geometryStore } from "@/engine/geometryStore";
@@ -38,7 +38,8 @@ import {
   buildEdrawSavePayload,
   deriveDefaultProjectFilename,
 } from "@/engine/projectSerializer";
-import { getViewPresetMatrix } from "@/engine/viewPresets";
+import { decodeShadeBuffer } from "@/engine/shadeDecoder";
+import { computeProjectedViewSpec, getViewPresetMatrix } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import type {
@@ -49,8 +50,6 @@ import type {
   XcafTreeNode,
 } from "@/types/cad";
 import type { ToolId } from "@/types/tools";
-
-type LeftTab = "assembly" | "layers" | "bom";
 
 function waitNextFrame(): Promise<void> {
   return new Promise((resolve) => requestAnimationFrame(() => resolve()));
@@ -113,21 +112,48 @@ const SHORTCUT_TO_TOOL: Record<string, ToolId> = {
   p: "sketch_polyline",
   r: "sketch_rect",
   c: "sketch_circle",
+  u: "sketch_arc",
   k: "sketch_hatch",
   d: "dimension_linear",
   o: "dimension_ordinate",
   a: "dimension_angular",
+  g: "gdt_fcf",
+  f: "surface_finish",
+  w: "weld_symbol",
   b: "balloon",
   x: "section_view",
   t: "detail_view",
   j: "break_view",
 };
 
+type TitleBlockTab = "design" | "import" | "page";
+
 export function App() {
-  const [leftTab, setLeftTab] = useState<LeftTab>("assembly");
+  const uiTheme = useViewportStore((s) => s.uiTheme);
+  const leftBrowserOpen = useViewportStore((s) => s.leftBrowserOpen);
+  const rightInspectorOpen = useViewportStore((s) => s.rightInspectorOpen);
+
   const [isBusy, setIsBusy] = useState(false);
   const [titleBlockOpen, setTitleBlockOpen] = useState(false);
+  const [tbInitialTab, setTbInitialTab] = useState<TitleBlockTab>("design");
   const [derivedDialogOpen, setDerivedDialogOpen] = useState(false);
+
+  const openTbDesigner = useCallback((initialTab: TitleBlockTab = "design") => {
+    setTbInitialTab(initialTab);
+    setTitleBlockOpen(true);
+  }, []);
+
+  const loadCompanionShade = useCallback(async (ed2dPath: string, viewId: number) => {
+    try {
+      const shadeBuf = await readShadeBinary(ed2dPath);
+      if (shadeBuf && shadeBuf.byteLength >= 32) {
+        const mesh = decodeShadeBuffer(shadeBuf);
+        geometryStore.setViewShadedMesh(viewId, mesh);
+      }
+    } catch {
+      // Shaded companion is optional when older caches exist
+    }
+  }, []);
 
   const projectViewById = useCallback(
     async (viewId: number, overrides?: { cachePath?: string; sourcePath?: string | null }) => {
@@ -202,7 +228,8 @@ export function App() {
           ed2dPath: meta.ed2dPath,
           cutLoops,
         });
-        const snap = geometryStore.loadFromEd2dBuffer(buffer);
+        const snap = geometryStore.loadFromEd2dBuffer(buffer, view.id);
+        await loadCompanionShade(meta.ed2dPath, view.id);
         vp.setStatusMessage(
           `${view.name} [${view.projectionTier}] -> ${snap.segmentCount.toLocaleString()} segs (${(elapsedMs / 1000).toFixed(2)}s)`
         );
@@ -214,7 +241,7 @@ export function App() {
         useViewportStore.getState().setProjectionJob(null);
       }
     },
-    []
+    [loadCompanionShade]
   );
 
   const openEdrawFromPath = useCallback(
@@ -359,12 +386,18 @@ export function App() {
     setIsBusy(true);
     try {
       const mode = useViewportStore.getState().workspaceMode;
-      const snap = geometryStore.getSnapshot();
+      const snap = geometryStore.getViewSnapshot(activeView.id) ?? geometryStore.getSnapshot();
+      const allSnaps = geometryStore.getAllViewSnapshots();
+      const viewBboxes = new Map<number, [number, number, number, number]>();
+      for (const [vid, vs] of allSnaps.entries()) {
+        if (vs.segmentCount > 0) viewBboxes.set(vid, vs.bbox2d);
+      }
       const overlay = buildExportOverlayPayload(doc, {
         mode,
         activeSheetId: doc.activeSheetId,
         activeViewId: activeView.id,
         modelBbox2d: snap.bbox2d,
+        viewBboxes,
       });
       await exportVectorFile(activeView.ed2dPath, format, outPath, JSON.stringify(overlay));
       useViewportStore
@@ -382,10 +415,18 @@ export function App() {
   const handleOpenModel = useCallback(async () => {
     if (isBusy) return;
     if (!isTauriRuntime()) {
-      geometryStore.loadDemoFacilityFloorplan();
+      const doc = useDocumentStore.getState().doc;
+      const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
+      if (activeView) {
+        geometryStore.loadDemoProjectionForOrientation(
+          activeView.id,
+          activeView.orientation ?? "top",
+          activeView.viewMatrix
+        );
+      }
       useViewportStore
         .getState()
-        .setStatusMessage("Loaded built-in 48m x 24m Facility Demo (WebGL2 preview)");
+        .setStatusMessage("Loaded built-in 48m × 24m × 9m 3D Facility Demo (WebGL2 preview)");
       return;
     }
     const selected = await openModelDialog();
@@ -422,6 +463,8 @@ export function App() {
         } finally {
           setIsBusy(false);
         }
+      } else {
+        geometryStore.loadDemoProjectionForOrientation(viewId, orientation, matrix);
       }
     },
     [projectViewById]
@@ -475,7 +518,8 @@ export function App() {
       if (view?.ed2dPath) {
         try {
           const buf = await readEd2dBinary(view.ed2dPath);
-          const snap = geometryStore.loadFromEd2dBuffer(buf);
+          const snap = geometryStore.loadFromEd2dBuffer(buf, viewId);
+          await loadCompanionShade(view.ed2dPath, viewId);
           useViewportStore
             .getState()
             .setStatusMessage(
@@ -495,7 +539,7 @@ export function App() {
         }
       }
     },
-    [projectViewById]
+    [loadCompanionShade, projectViewById]
   );
 
   const handleCreateDerivedView = useCallback(
@@ -504,15 +548,185 @@ export function App() {
       if (isTauriRuntime() && useDocumentStore.getState().doc.cachePath) {
         void projectViewById(id);
       } else {
-        useViewportStore.getState().setStatusMessage(`Created derived view: ${view.name}`);
+        geometryStore.loadDemoProjectionForOrientation(
+          id,
+          view.orientation ?? "top",
+          view.viewMatrix
+        );
+        useViewportStore.getState().setStatusMessage(`Created view: ${view.name}`);
       }
     },
     [projectViewById]
   );
 
+  const handleCreateThreeViewLayout = useCallback(async () => {
+    const docStore = useDocumentStore.getState();
+    const doc = docStore.doc;
+    const sheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
+    if (!sheet) return;
+    const standard = doc.projectionStandard ?? "third_angle";
+
+    const mL = sheet.titleBlock.marginLeftMm ?? 20;
+    const mR = sheet.titleBlock.marginRightMm ?? 10;
+    const mT = sheet.titleBlock.marginTopMm ?? 10;
+    const mB = sheet.titleBlock.marginBottomMm ?? 10;
+    const tbH = sheet.titleBlock.heightMm ?? 52;
+    const areaX = mL + 10;
+    const areaY = mB + tbH + 10;
+    const areaW = Math.max(120, sheet.widthMm - mL - mR - 20);
+    const areaH = Math.max(100, sheet.heightMm - mT - mB - tbH - 20);
+
+    const gap = 14;
+    const colW = (areaW - gap) * 0.56;
+    const sideW = areaW - gap - colW;
+    const rowH = (areaH - gap) * 0.52;
+    const botH = areaH - gap - rowH;
+
+    // Pick a clean architectural/facility scale matching sheet dimensions
+    const scale = sheet.widthMm >= 700 ? 1 / 200 : sheet.widthMm >= 400 ? 1 / 250 : 1 / 500;
+    const frontMatrix = getViewPresetMatrix("front");
+    const zCutBase = {
+      enabled: false,
+      zMinMm: 1000,
+      zMaxMm: 2500,
+      cutFillHatchPattern: "ANSI31" as const,
+      cutFillRgba: 0xff94a3b8,
+    };
+
+    const isThird = standard === "third_angle";
+    const frontRect = isThird
+      ? { x: areaX, y: areaY, width: colW, height: botH }
+      : { x: areaX + sideW + gap, y: areaY + botH + gap, width: colW, height: rowH };
+    const topRect = isThird
+      ? { x: areaX, y: areaY + botH + gap, width: colW, height: rowH }
+      : { x: areaX + sideW + gap, y: areaY, width: colW, height: botH };
+    const sideRect = isThird
+      ? { x: areaX + colW + gap, y: areaY, width: sideW, height: botH }
+      : { x: areaX, y: areaY + botH + gap, width: sideW, height: rowH };
+    const isoRect = isThird
+      ? { x: areaX + colW + gap, y: areaY + botH + gap, width: sideW, height: rowH }
+      : { x: areaX, y: areaY, width: sideW, height: botH };
+
+    const frontId = docStore.addView({
+      sheetId: sheet.id,
+      name: "Front (Base)",
+      kind: "orthographic",
+      orientation: "front",
+      projectionTier: "FastPreview",
+      displayStyle: "wireframe_color",
+      alignmentLocked: false,
+      scale,
+      originMm: { x: 0, y: 0 },
+      viewportRectMm: frontRect,
+      viewMatrix: frontMatrix,
+      zCut: zCutBase,
+    });
+
+    const topDir = isThird ? "above" : "below";
+    const sideDir = isThird ? "right" : "left";
+    const topSpec = computeProjectedViewSpec(frontMatrix, topDir, standard);
+    const sideSpec = computeProjectedViewSpec(frontMatrix, sideDir, standard);
+    const isoSpec = computeProjectedViewSpec(frontMatrix, "iso_ne", standard);
+
+    const topId = docStore.addView({
+      sheetId: sheet.id,
+      parentViewId: frontId,
+      name: isThird ? "Top (Projected)" : "Top (1st Angle)",
+      kind: "orthographic",
+      orientation: topSpec.orientation,
+      projectionTier: "FastPreview",
+      displayStyle: "wireframe_color",
+      projectionDirection: topDir,
+      alignmentLocked: true,
+      scale,
+      originMm: { x: 0, y: 0 },
+      viewportRectMm: topRect,
+      viewMatrix: topSpec.matrix,
+      zCut: zCutBase,
+    });
+
+    const sideId = docStore.addView({
+      sheetId: sheet.id,
+      parentViewId: frontId,
+      name: isThird ? "Right (Projected)" : "Left (1st Angle)",
+      kind: "orthographic",
+      orientation: sideSpec.orientation,
+      projectionTier: "FastPreview",
+      displayStyle: "wireframe_bw",
+      projectionDirection: sideDir,
+      alignmentLocked: true,
+      scale,
+      originMm: { x: 0, y: 0 },
+      viewportRectMm: sideRect,
+      viewMatrix: sideSpec.matrix,
+      zCut: zCutBase,
+    });
+
+    const isoId = docStore.addView({
+      sheetId: sheet.id,
+      parentViewId: frontId,
+      name: "Isometric (Shaded)",
+      kind: "isometric",
+      orientation: isoSpec.orientation,
+      projectionTier: "FastPreview",
+      displayStyle: "shaded_color",
+      projectionDirection: "iso_ne",
+      alignmentLocked: false,
+      scale,
+      originMm: { x: 0, y: 0 },
+      viewportRectMm: isoRect,
+      viewMatrix: isoSpec.matrix,
+      zCut: zCutBase,
+    });
+
+    // Replace initial lone unplaced view on same sheet so layout stays clean
+    const created = new Set([frontId, topId, sideId, isoId]);
+    for (const v of useDocumentStore.getState().doc.views) {
+      if (v.sheetId === sheet.id && !created.has(v.id) && v.id === 1 && !v.viewportRectMm) {
+        docStore.deleteView(v.id);
+      }
+    }
+
+    docStore.setActiveView(frontId);
+    useViewportStore.getState().setWorkspaceMode("sheet");
+    const canvas = document.querySelector<HTMLCanvasElement>(".cad-canvas");
+    if (canvas) {
+      useViewportStore.getState().fitBounds([0, 0, sheet.widthMm, sheet.heightMm], canvas.clientWidth, canvas.clientHeight);
+    }
+
+    const targets = [
+      { id: frontId, orient: "front" as const, matrix: frontMatrix },
+      { id: topId, orient: topSpec.orientation, matrix: topSpec.matrix },
+      { id: sideId, orient: sideSpec.orientation, matrix: sideSpec.matrix },
+      { id: isoId, orient: isoSpec.orientation, matrix: isoSpec.matrix },
+    ];
+    if (isTauriRuntime() && useDocumentStore.getState().doc.cachePath) {
+      setIsBusy(true);
+      try {
+        for (const t of targets) {
+          await projectViewById(t.id);
+        }
+      } finally {
+        setIsBusy(false);
+      }
+    } else {
+      for (const t of targets) {
+        geometryStore.loadDemoProjectionForOrientation(t.id, t.orient, t.matrix);
+      }
+    }
+    useViewportStore
+      .getState()
+      .setStatusMessage(
+        `Generated 3-View + Shaded Iso (${isThird ? "3rd Angle" : "1st Angle"}) — drag views freely or unlock alignment`
+      );
+  }, [projectViewById]);
+
   useEffect(() => {
     let unlistenLaunch: (() => void) | undefined;
     let unlistenProgress: (() => void) | undefined;
+
+    // Launch into outlined Sheet workspace while keeping viewportStore initial state "model" for unit tests
+    useViewportStore.getState().setWorkspaceMode("sheet");
 
     void pingEngine().then((pong) => {
       useViewportStore
@@ -547,6 +761,73 @@ export function App() {
   }, [handleLaunchPayload]);
 
   useEffect(() => {
+    const deleteCurrentSelection = () => {
+      const vp = useViewportStore.getState();
+      const sel = vp.selection;
+      if (!sel) return;
+      const ds = useDocumentStore.getState();
+      switch (sel.kind) {
+        case "dimension":
+          ds.deleteDimension(String(sel.id));
+          break;
+        case "sketch":
+          ds.deleteSketchEntity(String(sel.id));
+          break;
+        case "hatch":
+          ds.deleteHatchRegion(String(sel.id));
+          break;
+        case "balloon":
+          ds.deleteBalloon(String(sel.id));
+          break;
+        case "gdt":
+          ds.deleteGdtFrame(String(sel.id));
+          break;
+        case "datum":
+          ds.deleteDatumTag(String(sel.id));
+          break;
+        case "surface_finish":
+          ds.deleteSurfaceFinish(String(sel.id));
+          break;
+        case "weld":
+          ds.deleteWeldSymbol(String(sel.id));
+          break;
+        case "revision_table":
+          ds.deleteRevisionTable(String(sel.id));
+          break;
+        case "hole_table":
+          ds.deleteHoleTable(String(sel.id));
+          break;
+        case "general_table":
+          ds.deleteGeneralTable(String(sel.id));
+          break;
+        case "projection_symbol":
+          ds.deleteProjectionSymbol(String(sel.id));
+          break;
+        case "text_note":
+          ds.deleteTextNote(String(sel.id));
+          break;
+        case "leader_note":
+          ds.deleteLeaderNote(String(sel.id));
+          break;
+        case "revision_cloud":
+          ds.deleteRevisionCloud(String(sel.id));
+          break;
+        case "center_mark":
+          ds.deleteCenterMark(String(sel.id));
+          break;
+        case "centerline":
+          ds.deleteCenterline(String(sel.id));
+          break;
+        case "view":
+          if (ds.doc.views.length > 1) ds.deleteView(Number(sel.id));
+          else return;
+          break;
+        default:
+          return;
+      }
+      vp.setSelection(null);
+    };
+
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -556,6 +837,22 @@ export function App() {
           target.tagName === "SELECT" ||
           target.isContentEditable)
       ) {
+        return;
+      }
+
+      if (e.key === "F8") {
+        e.preventDefault();
+        useViewportStore.getState().toggleOrtho();
+        return;
+      }
+      if (e.key === "F9") {
+        e.preventDefault();
+        useViewportStore.getState().toggleGridSnap();
+        return;
+      }
+      if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        deleteCurrentSelection();
         return;
       }
 
@@ -590,6 +887,13 @@ export function App() {
         if (lower === "d") useViewportStore.getState().setActiveTool("dimension_baseline");
         else if (lower === "r") useViewportStore.getState().setActiveTool("dimension_radial");
         else if (lower === "o") useViewportStore.getState().setActiveTool("dimension_diameter");
+        else if (lower === "a") useViewportStore.getState().setActiveTool("datum_tag");
+        else if (lower === "m") useViewportStore.getState().setActiveTool("modify_move");
+        else if (lower === "f") useViewportStore.getState().setActiveTool("modify_offset");
+        else if (lower === "i") useViewportStore.getState().setActiveTool("modify_mirror");
+        else if (lower === "p") useViewportStore.getState().setActiveTool("projected_view");
+        else if (lower === "t") useViewportStore.getState().setActiveTool("text_note");
+        else if (lower === "e") useViewportStore.getState().setActiveTool("modify_rotate");
         return;
       }
 
@@ -604,8 +908,8 @@ export function App() {
   }, [handleSaveEdraw]);
 
   return (
-    <div className="app-shell">
-      <Toolbar
+    <div className="app-shell" data-theme={uiTheme}>
+      <RibbonBar
         isBusy={isBusy}
         onOpenModel={() => void handleOpenModel()}
         onOpenEdraw={() => void handleOpenEdrawDialog()}
@@ -616,47 +920,44 @@ export function App() {
         onApplyZCut={(en, zMin, zMax) => void handleApplyZCut(en, zMin, zMax)}
         onCancelProjection={() => void handleCancelProjection()}
         onOpenDerivedViewDialog={() => setDerivedDialogOpen(true)}
+        onCreateThreeViewLayout={() => void handleCreateThreeViewLayout()}
+        onOpenTitleBlockDesigner={openTbDesigner}
         onSelectView={(id) => void handleSelectView(id)}
       />
       <main className="workspace">
-        <div className="left-rail">
-          <div className="left-tabs">
-            <button
-              className={`left-tab ${leftTab === "assembly" ? "active" : ""}`}
-              onClick={() => setLeftTab("assembly")}
-            >
-              Assembly
-            </button>
-            <button
-              className={`left-tab ${leftTab === "layers" ? "active" : ""}`}
-              onClick={() => setLeftTab("layers")}
-            >
-              Layers
-            </button>
-            <button
-              className={`left-tab ${leftTab === "bom" ? "active" : ""}`}
-              onClick={() => setLeftTab("bom")}
-            >
-              BOM
-            </button>
-          </div>
-          {leftTab === "assembly" && <AssemblyTreePanel />}
-          {leftTab === "layers" && <LayerManagerPanel />}
-          {leftTab === "bom" && <BomTablePanel />}
-        </div>
+        {leftBrowserOpen && (
+          <ModelBrowser
+            onSelectView={(id) => void handleSelectView(id)}
+            onOpenTitleBlockDesigner={openTbDesigner}
+            onOpenDerivedViewDialog={() => setDerivedDialogOpen(true)}
+          />
+        )}
         <div className="viewport-host">
           <CadViewport
             onCreateDerivedView={handleCreateDerivedView}
             onCancelProjection={() => void handleCancelProjection()}
+            onOpenTitleBlockModal={() => openTbDesigner("design")}
+            hud={
+              <ViewportHud
+                onChangeOrientation={(o) => void handleChangeOrientation(o)}
+                onOpenTitleBlockDesigner={() => openTbDesigner("design")}
+              />
+            }
           />
         </div>
-        <PropertyInspector
-          onChangeOrientation={(o) => void handleChangeOrientation(o)}
-          onChangeTier={(t) => void handleChangeTier(t)}
-        />
+        {rightInspectorOpen && (
+          <PropertyInspector
+            onChangeOrientation={(o) => void handleChangeOrientation(o)}
+            onChangeTier={(t) => void handleChangeTier(t)}
+          />
+        )}
       </main>
-      <SheetBar onOpenTitleBlockModal={() => setTitleBlockOpen(true)} />
-      <TitleBlockEditorModal open={titleBlockOpen} onClose={() => setTitleBlockOpen(false)} />
+      <SheetBar onOpenTitleBlockModal={() => openTbDesigner("design")} />
+      <TitleBlockDesignerModal
+        open={titleBlockOpen}
+        initialTab={tbInitialTab}
+        onClose={() => setTitleBlockOpen(false)}
+      />
       <DerivedViewDialog
         open={derivedDialogOpen}
         onClose={() => setDerivedDialogOpen(false)}

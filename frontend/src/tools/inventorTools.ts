@@ -1,0 +1,556 @@
+import { computeAuxiliaryViewMatrix, computeProjectedViewSpec } from "@/engine/viewPresets";
+import type { Point2DMm, ProjectionDirection } from "@/types/cad";
+import type {
+  ICadTool,
+  KeyEventInfo,
+  PointerEventMm,
+  ToolContext,
+  ToolOverlaySegment,
+  ToolPreviewAnnotation,
+} from "@/types/tools";
+
+let invSeq = 1;
+function makeInvId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${(invSeq++).toString(36)}`;
+}
+
+function classifyDirection(dx: number, dy: number): ProjectionDirection {
+  const angle = Math.atan2(dy, dx) * (180 / Math.PI);
+  if (angle >= -22.5 && angle < 22.5) return "right";
+  if (angle >= 22.5 && angle < 67.5) return "iso_ne";
+  if (angle >= 67.5 && angle < 112.5) return "above";
+  if (angle >= 112.5 && angle < 157.5) return "iso_nw";
+  if (angle >= 157.5 || angle < -157.5) return "left";
+  if (angle >= -157.5 && angle < -112.5) return "iso_sw";
+  if (angle >= -112.5 && angle < -67.5) return "below";
+  return "iso_se";
+}
+
+export class ProjectedViewTool implements ICadTool {
+  readonly id = "projected_view" as const;
+  readonly label = "Projected View";
+  readonly shortcut = "Shift+P";
+  private hoverSheetPt: Point2DMm | null = null;
+  private parentRect: { x: number; y: number; width: number; height: number } | null = null;
+  private lastStd: "third_angle" | "first_angle" = "third_angle";
+
+  onActivate(ctx: ToolContext): void {
+    this.hoverSheetPt = null;
+    this.parentRect = ctx.getActiveViewRectMm?.() ?? null;
+    this.lastStd = ctx.getProjectionStandard?.() ?? "third_angle";
+    ctx.setStatusMessage?.(
+      `Projected View (${this.lastStd === "third_angle" ? "3rd Angle" : "1st Angle"}): click side or diagonal around active view to place`
+    );
+  }
+
+  onPointerMove(ev: PointerEventMm, ctx: ToolContext): void {
+    this.parentRect = ctx.getActiveViewRectMm?.() ?? null;
+    this.lastStd = ctx.getProjectionStandard?.() ?? "third_angle";
+    this.hoverSheetPt = ev.sheetMm ?? ev.worldMm;
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    const views = ctx.getViews?.() ?? [];
+    const activeId = ctx.getActiveViewId?.() ?? 1;
+    const parent = views.find((v) => v.id === activeId) ?? views[0];
+    const pRect = ctx.getActiveViewRectMm?.() ?? parent?.viewportRectMm;
+    if (!parent || !pRect) {
+      ctx.setStatusMessage?.("Projected View: no active view on sheet");
+      return;
+    }
+
+    const pt = ev.sheetMm ?? ev.worldMm;
+    const pcx = pRect.x + pRect.width * 0.5;
+    const pcy = pRect.y + pRect.height * 0.5;
+    const dir = classifyDirection(pt.x - pcx, pt.y - pcy);
+    const std = ctx.getProjectionStandard?.() ?? "third_angle";
+    const spec = computeProjectedViewSpec(parent.viewMatrix, dir, std);
+
+    const w = Math.max(40, Math.min(pRect.width, 180));
+    const h = Math.max(40, Math.min(pRect.height, 130));
+    ctx.createDerivedView?.({
+      sheetId: ctx.getActiveSheetId?.() ?? parent.sheetId,
+      name: `${spec.label} (from ${parent.name})`,
+      label: spec.label.toUpperCase(),
+      kind: spec.kind,
+      orientation: spec.orientation,
+      projectionTier: parent.projectionTier,
+      displayStyle: parent.displayStyle ?? "wireframe_color",
+      scale: parent.scale,
+      originMm: { x: 0, y: 0 },
+      viewMatrix: spec.matrix,
+      zCut: { ...parent.zCut, enabled: false },
+      parentViewId: parent.id,
+      alignmentLocked: spec.alignmentLocked,
+      projectionDirection: dir,
+      showLabel: true,
+      showBorder: true,
+      viewportRectMm: {
+        x: Number((pt.x - w * 0.5).toFixed(2)),
+        y: Number((pt.y - h * 0.5).toFixed(2)),
+        width: w,
+        height: h,
+      },
+    });
+    ctx.setStatusMessage?.(
+      `Placed ${spec.label} view (${std === "third_angle" ? "3rd" : "1st"} angle${spec.alignmentLocked ? ", aligned" : ", free"})`
+    );
+    this.hoverSheetPt = null;
+    ctx.requestRender?.();
+  }
+
+  getPreviewAnnotations(): ToolPreviewAnnotation[] {
+    if (!this.hoverSheetPt || !this.parentRect) return [];
+    const pcx = this.parentRect.x + this.parentRect.width * 0.5;
+    const pcy = this.parentRect.y + this.parentRect.height * 0.5;
+    const dir = classifyDirection(this.hoverSheetPt.x - pcx, this.hoverSheetPt.y - pcy);
+    const labelMap: Record<ProjectionDirection, string> =
+      this.lastStd === "third_angle"
+        ? { above: "TOP", below: "BOTTOM", right: "RIGHT", left: "LEFT", iso_ne: "ISO NE", iso_nw: "ISO NW", iso_se: "ISO SE", iso_sw: "ISO SW" }
+        : { above: "BOTTOM", below: "TOP", right: "LEFT", left: "RIGHT", iso_ne: "ISO NE", iso_nw: "ISO NW", iso_se: "ISO SE", iso_sw: "ISO SW" };
+    const hw = Math.min(60, this.parentRect.width * 0.42);
+    const hh = Math.min(42, this.parentRect.height * 0.42);
+    const c = this.hoverSheetPt;
+    return [
+      {
+        kind: "polyline",
+        closed: true,
+        dashed: true,
+        rgba: 0xffd79606,
+        points: [
+          { x: c.x - hw, y: c.y - hh },
+          { x: c.x + hw, y: c.y - hh },
+          { x: c.x + hw, y: c.y + hh },
+          { x: c.x - hw, y: c.y + hh },
+        ],
+      },
+      {
+        kind: "text",
+        positionMm: { x: c.x, y: c.y },
+        text: `${labelMap[dir]} (${this.lastStd === "third_angle" ? "3rd" : "1st"})`,
+        fontSizeMm: 4,
+        rgba: 0xff0369a1,
+      },
+    ];
+  }
+}
+
+export class AuxiliaryViewTool implements ICadTool {
+  readonly id = "auxiliary_view" as const;
+  readonly label = "Auxiliary View";
+  readonly shortcut = "";
+  private p0: Point2DMm | null = null;
+  private cur: Point2DMm | null = null;
+
+  onActivate(ctx: ToolContext): void {
+    this.p0 = null;
+    this.cur = null;
+    ctx.setStatusMessage?.("Auxiliary View: click 2 points defining the reference edge angle");
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    if (!this.p0) {
+      this.p0 = { ...ev.worldMm };
+      this.cur = { ...ev.worldMm };
+      ctx.setStatusMessage?.("Auxiliary View: click second point on inclined edge");
+      return;
+    }
+    const views = ctx.getViews?.() ?? [];
+    const activeId = ctx.getActiveViewId?.() ?? 1;
+    const parent = views.find((v) => v.id === activeId) ?? views[0];
+    if (parent && Math.hypot(ev.worldMm.x - this.p0.x, ev.worldMm.y - this.p0.y) > 1e-3) {
+      const ang = Math.atan2(ev.worldMm.y - this.p0.y, ev.worldMm.x - this.p0.x);
+      const mat = computeAuxiliaryViewMatrix(parent.viewMatrix, ang);
+      const pRect = ctx.getActiveViewRectMm?.() ?? parent.viewportRectMm ?? { x: 40, y: 80, width: 160, height: 110 };
+      ctx.createDerivedView?.({
+        sheetId: ctx.getActiveSheetId?.() ?? parent.sheetId,
+        name: `Aux ${Math.round((ang * 180) / Math.PI)}°`,
+        kind: "auxiliary",
+        orientation: "custom",
+        projectionTier: parent.projectionTier,
+        displayStyle: parent.displayStyle ?? "wireframe_color",
+        scale: parent.scale,
+        originMm: { x: 0, y: 0 },
+        viewMatrix: mat,
+        zCut: { ...parent.zCut, enabled: false },
+        parentViewId: parent.id,
+        alignmentLocked: false,
+        showLabel: true,
+        showBorder: true,
+        viewportRectMm: {
+          x: pRect.x + pRect.width + 20,
+          y: pRect.y + 10,
+          width: Math.max(60, Math.min(160, pRect.width * 0.85)),
+          height: Math.max(50, Math.min(120, pRect.height * 0.85)),
+        },
+      });
+    }
+    this.p0 = null;
+    this.cur = null;
+    ctx.requestRender?.();
+  }
+
+  onPointerMove(ev: PointerEventMm): void {
+    if (this.p0) this.cur = { ...ev.worldMm };
+  }
+
+  getOverlaySegments(): ToolOverlaySegment[] {
+    if (!this.p0 || !this.cur) return [];
+    return [{ p0: this.p0, p1: this.cur, rgba: 0xffd79606, dashed: true }];
+  }
+}
+
+export class CenterMarkTool implements ICadTool {
+  readonly id = "center_mark" as const;
+  readonly label = "Center Mark";
+  readonly shortcut = "";
+
+  onActivate(ctx: ToolContext): void {
+    ctx.setStatusMessage?.("Center Mark: click a hole center or point to place crosshair mark");
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    ctx.addCenterMark?.({
+      id: makeInvId("cm"),
+      viewId: ctx.getActiveViewId?.() ?? 1,
+      sheetId: ctx.getActiveSheetId?.(),
+      layerId: ctx.getActiveLayerId?.() ?? 0,
+      centerMm: { ...ev.worldMm },
+      radiusMm: 800,
+    });
+    ctx.requestRender?.();
+  }
+}
+
+export class CenterlineTool implements ICadTool {
+  readonly id = "centerline" as const;
+  readonly label = "Centerline";
+  readonly shortcut = "";
+  private p0: Point2DMm | null = null;
+  private cur: Point2DMm | null = null;
+
+  onActivate(ctx: ToolContext): void {
+    this.p0 = null;
+    this.cur = null;
+    ctx.setStatusMessage?.("Centerline: click start point, then end point");
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    if (!this.p0) {
+      this.p0 = { ...ev.worldMm };
+      this.cur = { ...ev.worldMm };
+      return;
+    }
+    ctx.addCenterline?.({
+      id: makeInvId("cl"),
+      viewId: ctx.getActiveViewId?.() ?? 1,
+      sheetId: ctx.getActiveSheetId?.(),
+      layerId: ctx.getActiveLayerId?.() ?? 0,
+      p0: this.p0,
+      p1: { ...ev.worldMm },
+    });
+    this.p0 = null;
+    this.cur = null;
+    ctx.requestRender?.();
+  }
+
+  onPointerMove(ev: PointerEventMm): void {
+    if (this.p0) this.cur = { ...ev.worldMm };
+  }
+
+  getOverlaySegments(): ToolOverlaySegment[] {
+    if (!this.p0 || !this.cur) return [];
+    return [{ p0: this.p0, p1: this.cur, rgba: 0xffd79606, dashed: true }];
+  }
+}
+
+export class TextNoteTool implements ICadTool {
+  readonly id = "text_note" as const;
+  readonly label = "Text Note";
+  readonly shortcut = "Shift+T";
+
+  onActivate(ctx: ToolContext): void {
+    ctx.setStatusMessage?.("Text Note: click on sheet to place annotation note");
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    const pos = ev.sheetMm ?? ev.worldMm;
+    ctx.addTextNote?.({
+      id: makeInvId("note"),
+      sheetId: ctx.getActiveSheetId?.() ?? "sheet-1",
+      layerId: ctx.getActiveLayerId?.() ?? 0,
+      positionMm: { ...pos },
+      text: "NOTE: Edit in Properties",
+      fontSizeMm: 4.0,
+      align: "left",
+      boxed: false,
+    });
+    ctx.setStatusMessage?.("Placed text note — select it to edit text or drag to move");
+    ctx.requestRender?.();
+  }
+}
+
+export class LeaderNoteTool implements ICadTool {
+  readonly id = "leader_note" as const;
+  readonly label = "Leader Note";
+  readonly shortcut = "";
+  private arrowTip: Point2DMm | null = null;
+  private cur: Point2DMm | null = null;
+
+  onActivate(ctx: ToolContext): void {
+    this.arrowTip = null;
+    this.cur = null;
+    ctx.setStatusMessage?.("Leader Note: click arrow tip, then click text location");
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    const pt = ev.sheetMm ?? ev.worldMm;
+    if (!this.arrowTip) {
+      this.arrowTip = { ...pt };
+      this.cur = { ...pt };
+      ctx.setStatusMessage?.("Leader Note: click elbow/text location");
+      return;
+    }
+    ctx.addLeaderNote?.({
+      id: makeInvId("ldr"),
+      sheetId: ctx.getActiveSheetId?.() ?? "sheet-1",
+      layerId: ctx.getActiveLayerId?.() ?? 0,
+      arrowTipMm: this.arrowTip,
+      elbowMm: { ...pt },
+      text: "CALLOUT",
+      fontSizeMm: 3.5,
+    });
+    this.arrowTip = null;
+    this.cur = null;
+    ctx.requestRender?.();
+  }
+
+  onPointerMove(ev: PointerEventMm): void {
+    if (this.arrowTip) this.cur = ev.sheetMm ?? ev.worldMm;
+  }
+
+  getOverlaySegments(): ToolOverlaySegment[] {
+    if (!this.arrowTip || !this.cur) return [];
+    return [{ p0: this.arrowTip, p1: this.cur, rgba: 0xffd79606 }];
+  }
+}
+
+export class RevisionCloudTool implements ICadTool {
+  readonly id = "revision_cloud" as const;
+  readonly label = "Revision Cloud";
+  readonly shortcut = "";
+  private p0: Point2DMm | null = null;
+  private cur: Point2DMm | null = null;
+
+  onActivate(ctx: ToolContext): void {
+    this.p0 = null;
+    this.cur = null;
+    ctx.setStatusMessage?.("Revision Cloud: click first corner, then opposite corner");
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    const pt = ev.sheetMm ?? ev.worldMm;
+    if (!this.p0) {
+      this.p0 = { ...pt };
+      this.cur = { ...pt };
+      return;
+    }
+    ctx.addRevisionCloud?.({
+      id: makeInvId("revcloud"),
+      sheetId: ctx.getActiveSheetId?.() ?? "sheet-1",
+      layerId: ctx.getActiveLayerId?.() ?? 0,
+      p0: this.p0,
+      p1: { ...pt },
+      arcRadiusMm: 7,
+      label: "REV",
+    });
+    this.p0 = null;
+    this.cur = null;
+    ctx.requestRender?.();
+  }
+
+  onPointerMove(ev: PointerEventMm): void {
+    if (this.p0) this.cur = ev.sheetMm ?? ev.worldMm;
+  }
+
+  getOverlaySegments(): ToolOverlaySegment[] {
+    if (!this.p0 || !this.cur) return [];
+    const { x: x0, y: y0 } = this.p0;
+    const { x: x1, y: y1 } = this.cur;
+    return [
+      { p0: { x: x0, y: y0 }, p1: { x: x1, y: y0 }, rgba: 0xff2626dc, dashed: true },
+      { p0: { x: x1, y: y0 }, p1: { x: x1, y: y1 }, rgba: 0xff2626dc, dashed: true },
+      { p0: { x: x1, y: y1 }, p1: { x: x0, y: y1 }, rgba: 0xff2626dc, dashed: true },
+      { p0: { x: x0, y: y1 }, p1: { x: x0, y: y0 }, rgba: 0xff2626dc, dashed: true },
+    ];
+  }
+}
+
+export class ChainDimensionTool implements ICadTool {
+  readonly id = "dimension_chain" as const;
+  readonly label = "Chain Dimension";
+  readonly shortcut = "";
+  private prevAnchor: Point2DMm | null = null;
+  private cur: Point2DMm | null = null;
+
+  onActivate(ctx: ToolContext): void {
+    this.prevAnchor = null;
+    this.cur = null;
+    ctx.setStatusMessage?.("Chain Dimension: click first point, then click consecutive points (Esc to end)");
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    if (!this.prevAnchor) {
+      this.prevAnchor = { ...ev.worldMm };
+      this.cur = { ...ev.worldMm };
+      return;
+    }
+    const p0 = this.prevAnchor;
+    const p1 = { ...ev.worldMm };
+    const dist = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+    if (dist > 1e-3) {
+      const mx = (p0.x + p1.x) * 0.5;
+      const my = (p0.y + p1.y) * 0.5;
+      const off = 12 / Math.max(ctx.getPxPerMm?.() ?? 0.02, 1e-5);
+      ctx.addDimension?.({
+        id: makeInvId("dim-chain"),
+        viewId: ctx.getActiveViewId?.() ?? 1,
+        layerId: ctx.getActiveLayerId?.() ?? 0,
+        kind: "chain",
+        anchorsMm: [p0, p1],
+        textPositionMm: { x: mx, y: my + off * 0.2 },
+        measuredValueMm: dist,
+        precision: 1,
+      });
+      this.prevAnchor = p1;
+      ctx.requestRender?.();
+    }
+  }
+
+  onPointerMove(ev: PointerEventMm): void {
+    if (this.prevAnchor) this.cur = { ...ev.worldMm };
+  }
+
+  onKeyDown(ev: KeyEventInfo): boolean {
+    if (ev.key === "Escape" && this.prevAnchor) {
+      this.prevAnchor = null;
+      this.cur = null;
+      return true;
+    }
+    return false;
+  }
+
+  getOverlaySegments(): ToolOverlaySegment[] {
+    if (!this.prevAnchor || !this.cur) return [];
+    return [{ p0: this.prevAnchor, p1: this.cur, rgba: 0xff22c55e, dashed: true }];
+  }
+}
+
+export class HoleCalloutTool implements ICadTool {
+  readonly id = "hole_callout" as const;
+  readonly label = "Hole Callout";
+  readonly shortcut = "";
+  private center: Point2DMm | null = null;
+  private cur: Point2DMm | null = null;
+
+  onActivate(ctx: ToolContext): void {
+    this.center = null;
+    this.cur = null;
+    ctx.setStatusMessage?.("Hole Callout: click hole center/edge, then click callout text position");
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    if (!this.center) {
+      this.center = { ...ev.worldMm };
+      this.cur = { ...ev.worldMm };
+      ctx.setStatusMessage?.("Hole Callout: click callout label position");
+      return;
+    }
+    ctx.addDimension?.({
+      id: makeInvId("hole"),
+      viewId: ctx.getActiveViewId?.() ?? 1,
+      layerId: ctx.getActiveLayerId?.() ?? 0,
+      kind: "hole_callout",
+      anchorsMm: [this.center, { ...ev.worldMm }],
+      textPositionMm: { ...ev.worldMm },
+      measuredValueMm: 20,
+      overrideText: "Ø20 THRU",
+      precision: 1,
+    });
+    this.center = null;
+    this.cur = null;
+    ctx.requestRender?.();
+  }
+
+  onPointerMove(ev: PointerEventMm): void {
+    if (this.center) this.cur = { ...ev.worldMm };
+  }
+
+  getOverlaySegments(): ToolOverlaySegment[] {
+    if (!this.center || !this.cur) return [];
+    return [{ p0: this.center, p1: this.cur, rgba: 0xff0ea5e9 }];
+  }
+}
+
+export class SketchSplineTool implements ICadTool {
+  readonly id = "sketch_spline" as const;
+  readonly label = "Spline";
+  readonly shortcut = "";
+  private pts: Point2DMm[] = [];
+  private cur: Point2DMm | null = null;
+
+  onActivate(ctx: ToolContext): void {
+    this.pts = [];
+    this.cur = null;
+    ctx.setStatusMessage?.("Spline: click control points, press Enter to finish (Esc to cancel)");
+  }
+
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button !== 0) return;
+    this.pts.push({ ...ev.worldMm });
+    this.cur = { ...ev.worldMm };
+    ctx.requestRender?.();
+  }
+
+  onPointerMove(ev: PointerEventMm): void {
+    if (this.pts.length > 0) this.cur = { ...ev.worldMm };
+  }
+
+  onKeyDown(ev: KeyEventInfo, ctx: ToolContext): boolean {
+    if (ev.key === "Enter" && this.pts.length >= 2) {
+      ctx.addSketchEntity?.({
+        kind: "spline",
+        id: makeInvId("spl"),
+        layerId: ctx.getActiveLayerId?.() ?? 0,
+        viewId: ctx.getActiveViewId?.() ?? 1,
+        controlPoints: [...this.pts],
+        degree: Math.min(3, this.pts.length - 1),
+      });
+      this.pts = [];
+      this.cur = null;
+      ctx.requestRender?.();
+      return true;
+    }
+    if (ev.key === "Escape" && this.pts.length > 0) {
+      this.pts = [];
+      this.cur = null;
+      return true;
+    }
+    return false;
+  }
+
+  getPreviewAnnotations(): ToolPreviewAnnotation[] {
+    if (this.pts.length === 0) return [];
+    const all = this.cur ? [...this.pts, this.cur] : this.pts;
+    return [{ kind: "polyline", points: all, rgba: 0xffd79606, dashed: true }];
+  }
+}

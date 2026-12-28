@@ -109,7 +109,27 @@ export function fitCircleFrom3Points(
   return { center: { x: ux, y: uy }, radiusMm };
 }
 
-export function formatDimensionLabel(dim: DimensionEntity): string {
+export function formatDimensionValue(
+  mm: number,
+  units: import("@/types/cad").DisplayUnits = "mm",
+  precision = 1
+): string {
+  switch (units) {
+    case "cm":
+      return `${(mm / 10).toFixed(precision)} cm`;
+    case "m":
+      return `${(mm / 1000).toFixed(Math.max(precision, 2))} m`;
+    case "in":
+      return `${(mm / 25.4).toFixed(Math.max(precision, 2))} in`;
+    default:
+      return mm.toFixed(precision);
+  }
+}
+
+export function formatDimensionLabel(
+  dim: DimensionEntity,
+  units: import("@/types/cad").DisplayUnits = "mm"
+): string {
   if (dim.overrideText && dim.overrideText.trim().length > 0) {
     return dim.overrideText;
   }
@@ -123,12 +143,12 @@ export function formatDimensionLabel(dim: DimensionEntity): string {
     core = `${prefix}${deg.toFixed(precision)}°${suffix}`;
   } else if (dim.kind === "radial") {
     const r = dim.radiusMm ?? dim.measuredValueMm;
-    core = `${prefix || "R"}${r.toFixed(precision)}${suffix}`;
+    core = `${prefix || "R"}${formatDimensionValue(r, units, precision)}${suffix}`;
   } else if (dim.kind === "diameter") {
-    const d = (dim.radiusMm !== undefined ? dim.radiusMm * 2 : dim.measuredValueMm);
-    core = `${prefix || "Ø"}${d.toFixed(precision)}${suffix}`;
+    const d = dim.radiusMm !== undefined ? dim.radiusMm * 2 : dim.measuredValueMm;
+    core = `${prefix || "Ø"}${formatDimensionValue(d, units, precision)}${suffix}`;
   } else {
-    core = `${prefix}${dim.measuredValueMm.toFixed(precision)}${suffix}`;
+    core = `${prefix}${formatDimensionValue(dim.measuredValueMm, units, precision)}${suffix}`;
   }
 
   if (dim.toleranceUpperMm !== undefined || dim.toleranceLowerMm !== undefined) {

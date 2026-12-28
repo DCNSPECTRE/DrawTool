@@ -60,4 +60,9 @@ void dedupAndWriteEd2d(uint32_t view_id,
                        ProjectionResult& result,
                        double elapsed_ms);
 
+void writeShadedMeshCompanion(const ProjectionOptions& options,
+                              const std::unordered_set<uint32_t>& hidden_set,
+                              const std::filesystem::path& output_ed2d_path,
+                              const std::atomic<bool>& cancel_flag);
+
 }  // namespace drawtool::detail

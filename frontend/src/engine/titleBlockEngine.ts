@@ -1,0 +1,965 @@
+import type {
+  TitleBlockField,
+  TitleBlockLine,
+  TitleBlockRect,
+  TitleBlockTemplate,
+} from "@/types/cad";
+
+export const TITLE_BLOCK_LIBRARY_STORAGE_KEY = "drawtool.titleBlockLibrary.v1";
+
+function cloneTemplate(t: TitleBlockTemplate): TitleBlockTemplate {
+  return {
+    ...t,
+    vectorLogoPaths: [...t.vectorLogoPaths],
+    fields: t.fields.map((f) => ({ ...f })),
+    lines: t.lines?.map((l) => ({ ...l })),
+    rects: t.rects?.map((r) => ({ ...r })),
+    logoBox: t.logoBox ? { ...t.logoBox } : undefined,
+    logoViewBox: t.logoViewBox ? [...t.logoViewBox] as [number, number, number, number] : undefined,
+  };
+}
+
+export function createIso7200TitleBlock(): TitleBlockTemplate {
+  return {
+    id: "iso-7200-standard",
+    name: "ISO 7200 Standard (180×52)",
+    borderZoneGrid: true,
+    zoneColumns: 8,
+    zoneRows: 6,
+    widthMm: 180,
+    heightMm: 52,
+    marginLeftMm: 20,
+    marginRightMm: 10,
+    marginTopMm: 10,
+    marginBottomMm: 10,
+    showCenterMarks: true,
+    showCropMarks: true,
+    outerBorderLineweightMm: 0.7,
+    sourceFormat: "builtin",
+    logoBox: { xMm: 2, yMm: 35, widthMm: 36, heightMm: 15 },
+    vectorLogoPaths: [],
+    rects: [
+      { xMm: 0, yMm: 0, widthMm: 180, heightMm: 52, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+      { xMm: 0, yMm: 33, widthMm: 180, heightMm: 19, fillRgba: 0xfff8fafc, strokeRgba: 0xff0f172a, lineweightMm: 0.35 },
+    ],
+    lines: [
+      // Horizontal dividers
+      { x0Mm: 0, y0Mm: 33, x1Mm: 180, y1Mm: 33, lineweightMm: 0.35 },
+      { x0Mm: 0, y0Mm: 16, x1Mm: 180, y1Mm: 16, lineweightMm: 0.25 },
+      { x0Mm: 0, y0Mm: 8, x1Mm: 120, y1Mm: 8, lineweightMm: 0.18 },
+      // Vertical dividers
+      { x0Mm: 40, y0Mm: 33, x1Mm: 40, y1Mm: 52, lineweightMm: 0.25 },
+      { x0Mm: 120, y0Mm: 0, x1Mm: 120, y1Mm: 33, lineweightMm: 0.35 },
+      { x0Mm: 60, y0Mm: 0, x1Mm: 60, y1Mm: 16, lineweightMm: 0.18 },
+      { x0Mm: 150, y0Mm: 0, x1Mm: 150, y1Mm: 16, lineweightMm: 0.25 },
+      { x0Mm: 150, y0Mm: 16, x1Mm: 150, y1Mm: 33, lineweightMm: 0.25 },
+    ],
+    fields: [
+      { key: "company", label: "COMPANY", templateText: "{{company}}", xMm: 4, yMm: 37, fontSizeMm: 2.6, bold: true },
+      { key: "project", label: "PROJECT / TITLE", templateText: "{{project.name}}", xMm: 43, yMm: 38.5, fontSizeMm: 4.8, bold: true },
+      { key: "sheet", label: "SHEET TITLE", templateText: "{{sheet.name}}", xMm: 3, yMm: 21, fontSizeMm: 3.4, bold: true },
+      { key: "drawing_no", label: "DRAWING NO.", templateText: "{{drawing.number}}", xMm: 123, yMm: 21, fontSizeMm: 3.5, bold: true },
+      { key: "revision", label: "REV", templateText: "{{revision}}", xMm: 153, yMm: 21, fontSizeMm: 3.6, bold: true },
+      { key: "author", label: "DRAWN BY", templateText: "{{author}}", xMm: 3, yMm: 9.5, fontSizeMm: 2.6 },
+      { key: "date", label: "DATE", templateText: "{{date}}", xMm: 63, yMm: 9.5, fontSizeMm: 2.6 },
+      { key: "checked", label: "CHECKED", templateText: "{{checkedBy}}", xMm: 3, yMm: 2, fontSizeMm: 2.4 },
+      { key: "approved", label: "APPROVED", templateText: "{{approvedBy}}", xMm: 63, yMm: 2, fontSizeMm: 2.4 },
+      { key: "scale", label: "SCALE", templateText: "{{scale}}", xMm: 123, yMm: 4.5, fontSizeMm: 3.4, bold: true },
+      { key: "sheet_of", label: "SHEET", templateText: "{{sheet.number}} / {{sheet.total}}", xMm: 153, yMm: 4.5, fontSizeMm: 3.2, bold: true },
+    ],
+  };
+}
+
+export function createAnsiY141TitleBlock(): TitleBlockTemplate {
+  return {
+    id: "ansi-y14-1-mechanical",
+    name: "ASME / ANSI Y14.1 (190×56)",
+    borderZoneGrid: true,
+    zoneColumns: 8,
+    zoneRows: 4,
+    widthMm: 190,
+    heightMm: 56,
+    marginLeftMm: 16,
+    marginRightMm: 12,
+    marginTopMm: 12,
+    marginBottomMm: 12,
+    showCenterMarks: true,
+    showCropMarks: false,
+    outerBorderLineweightMm: 0.7,
+    sourceFormat: "builtin",
+    logoBox: { xMm: 3, yMm: 38, widthMm: 48, heightMm: 15 },
+    vectorLogoPaths: [],
+    rects: [
+      { xMm: 0, yMm: 0, widthMm: 190, heightMm: 56, strokeRgba: 0xff0f172a, lineweightMm: 0.7 },
+    ],
+    lines: [
+      { x0Mm: 0, y0Mm: 36, x1Mm: 190, y1Mm: 36, lineweightMm: 0.5 },
+      { x0Mm: 0, y0Mm: 18, x1Mm: 190, y1Mm: 18, lineweightMm: 0.35 },
+      { x0Mm: 54, y0Mm: 0, x1Mm: 54, y1Mm: 56, lineweightMm: 0.35 },
+      { x0Mm: 54, y0Mm: 9, x1Mm: 190, y1Mm: 9, lineweightMm: 0.18 },
+      { x0Mm: 132, y0Mm: 0, x1Mm: 132, y1Mm: 36, lineweightMm: 0.35 },
+      { x0Mm: 166, y0Mm: 0, x1Mm: 166, y1Mm: 18, lineweightMm: 0.25 },
+      { x0Mm: 146, y0Mm: 9, x1Mm: 146, y1Mm: 18, lineweightMm: 0.18 },
+    ],
+    fields: [
+      { key: "company", label: "ORGANIZATION", templateText: "{{company}}", xMm: 4, yMm: 40, fontSizeMm: 2.8, bold: true },
+      { key: "author", label: "DRAWN", templateText: "{{author}}", xMm: 4, yMm: 24, fontSizeMm: 2.7 },
+      { key: "date", label: "DATE", templateText: "{{date}}", xMm: 4, yMm: 5.5, fontSizeMm: 2.7 },
+      { key: "project", label: "TITLE", templateText: "{{project.name}}", xMm: 58, yMm: 42, fontSizeMm: 5.2, bold: true },
+      { key: "sheet", label: "SUBTITLE", templateText: "{{sheet.name}}", xMm: 58, yMm: 23, fontSizeMm: 3.4 },
+      { key: "drawing_no", label: "DWG. NO.", templateText: "{{drawing.number}}", xMm: 135, yMm: 23, fontSizeMm: 3.8, bold: true },
+      { key: "size", label: "SIZE", templateText: "{{paper.size}}", xMm: 135, yMm: 11.2, fontSizeMm: 2.8, bold: true },
+      { key: "scale", label: "SCALE", templateText: "{{scale}}", xMm: 149, yMm: 11.2, fontSizeMm: 2.8, bold: true },
+      { key: "revision", label: "REV", templateText: "{{revision}}", xMm: 169, yMm: 11.2, fontSizeMm: 3.2, bold: true },
+      { key: "sheet_of", label: "SHEET", templateText: "{{sheet.number}} OF {{sheet.total}}", xMm: 135, yMm: 2.5, fontSizeMm: 2.8, bold: true },
+      { key: "approved", label: "APPROVAL", templateText: "{{approvedBy}}", xMm: 58, yMm: 11.2, fontSizeMm: 2.5 },
+      { key: "checked", label: "CHECK", templateText: "{{checkedBy}}", xMm: 58, yMm: 2.5, fontSizeMm: 2.5 },
+    ],
+  };
+}
+
+export function createArchFacilityBannerTitleBlock(): TitleBlockTemplate {
+  return {
+    id: "arch-facility-banner",
+    name: "Architectural / Site Banner (260×44)",
+    borderZoneGrid: true,
+    zoneColumns: 10,
+    zoneRows: 6,
+    widthMm: 260,
+    heightMm: 44,
+    marginLeftMm: 25,
+    marginRightMm: 12,
+    marginTopMm: 12,
+    marginBottomMm: 12,
+    showCenterMarks: false,
+    showCropMarks: true,
+    outerBorderLineweightMm: 0.7,
+    sourceFormat: "builtin",
+    logoBox: { xMm: 4, yMm: 4, widthMm: 38, heightMm: 36 },
+    vectorLogoPaths: [],
+    rects: [
+      { xMm: 0, yMm: 0, widthMm: 260, heightMm: 44, strokeRgba: 0xff0f172a, lineweightMm: 0.7 },
+      { xMm: 205, yMm: 0, widthMm: 55, heightMm: 44, fillRgba: 0xfff1f5f9, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+    ],
+    lines: [
+      { x0Mm: 46, y0Mm: 0, x1Mm: 46, y1Mm: 44, lineweightMm: 0.35 },
+      { x0Mm: 145, y0Mm: 0, x1Mm: 145, y1Mm: 44, lineweightMm: 0.35 },
+      { x0Mm: 205, y0Mm: 0, x1Mm: 205, y1Mm: 44, lineweightMm: 0.5 },
+      { x0Mm: 46, y0Mm: 20, x1Mm: 205, y1Mm: 20, lineweightMm: 0.25 },
+      { x0Mm: 145, y0Mm: 10, x1Mm: 205, y1Mm: 10, lineweightMm: 0.18 },
+      { x0Mm: 205, y0Mm: 16, x1Mm: 260, y1Mm: 16, lineweightMm: 0.25 },
+    ],
+    fields: [
+      { key: "company", label: "FIRM", templateText: "{{company}}", xMm: 6, yMm: 6, fontSizeMm: 2.6, bold: true },
+      { key: "project", label: "FACILITY / SITE", templateText: "{{project.name}}", xMm: 50, yMm: 26, fontSizeMm: 4.8, bold: true },
+      { key: "sheet", label: "SHEET NAME", templateText: "{{sheet.name}}", xMm: 50, yMm: 6.5, fontSizeMm: 3.4 },
+      { key: "author", label: "AUTHOR", templateText: "{{author}}", xMm: 148, yMm: 27, fontSizeMm: 2.8 },
+      { key: "date", label: "ISSUE DATE", templateText: "{{date}}", xMm: 148, yMm: 12.2, fontSizeMm: 2.5 },
+      { key: "scale", label: "SCALE", templateText: "{{scale}}", xMm: 148, yMm: 2.8, fontSizeMm: 2.8, bold: true },
+      { key: "sheet_number", label: "SHEET NO.", templateText: "{{sheet.number}}", xMm: 209, yMm: 24, fontSizeMm: 6.5, bold: true },
+      { key: "revision", label: "REVISION", templateText: "REV {{revision}}", xMm: 209, yMm: 4.5, fontSizeMm: 3.2, bold: true },
+    ],
+  };
+}
+
+export function createMinimalDetailTitleBlock(): TitleBlockTemplate {
+  return {
+    id: "minimal-detail",
+    name: "Minimal Detail Block (140×34)",
+    borderZoneGrid: false,
+    zoneColumns: 6,
+    zoneRows: 4,
+    widthMm: 140,
+    heightMm: 34,
+    marginLeftMm: 12,
+    marginRightMm: 10,
+    marginTopMm: 10,
+    marginBottomMm: 10,
+    showCenterMarks: false,
+    showCropMarks: true,
+    outerBorderLineweightMm: 0.5,
+    sourceFormat: "builtin",
+    vectorLogoPaths: [],
+    rects: [
+      { xMm: 0, yMm: 0, widthMm: 140, heightMm: 34, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+    ],
+    lines: [
+      { x0Mm: 0, y0Mm: 17, x1Mm: 140, y1Mm: 17, lineweightMm: 0.25 },
+      { x0Mm: 95, y0Mm: 0, x1Mm: 95, y1Mm: 34, lineweightMm: 0.25 },
+    ],
+    fields: [
+      { key: "project", label: "PROJECT", templateText: "{{project.name}}", xMm: 4, yMm: 21.5, fontSizeMm: 4.0, bold: true },
+      { key: "sheet", label: "VIEW / SHEET", templateText: "{{sheet.name}}", xMm: 4, yMm: 5, fontSizeMm: 3.2 },
+      { key: "sheet_number", label: "NO.", templateText: "{{sheet.number}} ({{revision}})", xMm: 98, yMm: 21.5, fontSizeMm: 3.4, bold: true },
+      { key: "meta", label: "SCALE / DATE", templateText: "{{scale}} · {{date}}", xMm: 98, yMm: 5, fontSizeMm: 2.6 },
+    ],
+  };
+}
+
+export const BUILTIN_TITLE_BLOCK_PRESETS: TitleBlockTemplate[] = [
+  createIso7200TitleBlock(),
+  createAnsiY141TitleBlock(),
+  createArchFacilityBannerTitleBlock(),
+  createMinimalDetailTitleBlock(),
+];
+
+export function createGridTitleBlockTemplate(opts: {
+  name: string;
+  widthMm: number;
+  heightMm: number;
+  cols: number;
+  rows: number;
+}): TitleBlockTemplate {
+  const w = Math.max(60, opts.widthMm);
+  const h = Math.max(20, opts.heightMm);
+  const cols = Math.max(1, Math.min(8, Math.round(opts.cols)));
+  const rows = Math.max(1, Math.min(8, Math.round(opts.rows)));
+  const lines: TitleBlockLine[] = [];
+  const fields: TitleBlockField[] = [];
+  const colW = w / cols;
+  const rowH = h / rows;
+
+  for (let c = 1; c < cols; c++) {
+    lines.push({ x0Mm: c * colW, y0Mm: 0, x1Mm: c * colW, y1Mm: h, lineweightMm: 0.25 });
+  }
+  for (let r = 1; r < rows; r++) {
+    lines.push({ x0Mm: 0, y0Mm: r * rowH, x1Mm: w, y1Mm: r * rowH, lineweightMm: 0.25 });
+  }
+
+  const defaults = [
+    { label: "PROJECT", text: "{{project.name}}" },
+    { label: "SHEET NO.", text: "{{sheet.number}}" },
+    { label: "SHEET TITLE", text: "{{sheet.name}}" },
+    { label: "SCALE", text: "{{scale}}" },
+    { label: "DATE", text: "{{date}}" },
+    { label: "AUTHOR", text: "{{author}}" },
+    { label: "REVISION", text: "{{revision}}" },
+    { label: "COMPANY", text: "{{company}}" },
+  ];
+
+  let idx = 0;
+  for (let r = rows - 1; r >= 0; r--) {
+    for (let c = 0; c < cols; c++) {
+      const def = defaults[idx % defaults.length];
+      fields.push({
+        key: `cell_${r}_${c}`,
+        label: def.label,
+        templateText: def.text,
+        xMm: Number((c * colW + 2.5).toFixed(2)),
+        yMm: Number((r * rowH + rowH * 0.24).toFixed(2)),
+        fontSizeMm: Number(Math.max(2.2, Math.min(4.2, rowH * 0.28)).toFixed(2)),
+        bold: r === rows - 1 && c === 0,
+      });
+      idx++;
+    }
+  }
+
+  return {
+    id: `custom-${Date.now().toString(36)}`,
+    name: opts.name.trim() || `Custom Grid (${Math.round(w)}×${Math.round(h)})`,
+    borderZoneGrid: true,
+    zoneColumns: 8,
+    zoneRows: 6,
+    widthMm: w,
+    heightMm: h,
+    marginLeftMm: 20,
+    marginRightMm: 10,
+    marginTopMm: 10,
+    marginBottomMm: 10,
+    showCenterMarks: true,
+    showCropMarks: true,
+    outerBorderLineweightMm: 0.7,
+    sourceFormat: "custom",
+    vectorLogoPaths: [],
+    rects: [{ xMm: 0, yMm: 0, widthMm: w, heightMm: h, strokeRgba: 0xff0f172a, lineweightMm: 0.5 }],
+    lines,
+    fields,
+  };
+}
+
+function cleanMtextString(raw: string): string {
+  const tokens: string[] = [];
+  let out = raw.replace(/\{\{[^{}]+\}\}/g, (match) => {
+    const idx = tokens.push(match) - 1;
+    return `\x00TOK${idx}\x00`;
+  });
+  out = out.replace(/\\P/g, " ").replace(/\\~/g, " ");
+  out = out.replace(/\\[A-Za-z][^;]*;/g, "");
+  out = out.replace(/[{}]/g, "");
+  out = out.replace(/%%[cC]/g, "Ø").replace(/%%[dD]/g, "°").replace(/%%[pP]/g, "±");
+  out = out.replace(/\x00TOK(\d+)\x00/g, (_, idx) => tokens[Number(idx)] ?? "");
+  return out.trim();
+}
+
+export function importTitleBlockFromDxf(dxfText: string, name?: string): TitleBlockTemplate {
+  const rawLines = dxfText.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const pairs: Array<[number, string]> = [];
+  for (let i = 0; i + 1 < rawLines.length; i += 2) {
+    const code = Number(rawLines[i].trim());
+    if (!Number.isFinite(code)) continue;
+    pairs.push([code, rawLines[i + 1].trim()]);
+  }
+
+  let unitScale = 1.0; // Default mm ($INSUNITS = 4)
+  for (let i = 0; i < pairs.length - 1; i++) {
+    if (pairs[i][0] === 9 && pairs[i][1] === "$INSUNITS") {
+      for (let j = i + 1; j < Math.min(i + 5, pairs.length); j++) {
+        if (pairs[j][0] === 70) {
+          const u = Number(pairs[j][1]);
+          if (u === 1) unitScale = 25.4;
+          else if (u === 2) unitScale = 304.8;
+          else if (u === 5) unitScale = 10.0;
+          else if (u === 6) unitScale = 1000.0;
+          break;
+        }
+      }
+      break;
+    }
+  }
+
+  interface RawLine { x0: number; y0: number; x1: number; y1: number; lw?: number }
+  interface RawText { x: number; y: number; text: string; h: number }
+
+  const lines: RawLine[] = [];
+  const texts: RawText[] = [];
+
+  let i = 0;
+  let inEntities = false;
+  while (i < pairs.length) {
+    const [code, val] = pairs[i];
+    if (code === 2 && val === "ENTITIES") {
+      inEntities = true;
+      i++;
+      continue;
+    }
+    if (inEntities && code === 0 && val === "ENDSEC") {
+      break;
+    }
+    if (!inEntities || code !== 0) {
+      i++;
+      continue;
+    }
+
+    const entType = val;
+    i++;
+    if (entType === "LINE") {
+      let x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+      let lw: number | undefined;
+      while (i < pairs.length && pairs[i][0] !== 0) {
+        const [c, v] = pairs[i];
+        if (c === 10) x0 = Number(v) * unitScale;
+        else if (c === 20) y0 = Number(v) * unitScale;
+        else if (c === 11) x1 = Number(v) * unitScale;
+        else if (c === 21) y1 = Number(v) * unitScale;
+        else if (c === 370) {
+          const n = Number(v);
+          if (n > 0) lw = n / 100;
+        }
+        i++;
+      }
+      if (Math.hypot(x1 - x0, y1 - y0) > 1e-4) lines.push({ x0, y0, x1, y1, lw });
+      continue;
+    }
+
+    if (entType === "LWPOLYLINE") {
+      const pts: Array<[number, number]> = [];
+      let closed = false;
+      let curX: number | null = null;
+      while (i < pairs.length && pairs[i][0] !== 0) {
+        const [c, v] = pairs[i];
+        if (c === 70) closed = (Number(v) & 1) !== 0;
+        else if (c === 10) curX = Number(v) * unitScale;
+        else if (c === 20 && curX !== null) {
+          pts.push([curX, Number(v) * unitScale]);
+          curX = null;
+        }
+        i++;
+      }
+      for (let k = 0; k + 1 < pts.length; k++) {
+        lines.push({ x0: pts[k][0], y0: pts[k][1], x1: pts[k + 1][0], y1: pts[k + 1][1] });
+      }
+      if (closed && pts.length >= 3) {
+        lines.push({
+          x0: pts[pts.length - 1][0],
+          y0: pts[pts.length - 1][1],
+          x1: pts[0][0],
+          y1: pts[0][1],
+        });
+      }
+      continue;
+    }
+
+    if (entType === "POLYLINE") {
+      let closed = false;
+      while (i < pairs.length && pairs[i][0] !== 0) {
+        if (pairs[i][0] === 70) closed = (Number(pairs[i][1]) & 1) !== 0;
+        i++;
+      }
+      const pts: Array<[number, number]> = [];
+      while (i < pairs.length) {
+        if (pairs[i][0] === 0 && pairs[i][1] === "SEQEND") {
+          i++;
+          break;
+        }
+        if (pairs[i][0] === 0 && pairs[i][1] === "VERTEX") {
+          i++;
+          let vx = 0, vy = 0;
+          while (i < pairs.length && pairs[i][0] !== 0) {
+            if (pairs[i][0] === 10) vx = Number(pairs[i][1]) * unitScale;
+            else if (pairs[i][0] === 20) vy = Number(pairs[i][1]) * unitScale;
+            i++;
+          }
+          pts.push([vx, vy]);
+        } else {
+          i++;
+        }
+      }
+      for (let k = 0; k + 1 < pts.length; k++) {
+        lines.push({ x0: pts[k][0], y0: pts[k][1], x1: pts[k + 1][0], y1: pts[k + 1][1] });
+      }
+      if (closed && pts.length >= 3) {
+        lines.push({
+          x0: pts[pts.length - 1][0],
+          y0: pts[pts.length - 1][1],
+          x1: pts[0][0],
+          y1: pts[0][1],
+        });
+      }
+      continue;
+    }
+
+    if (entType === "TEXT" || entType === "MTEXT" || entType === "ATTRIB") {
+      let x = 0, y = 0, h = 3.2;
+      let str = "";
+      while (i < pairs.length && pairs[i][0] !== 0) {
+        const [c, v] = pairs[i];
+        if (c === 10) x = Number(v) * unitScale;
+        else if (c === 20) y = Number(v) * unitScale;
+        else if (c === 40) h = Math.max(1.5, Number(v) * unitScale);
+        else if (c === 1 || c === 3) str += v;
+        i++;
+      }
+      const cleaned = cleanMtextString(str);
+      if (cleaned.length > 0) texts.push({ x, y, text: cleaned, h });
+      continue;
+    }
+
+    while (i < pairs.length && pairs[i][0] !== 0) i++;
+  }
+
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const l of lines) {
+    minX = Math.min(minX, l.x0, l.x1);
+    minY = Math.min(minY, l.y0, l.y1);
+    maxX = Math.max(maxX, l.x0, l.x1);
+    maxY = Math.max(maxY, l.y0, l.y1);
+  }
+  for (const t of texts) {
+    minX = Math.min(minX, t.x);
+    minY = Math.min(minY, t.y);
+    maxX = Math.max(maxX, t.x + t.h * Math.max(2, t.text.length * 0.5));
+    maxY = Math.max(maxY, t.y + t.h);
+  }
+  if (!Number.isFinite(minX)) {
+    minX = 0; minY = 0; maxX = 180; maxY = 50;
+  }
+
+  const widthMm = Number(Math.max(40, maxX - minX).toFixed(2));
+  const heightMm = Number(Math.max(15, maxY - minY).toFixed(2));
+
+  const outLines: TitleBlockLine[] = lines.map((l) => ({
+    x0Mm: Number((l.x0 - minX).toFixed(3)),
+    y0Mm: Number((l.y0 - minY).toFixed(3)),
+    x1Mm: Number((l.x1 - minX).toFixed(3)),
+    y1Mm: Number((l.y1 - minY).toFixed(3)),
+    lineweightMm: l.lw ?? 0.25,
+  }));
+
+  const fields: TitleBlockField[] = texts.map((t, idx) => ({
+    key: `dxf_field_${idx + 1}`,
+    templateText: t.text,
+    xMm: Number((t.x - minX).toFixed(3)),
+    yMm: Number((t.y - minY).toFixed(3)),
+    fontSizeMm: Number(Math.max(1.8, Math.min(12, t.h)).toFixed(2)),
+  }));
+
+  if (fields.length === 0) {
+    fields.push(
+      { key: "project", label: "PROJECT", templateText: "{{project.name}}", xMm: 4, yMm: heightMm * 0.55, fontSizeMm: 4.0, bold: true },
+      { key: "sheet", label: "SHEET", templateText: "{{sheet.number}} · {{scale}} · {{date}}", xMm: 4, yMm: heightMm * 0.2, fontSizeMm: 2.8 }
+    );
+  }
+
+  return {
+    id: `dxf-${Date.now().toString(36)}`,
+    name: name?.trim() || "Imported DXF Title Block",
+    borderZoneGrid: true,
+    zoneColumns: 8,
+    zoneRows: 6,
+    widthMm,
+    heightMm,
+    marginLeftMm: 20,
+    marginRightMm: 10,
+    marginTopMm: 10,
+    marginBottomMm: 10,
+    showCenterMarks: true,
+    showCropMarks: true,
+    outerBorderLineweightMm: 0.7,
+    sourceFormat: "dxf",
+    vectorLogoPaths: [],
+    rects: [{ xMm: 0, yMm: 0, widthMm, heightMm, strokeRgba: 0xff0f172a, lineweightMm: 0.5 }],
+    lines: outLines,
+    fields,
+  };
+}
+
+function parseSvgAttributes(attrStr: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const re = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(attrStr)) !== null) {
+    attrs[m[1]] = m[2] ?? m[3] ?? "";
+  }
+  return attrs;
+}
+
+function parseSvgLengthMm(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))\s*([a-z%]*)\s*$/i.exec(raw);
+  if (!m) return fallback;
+  const val = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  if (!Number.isFinite(val)) return fallback;
+  if (unit === "mm") return val;
+  if (unit === "cm") return val * 10;
+  if (unit === "in") return val * 25.4;
+  if (unit === "pt") return val * (25.4 / 72);
+  if (unit === "px" || unit === "") return val;
+  return val;
+}
+
+function decodeXmlEntities(s: string): string {
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+function parseSvgViewBox(svgAttrs: Record<string, string>): [number, number, number, number] {
+  if (svgAttrs.viewBox) {
+    const nums = svgAttrs.viewBox
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number)
+      .filter(Number.isFinite);
+    if (nums.length >= 4 && nums[2] > 0 && nums[3] > 0) {
+      return [nums[0], nums[1], nums[2], nums[3]];
+    }
+  }
+  const w = parseSvgLengthMm(svgAttrs.width, 180);
+  const h = parseSvgLengthMm(svgAttrs.height, 52);
+  return [0, 0, Math.max(1, w), Math.max(1, h)];
+}
+
+export function extractSvgLogoPaths(svgText: string): {
+  paths: string[];
+  viewBox: [number, number, number, number];
+} {
+  const svgOpen = /<svg\b([^>]*)>/i.exec(svgText);
+  const svgAttrs = svgOpen ? parseSvgAttributes(svgOpen[1]) : {};
+  const viewBox = parseSvgViewBox(svgAttrs);
+  const paths: string[] = [];
+
+  const pathRe = /<path\b([^>]*)\/?>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = pathRe.exec(svgText)) !== null) {
+    const attrs = parseSvgAttributes(m[1]);
+    if (attrs.d && attrs.d.trim().length > 0) {
+      paths.push(attrs.d.trim());
+    }
+  }
+  const polyRe = /<(polyline|polygon)\b([^>]*)\/?>/gi;
+  while ((m = polyRe.exec(svgText)) !== null) {
+    const tag = m[1].toLowerCase();
+    const attrs = parseSvgAttributes(m[2]);
+    const nums = (attrs.points ?? "")
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number)
+      .filter(Number.isFinite);
+    if (nums.length >= 4) {
+      let d = `M ${nums[0]} ${nums[1]}`;
+      for (let k = 2; k + 1 < nums.length; k += 2) {
+        d += ` L ${nums[k]} ${nums[k + 1]}`;
+      }
+      if (tag === "polygon") d += " Z";
+      paths.push(d);
+    }
+  }
+  return { paths, viewBox };
+}
+
+export function importTitleBlockFromSvg(svgText: string, name?: string): TitleBlockTemplate {
+  const svgOpen = /<svg\b([^>]*)>/i.exec(svgText);
+  const svgAttrs = svgOpen ? parseSvgAttributes(svgOpen[1]) : {};
+  const [vbX, vbY, vbW, vbH] = parseSvgViewBox(svgAttrs);
+
+  const hasMmWidth = svgAttrs.width && /mm|cm|in/i.test(svgAttrs.width);
+  const targetW = hasMmWidth ? parseSvgLengthMm(svgAttrs.width, vbW) : vbW;
+  const targetH = hasMmWidth ? parseSvgLengthMm(svgAttrs.height, vbH) : vbH;
+  const sx = targetW / Math.max(1e-6, vbW);
+  const sy = targetH / Math.max(1e-6, vbH);
+  const mapX = (x: number) => Number(((x - vbX) * sx).toFixed(3));
+  const mapY = (y: number) => Number((targetH - (y - vbY) * sy).toFixed(3));
+
+  const lines: TitleBlockLine[] = [];
+  const rects: TitleBlockRect[] = [];
+  const fields: TitleBlockField[] = [];
+  const logoPaths: string[] = [];
+
+  let m: RegExpExecArray | null;
+  const lineRe = /<line\b([^>]*)\/?>/gi;
+  while ((m = lineRe.exec(svgText)) !== null) {
+    const a = parseSvgAttributes(m[1]);
+    lines.push({
+      x0Mm: mapX(Number(a.x1) || 0),
+      y0Mm: mapY(Number(a.y1) || 0),
+      x1Mm: mapX(Number(a.x2) || 0),
+      y1Mm: mapY(Number(a.y2) || 0),
+      lineweightMm: Math.max(0.13, Number(a["stroke-width"]) || 0.25),
+    });
+  }
+
+  const rectRe = /<rect\b([^>]*)\/?>/gi;
+  while ((m = rectRe.exec(svgText)) !== null) {
+    const a = parseSvgAttributes(m[1]);
+    const rw = (Number(a.width) || 0) * sx;
+    const rh = (Number(a.height) || 0) * sy;
+    if (rw > 0.1 && rh > 0.1) {
+      const rx = mapX(Number(a.x) || 0);
+      const ryTop = mapY(Number(a.y) || 0);
+      rects.push({
+        xMm: rx,
+        yMm: Number((ryTop - rh).toFixed(3)),
+        widthMm: Number(rw.toFixed(3)),
+        heightMm: Number(rh.toFixed(3)),
+        lineweightMm: Math.max(0.13, Number(a["stroke-width"]) || 0.35),
+      });
+    }
+  }
+
+  const polyRe = /<(polyline|polygon)\b([^>]*)\/?>/gi;
+  while ((m = polyRe.exec(svgText)) !== null) {
+    const isClosed = m[1].toLowerCase() === "polygon";
+    const a = parseSvgAttributes(m[2]);
+    const nums = (a.points ?? "")
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number)
+      .filter(Number.isFinite);
+    const pts: Array<[number, number]> = [];
+    for (let k = 0; k + 1 < nums.length; k += 2) {
+      pts.push([mapX(nums[k]), mapY(nums[k + 1])]);
+    }
+    for (let k = 0; k + 1 < pts.length; k++) {
+      lines.push({ x0Mm: pts[k][0], y0Mm: pts[k][1], x1Mm: pts[k + 1][0], y1Mm: pts[k + 1][1], lineweightMm: 0.25 });
+    }
+    if (isClosed && pts.length >= 3) {
+      lines.push({ x0Mm: pts[pts.length - 1][0], y0Mm: pts[pts.length - 1][1], x1Mm: pts[0][0], y1Mm: pts[0][1], lineweightMm: 0.25 });
+    }
+  }
+
+  const pathRe = /<path\b([^>]*)\/?>/gi;
+  while ((m = pathRe.exec(svgText)) !== null) {
+    const a = parseSvgAttributes(m[1]);
+    const d = a.d?.trim() ?? "";
+    if (!d) continue;
+    const hasCurves = /[cCqQaAsStT]/.test(d);
+    const fillNone = (a.fill ?? "").trim().toLowerCase() === "none";
+    const isClosed = /[zZ]\s*$/.test(d);
+    if (!hasCurves && (fillNone || !isClosed)) {
+      const lw = Math.max(0.13, Number(a["stroke-width"]) || 0.25);
+      const polys = svgPathToPolylines(
+        d,
+        { x: 0, y: 0, width: targetW, height: targetH },
+        [vbX, vbY, vbW, vbH]
+      );
+      for (const poly of polys) {
+        for (let k = 0; k + 1 < poly.length; k++) {
+          lines.push({
+            x0Mm: Number(poly[k][0].toFixed(3)),
+            y0Mm: Number(poly[k][1].toFixed(3)),
+            x1Mm: Number(poly[k + 1][0].toFixed(3)),
+            y1Mm: Number(poly[k + 1][1].toFixed(3)),
+            lineweightMm: lw,
+          });
+        }
+      }
+    } else {
+      logoPaths.push(d);
+    }
+  }
+
+  const textRe = /<text\b([^>]*)>([\s\S]*?)<\/text>/gi;
+  let tIdx = 0;
+  while ((m = textRe.exec(svgText)) !== null) {
+    const a = parseSvgAttributes(m[1]);
+    const inner = decodeXmlEntities(m[2].replace(/<[^>]+>/g, "")).trim();
+    if (!inner) continue;
+    const rawFs = parseSvgLengthMm(a["font-size"], 3.5);
+    const fs = Number(Math.max(1.8, Math.min(14, rawFs * sy)).toFixed(2));
+    const anchor = a["text-anchor"];
+    const align: "left" | "center" | "right" =
+      anchor === "middle" ? "center" : anchor === "end" ? "right" : "left";
+    fields.push({
+      key: `svg_field_${++tIdx}`,
+      templateText: inner,
+      xMm: mapX(Number(a.x) || 0),
+      yMm: mapY(Number(a.y) || 0),
+      fontSizeMm: fs,
+      align,
+      bold: a["font-weight"] === "bold" || Number(a["font-weight"]) >= 600,
+    });
+  }
+
+  if (rects.length === 0 && lines.length === 0) {
+    rects.push({ xMm: 0, yMm: 0, widthMm: targetW, heightMm: targetH, lineweightMm: 0.5 });
+  }
+  if (fields.length === 0) {
+    fields.push(
+      { key: "project", label: "PROJECT", templateText: "{{project.name}}", xMm: 4, yMm: targetH * 0.55, fontSizeMm: 4.0, bold: true },
+      { key: "sheet", label: "SHEET", templateText: "{{sheet.number}} · {{scale}} · {{date}}", xMm: 4, yMm: targetH * 0.2, fontSizeMm: 2.8 }
+    );
+  }
+
+  return {
+    id: `svg-${Date.now().toString(36)}`,
+    name: name?.trim() || "Imported SVG Title Block",
+    borderZoneGrid: true,
+    zoneColumns: 8,
+    zoneRows: 6,
+    widthMm: Number(targetW.toFixed(2)),
+    heightMm: Number(targetH.toFixed(2)),
+    marginLeftMm: 20,
+    marginRightMm: 10,
+    marginTopMm: 10,
+    marginBottomMm: 10,
+    showCenterMarks: true,
+    showCropMarks: true,
+    outerBorderLineweightMm: 0.7,
+    sourceFormat: "svg",
+    vectorLogoPaths: logoPaths,
+    logoBox: logoPaths.length > 0 ? { xMm: 0, yMm: 0, widthMm: targetW, heightMm: targetH } : undefined,
+    logoViewBox: logoPaths.length > 0 ? [vbX, vbY, vbW, vbH] : undefined,
+    rects,
+    lines,
+    fields,
+  };
+}
+
+export function svgPathToPolylines(
+  pathD: string,
+  box: { x: number; y: number; width: number; height: number },
+  viewBox: [number, number, number, number] = [0, 0, 100, 100]
+): Array<Array<[number, number]>> {
+  const [vbX, vbY, vbW, vbH] = viewBox;
+  const sx = box.width / Math.max(1e-6, vbW);
+  const sy = box.height / Math.max(1e-6, vbH);
+  const toPt = (x: number, y: number): [number, number] => [
+    box.x + (x - vbX) * sx,
+    box.y + box.height - (y - vbY) * sy,
+  ];
+
+  const tokens = pathD.match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
+  if (!tokens) return [];
+
+  const polylines: Array<Array<[number, number]>> = [];
+  let cur: Array<[number, number]> = [];
+  let cmd = "";
+  let idx = 0;
+  let cx = 0;
+  let cy = 0;
+  let startX = 0;
+  let startY = 0;
+
+  const nextNum = (): number => Number(tokens[idx++] ?? 0);
+  const isCmd = (tok: string | undefined) => !!tok && /^[a-zA-Z]$/.test(tok);
+
+  while (idx < tokens.length) {
+    if (isCmd(tokens[idx])) {
+      cmd = tokens[idx++];
+    }
+    if (cmd === "M" || cmd === "m") {
+      if (cur.length >= 2) polylines.push(cur);
+      const x = nextNum() + (cmd === "m" ? cx : 0);
+      const y = nextNum() + (cmd === "m" ? cy : 0);
+      cx = x;
+      cy = y;
+      startX = x;
+      startY = y;
+      cur = [toPt(cx, cy)];
+      cmd = cmd === "m" ? "l" : "L";
+    } else if (cmd === "L" || cmd === "l") {
+      cx = nextNum() + (cmd === "l" ? cx : 0);
+      cy = nextNum() + (cmd === "l" ? cy : 0);
+      cur.push(toPt(cx, cy));
+    } else if (cmd === "H" || cmd === "h") {
+      cx = nextNum() + (cmd === "h" ? cx : 0);
+      cur.push(toPt(cx, cy));
+    } else if (cmd === "V" || cmd === "v") {
+      cy = nextNum() + (cmd === "v" ? cy : 0);
+      cur.push(toPt(cx, cy));
+    } else if (cmd === "Q" || cmd === "q") {
+      const rel = cmd === "q";
+      const qx = nextNum() + (rel ? cx : 0);
+      const qy = nextNum() + (rel ? cy : 0);
+      const ex = nextNum() + (rel ? cx : 0);
+      const ey = nextNum() + (rel ? cy : 0);
+      const p0x = cx, p0y = cy;
+      for (let s = 1; s <= 6; s++) {
+        const t = s / 6;
+        const inv = 1 - t;
+        const x = inv * inv * p0x + 2 * inv * t * qx + t * t * ex;
+        const y = inv * inv * p0y + 2 * inv * t * qy + t * t * ey;
+        cur.push(toPt(x, y));
+      }
+      cx = ex;
+      cy = ey;
+    } else if (cmd === "C" || cmd === "c") {
+      const rel = cmd === "c";
+      const x1 = nextNum() + (rel ? cx : 0);
+      const y1 = nextNum() + (rel ? cy : 0);
+      const x2 = nextNum() + (rel ? cx : 0);
+      const y2 = nextNum() + (rel ? cy : 0);
+      const ex = nextNum() + (rel ? cx : 0);
+      const ey = nextNum() + (rel ? cy : 0);
+      const p0x = cx, p0y = cy;
+      for (let s = 1; s <= 8; s++) {
+        const t = s / 8;
+        const inv = 1 - t;
+        const x = inv ** 3 * p0x + 3 * inv ** 2 * t * x1 + 3 * inv * t ** 2 * x2 + t ** 3 * ex;
+        const y = inv ** 3 * p0y + 3 * inv ** 2 * t * y1 + 3 * inv * t ** 2 * y2 + t ** 3 * ey;
+        cur.push(toPt(x, y));
+      }
+      cx = ex;
+      cy = ey;
+    } else if (cmd === "Z" || cmd === "z") {
+      if (cur.length >= 2) {
+        cur.push(toPt(startX, startY));
+        polylines.push(cur);
+      }
+      cx = startX;
+      cy = startY;
+      cur = [];
+      cmd = "";
+    } else {
+      idx++;
+    }
+  }
+  if (cur.length >= 2) polylines.push(cur);
+  return polylines;
+}
+
+export function serializeTitleBlockTemplate(template: TitleBlockTemplate): string {
+  return JSON.stringify(
+    {
+      format: "drawtool-title-block",
+      schemaVersion: 1,
+      template: cloneTemplate(template),
+    },
+    null,
+    2
+  );
+}
+
+export function parseTitleBlockTemplate(jsonText: string): TitleBlockTemplate {
+  const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+  const raw =
+    parsed && typeof parsed.template === "object" && parsed.template !== null
+      ? (parsed.template as Partial<TitleBlockTemplate>)
+      : (parsed as Partial<TitleBlockTemplate>);
+
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.fields)) {
+    throw new Error("Invalid title block template JSON: missing fields array");
+  }
+
+  return {
+    id: typeof raw.id === "string" && raw.id.trim() ? raw.id : `edtb-${Date.now().toString(36)}`,
+    name: typeof raw.name === "string" && raw.name.trim() ? raw.name : "Imported Title Block",
+    borderZoneGrid: typeof raw.borderZoneGrid === "boolean" ? raw.borderZoneGrid : true,
+    zoneColumns: typeof raw.zoneColumns === "number" ? raw.zoneColumns : 8,
+    zoneRows: typeof raw.zoneRows === "number" ? raw.zoneRows : 6,
+    vectorLogoPaths: Array.isArray(raw.vectorLogoPaths) ? raw.vectorLogoPaths.map(String) : [],
+    fields: raw.fields.map((f, i) => ({
+      key: typeof f.key === "string" ? f.key : `field_${i + 1}`,
+      label: typeof f.label === "string" ? f.label : undefined,
+      templateText: typeof f.templateText === "string" ? f.templateText : "",
+      xMm: Number(f.xMm) || 0,
+      yMm: Number(f.yMm) || 0,
+      fontSizeMm: Math.max(1.2, Number(f.fontSizeMm) || 3.2),
+      align: f.align === "center" || f.align === "right" ? f.align : "left",
+      bold: !!f.bold,
+      widthMm: typeof f.widthMm === "number" ? f.widthMm : undefined,
+      heightMm: typeof f.heightMm === "number" ? f.heightMm : undefined,
+      rgba: typeof f.rgba === "number" ? f.rgba : undefined,
+    })),
+    widthMm: typeof raw.widthMm === "number" ? raw.widthMm : undefined,
+    heightMm: typeof raw.heightMm === "number" ? raw.heightMm : undefined,
+    marginLeftMm: typeof raw.marginLeftMm === "number" ? raw.marginLeftMm : undefined,
+    marginRightMm: typeof raw.marginRightMm === "number" ? raw.marginRightMm : undefined,
+    marginTopMm: typeof raw.marginTopMm === "number" ? raw.marginTopMm : undefined,
+    marginBottomMm: typeof raw.marginBottomMm === "number" ? raw.marginBottomMm : undefined,
+    showCenterMarks: typeof raw.showCenterMarks === "boolean" ? raw.showCenterMarks : undefined,
+    showCropMarks: typeof raw.showCropMarks === "boolean" ? raw.showCropMarks : undefined,
+    outerBorderLineweightMm:
+      typeof raw.outerBorderLineweightMm === "number" ? raw.outerBorderLineweightMm : undefined,
+    lines: Array.isArray(raw.lines) ? raw.lines.map((l) => ({ ...l })) : undefined,
+    rects: Array.isArray(raw.rects) ? raw.rects.map((r) => ({ ...r })) : undefined,
+    logoBox: raw.logoBox ? { ...raw.logoBox } : undefined,
+    logoViewBox: Array.isArray(raw.logoViewBox) && raw.logoViewBox.length >= 4
+      ? [Number(raw.logoViewBox[0]), Number(raw.logoViewBox[1]), Number(raw.logoViewBox[2]), Number(raw.logoViewBox[3])]
+      : undefined,
+    sourceFormat: "edtb",
+  };
+}
+
+export function loadCustomTitleBlockLibrary(): TitleBlockTemplate[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(TITLE_BLOCK_LIBRARY_STORAGE_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.map((item) => cloneTemplate(item as TitleBlockTemplate)) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomTitleBlockToLibrary(template: TitleBlockTemplate): TitleBlockTemplate[] {
+  const existing = loadCustomTitleBlockLibrary();
+  const cloned = cloneTemplate(template);
+  const idx = existing.findIndex((t) => t.id === cloned.id);
+  const next = idx >= 0 ? existing.map((t, i) => (i === idx ? cloned : t)) : [...existing, cloned];
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(TITLE_BLOCK_LIBRARY_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+  return next;
+}
+
+export function deleteCustomTitleBlockFromLibrary(id: string): TitleBlockTemplate[] {
+  const next = loadCustomTitleBlockLibrary().filter((t) => t.id !== id);
+  if (typeof localStorage !== "undefined") {
+    try {
+      localStorage.setItem(TITLE_BLOCK_LIBRARY_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  return next;
+}

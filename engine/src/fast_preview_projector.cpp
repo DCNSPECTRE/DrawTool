@@ -215,6 +215,10 @@ class FastPreviewProjector final : public IProjector {
         std::chrono::duration<double, std::milli>(t_end - t_start).count();
     detail::dedupAndWriteEd2d(options.view_id, all_segments, output_ed2d_path,
                               result, elapsed_ms);
+    if (result.ok && !result.cancelled && options.live_scene != nullptr) {
+      detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
+                                       cancel_flag);
+    }
     return result;
   }
 };

@@ -361,6 +361,10 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
                                 .count();
   detail::dedupAndWriteEd2d(options.view_id, segments, output_ed2d_path, result,
                             elapsed_ms);
+  if (result.ok && !result.cancelled && options.live_scene != nullptr) {
+    detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
+                                     cancel_flag);
+  }
   return result;
 }
 
@@ -516,6 +520,10 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
                                 .count();
   detail::dedupAndWriteEd2d(options.view_id, segments, output_ed2d_path, result,
                             elapsed_ms);
+  if (result.ok && !result.cancelled && options.live_scene != nullptr) {
+    detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
+                                     cancel_flag);
+  }
   return result;
 }
 

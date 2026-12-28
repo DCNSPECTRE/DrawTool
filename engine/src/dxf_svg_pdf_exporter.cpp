@@ -95,8 +95,15 @@ struct OverlayViewTransform {
   double origin_x_mm = 0.0;
   double origin_y_mm = 0.0;
   double scale = 1.0;
+  double rotation_deg = 0.0;
+  std::string display_style = "wireframe_color";
   bool has_clip = false;
   std::array<double, 4> clip_rect_mm{0.0, 0.0, 0.0, 0.0};
+};
+
+struct OverlayExtraView {
+  std::string ed2d_path;
+  OverlayViewTransform vt;
 };
 
 struct OverlayLine {
@@ -157,6 +164,7 @@ struct OverlayData {
   std::string mode = "model";
   OverlaySheet sheet;
   OverlayViewTransform view_transform;
+  std::vector<OverlayExtraView> extra_views;
   std::unordered_map<uint32_t, OverlayLayer> layers;
   std::unordered_set<uint32_t> hidden_node_ids;
   std::vector<OverlayLine> lines;
@@ -198,21 +206,39 @@ bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) 
     out.sheet.sheet_name = s.value("sheetName", "");
   }
 
-  if (doc.contains("viewTransform") && doc["viewTransform"].is_object()) {
-    const auto& vt = doc["viewTransform"];
-    out.view_transform.present = true;
+  auto parseVt = [](const nlohmann::json& vt, OverlayViewTransform& out_vt) {
+    out_vt.present = true;
     if (vt.contains("originMm") && vt["originMm"].is_array() &&
         vt["originMm"].size() >= 2) {
-      out.view_transform.origin_x_mm = vt["originMm"][0].get<double>();
-      out.view_transform.origin_y_mm = vt["originMm"][1].get<double>();
+      out_vt.origin_x_mm = vt["originMm"][0].get<double>();
+      out_vt.origin_y_mm = vt["originMm"][1].get<double>();
     }
-    out.view_transform.scale = vt.value("scale", 1.0);
+    out_vt.scale = vt.value("scale", 1.0);
+    out_vt.rotation_deg = vt.value("rotationDeg", 0.0);
+    out_vt.display_style = vt.value("displayStyle", "wireframe_color");
     if (vt.contains("clipRectMm") && vt["clipRectMm"].is_array() &&
         vt["clipRectMm"].size() >= 4) {
-      out.view_transform.has_clip = true;
+      out_vt.has_clip = true;
       for (size_t i = 0; i < 4; ++i) {
-        out.view_transform.clip_rect_mm[i] = vt["clipRectMm"][i].get<double>();
+        out_vt.clip_rect_mm[i] = vt["clipRectMm"][i].get<double>();
       }
+    }
+  };
+
+  if (doc.contains("viewTransform") && doc["viewTransform"].is_object()) {
+    parseVt(doc["viewTransform"], out.view_transform);
+  }
+
+  if (doc.contains("extraViews") && doc["extraViews"].is_array()) {
+    for (const auto& ev : doc["extraViews"]) {
+      if (!ev.is_object()) continue;
+      OverlayExtraView extra;
+      extra.ed2d_path = ev.value("ed2dPath", "");
+      if (extra.ed2d_path.empty()) continue;
+      if (ev.contains("viewTransform") && ev["viewTransform"].is_object()) {
+        parseVt(ev["viewTransform"], extra.vt);
+      }
+      out.extra_views.push_back(std::move(extra));
     }
   }
 
@@ -499,18 +525,147 @@ std::string dxfMtextEscape(const std::string& s) {
   return out;
 }
 
-std::vector<OverlayLine> buildResolvedModelLines(const LoadedEd2d& data,
-                                                 const OverlayData& overlay) {
-  std::vector<OverlayLine> lines;
-  lines.reserve(data.segments.size());
+#pragma pack(push, 1)
+struct ExportShadeHeader {
+  char magic[4];
+  uint32_t version;
+  uint32_t view_id;
+  uint32_t triangle_count;
+  double origin_x_mm;
+  double origin_y_mm;
+};
+struct ExportShadeTri {
+  float x0, y0, x1, y1, x2, y2;
+  uint32_t rgba;
+  uint32_t entity_id;
+  uint32_t layer_id;
+};
+#pragma pack(pop)
 
-  const bool has_vt = overlay.view_transform.present;
-  const double ox = overlay.view_transform.origin_x_mm;
-  const double oy = overlay.view_transform.origin_y_mm;
-  const double sc = overlay.view_transform.scale;
+uint32_t toGrayscaleShade(uint32_t rgba) {
+  const double r = static_cast<double>(rgba & 0xFFu);
+  const double g = static_cast<double>((rgba >> 8u) & 0xFFu);
+  const double b = static_cast<double>((rgba >> 16u) & 0xFFu);
+  const uint32_t a = (rgba >> 24u) & 0xFFu;
+  const double lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+  const double remapped = 0.35 + 0.57 * std::clamp(lum, 0.0, 1.0);
+  const uint32_t gv = static_cast<uint32_t>(std::clamp(std::lround(remapped * 255.0), 0L, 255L));
+  return gv | (gv << 8u) | (gv << 16u) | ((a > 0 ? a : 255u) << 24u);
+}
+
+struct ResolvedViewBundle {
+  OverlayViewTransform vt;
+  std::vector<OverlayPolygon> shaded_polys;
+  std::vector<OverlayLine> lines;
+};
+
+void appendShadedPolygonsForView(const std::filesystem::path& ed2d_path,
+                                 const LoadedEd2d& data,
+                                 const OverlayViewTransform& vt,
+                                 const OverlayData& overlay,
+                                 std::vector<OverlayPolygon>& out_polys) {
+  const bool shaded_color = (vt.display_style == "shaded_color");
+  const bool shaded_bw = (vt.display_style == "shaded_bw");
+  if (!shaded_color && !shaded_bw) return;
+  if (ed2d_path.empty()) return;
+
+  const std::filesystem::path shade_path = ed2d_path.string() + ".shade";
+  std::ifstream ifs(shade_path, std::ios::binary | std::ios::ate);
+  if (!ifs.is_open()) return;
+  const auto sz = static_cast<uint64_t>(ifs.tellg());
+  if (sz < sizeof(ExportShadeHeader)) return;
+  ifs.seekg(0, std::ios::beg);
+  ExportShadeHeader hdr{};
+  ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+  if (std::memcmp(hdr.magic, "EDSH", 4) != 0 || hdr.version != 1) return;
+  const uint64_t expected =
+      sizeof(ExportShadeHeader) +
+      static_cast<uint64_t>(hdr.triangle_count) * sizeof(ExportShadeTri);
+  if (sz < expected || hdr.triangle_count == 0) return;
+
+  std::vector<ExportShadeTri> tris(hdr.triangle_count);
+  ifs.read(reinterpret_cast<char*>(tris.data()),
+           static_cast<std::streamsize>(tris.size() * sizeof(ExportShadeTri)));
+  if (!ifs.good()) return;
+
+  const bool has_vt = vt.present;
+  const double ox = vt.origin_x_mm;
+  const double oy = vt.origin_y_mm;
+  const double sc = vt.scale;
+  const double rad = vt.rotation_deg * (kPi / 180.0);
+  const double cos_r = std::cos(rad);
+  const double sin_r = std::sin(rad);
+  const double cx = 0.5 * (data.header.bbox_2d[0] + data.header.bbox_2d[2]);
+  const double cy = 0.5 * (data.header.bbox_2d[1] + data.header.bbox_2d[3]);
+
+  constexpr size_t kMaxExportPolys = 15000;
+  const size_t stride =
+      tris.size() > kMaxExportPolys ? (tris.size() + kMaxExportPolys - 1) / kMaxExportPolys : 1;
+  out_polys.reserve(out_polys.size() + std::min(tris.size(), kMaxExportPolys));
+
+  auto xformPt = [&](double mx, double my) -> std::array<double, 2> {
+    if (std::abs(rad) > 1e-6) {
+      const double rx = mx - cx;
+      const double ry = my - cy;
+      mx = cx + rx * cos_r - ry * sin_r;
+      my = cy + rx * sin_r + ry * cos_r;
+    }
+    return has_vt ? std::array<double, 2>{ox + mx * sc, oy + my * sc}
+                  : std::array<double, 2>{mx, my};
+  };
+
+  for (size_t i = 0; i < tris.size(); i += stride) {
+    const auto& t = tris[i];
+    if (overlay.hidden_node_ids.count(t.entity_id) > 0) continue;
+    auto p0 = xformPt(hdr.origin_x_mm + t.x0, hdr.origin_y_mm + t.y0);
+    auto p1 = xformPt(hdr.origin_x_mm + t.x1, hdr.origin_y_mm + t.y1);
+    auto p2 = xformPt(hdr.origin_x_mm + t.x2, hdr.origin_y_mm + t.y2);
+    if (has_vt && vt.has_clip) {
+      const double rminx = std::min(vt.clip_rect_mm[0], vt.clip_rect_mm[2]);
+      const double rmaxx = std::max(vt.clip_rect_mm[0], vt.clip_rect_mm[2]);
+      const double rminy = std::min(vt.clip_rect_mm[1], vt.clip_rect_mm[3]);
+      const double rmaxy = std::max(vt.clip_rect_mm[1], vt.clip_rect_mm[3]);
+      const double tminx = std::min({p0[0], p1[0], p2[0]});
+      const double tmaxx = std::max({p0[0], p1[0], p2[0]});
+      const double tminy = std::min({p0[1], p1[1], p2[1]});
+      const double tmaxy = std::max({p0[1], p1[1], p2[1]});
+      if (tmaxx < rminx || tminx > rmaxx || tmaxy < rminy || tminy > rmaxy) continue;
+    }
+    OverlayPolygon poly;
+    poly.points = {p0, p1, p2};
+    poly.has_fill = true;
+    poly.fill_rgba = shaded_bw ? toGrayscaleShade(t.rgba) : t.rgba;
+    poly.has_stroke = false;
+    poly.layer_id = t.layer_id;
+    out_polys.push_back(std::move(poly));
+  }
+}
+
+void appendResolvedModelLinesForView(const LoadedEd2d& data,
+                                     const OverlayViewTransform& vt,
+                                     const OverlayData& overlay,
+                                     std::vector<OverlayLine>& lines) {
+  lines.reserve(lines.size() + data.segments.size());
+
+  const bool has_vt = vt.present;
+  const double ox = vt.origin_x_mm;
+  const double oy = vt.origin_y_mm;
+  const double sc = vt.scale;
+  const double rad = vt.rotation_deg * (kPi / 180.0);
+  const double cos_r = std::cos(rad);
+  const double sin_r = std::sin(rad);
+  const double cx = 0.5 * (data.header.bbox_2d[0] + data.header.bbox_2d[2]);
+  const double cy = 0.5 * (data.header.bbox_2d[1] + data.header.bbox_2d[3]);
+
+  const std::string& ds = vt.display_style;
+  const bool hide_hidden = (ds == "wireframe_no_hidden_bw" || ds == "shaded_color" || ds == "shaded_bw");
+  const bool is_bw = (ds == "wireframe_bw" || ds == "wireframe_no_hidden_bw" || ds == "shaded_bw");
+  const bool is_shaded_color = (ds == "shaded_color");
 
   for (const auto& seg : data.segments) {
     if (overlay.hidden_node_ids.count(seg.entity_id) > 0) continue;
+    const bool is_hidden = (seg.style_flags & format::kStyleFlagHidden) != 0;
+    if (hide_hidden && is_hidden) continue;
 
     uint32_t rgba = seg.rgba;
     double lw_mm = 0.25;
@@ -524,7 +679,7 @@ std::vector<OverlayLine> buildResolvedModelLines(const LoadedEd2d& data,
       linetype = l.linetype;
     }
 
-    if ((seg.style_flags & format::kStyleFlagHidden) != 0) {
+    if (is_hidden) {
       linetype = "Hidden";
     } else if ((seg.style_flags & format::kStyleFlagSectionCut) != 0) {
       linetype = "Section";
@@ -533,23 +688,75 @@ std::vector<OverlayLine> buildResolvedModelLines(const LoadedEd2d& data,
       lw_mm = std::max(lw_mm, 0.35);
     }
 
+    if (is_bw) {
+      rgba = is_hidden ? 0xFF64748Bu : 0xFF0F172Au;
+    } else if (is_shaded_color) {
+      rgba = 0xFF1E293Bu;
+    }
+
     double x0 = seg.x0;
     double y0 = seg.y0;
     double x1 = seg.x1;
     double y1 = seg.y1;
+    if (std::abs(rad) > 1e-6) {
+      const double rx0 = x0 - cx, ry0 = y0 - cy;
+      x0 = cx + rx0 * cos_r - ry0 * sin_r;
+      y0 = cy + rx0 * sin_r + ry0 * cos_r;
+      const double rx1 = x1 - cx, ry1 = y1 - cy;
+      x1 = cx + rx1 * cos_r - ry1 * sin_r;
+      y1 = cy + rx1 * sin_r + ry1 * cos_r;
+    }
     if (has_vt) {
       x0 = ox + x0 * sc;
       y0 = oy + y0 * sc;
       x1 = ox + x1 * sc;
       y1 = oy + y1 * sc;
-      if (overlay.view_transform.has_clip) {
-        if (!clipLineRect(x0, y0, x1, y1, overlay.view_transform.clip_rect_mm)) {
+      if (vt.has_clip) {
+        if (!clipLineRect(x0, y0, x1, y1, vt.clip_rect_mm)) {
           continue;
         }
       }
     }
 
     lines.push_back({x0, y0, x1, y1, rgba, seg.layer_id, lw_mm, std::move(linetype)});
+  }
+}
+
+std::vector<ResolvedViewBundle> buildResolvedModelViews(
+    const std::filesystem::path& primary_ed2d_path,
+    const LoadedEd2d& data,
+    const OverlayData& overlay) {
+  std::vector<ResolvedViewBundle> out;
+  out.reserve(1 + overlay.extra_views.size());
+
+  ResolvedViewBundle primary;
+  primary.vt = overlay.view_transform;
+  appendShadedPolygonsForView(primary_ed2d_path, data, primary.vt, overlay,
+                              primary.shaded_polys);
+  appendResolvedModelLinesForView(data, primary.vt, overlay, primary.lines);
+  out.push_back(std::move(primary));
+
+  for (const auto& extra : overlay.extra_views) {
+    const auto extra_loaded = readEd2d(extra.ed2d_path);
+    if (!extra_loaded.ok) continue;
+    ResolvedViewBundle bundle;
+    bundle.vt = extra.vt;
+    appendShadedPolygonsForView(extra.ed2d_path, extra_loaded, bundle.vt, overlay,
+                                bundle.shaded_polys);
+    appendResolvedModelLinesForView(extra_loaded, bundle.vt, overlay, bundle.lines);
+    out.push_back(std::move(bundle));
+  }
+  return out;
+}
+
+std::vector<OverlayLine> buildResolvedModelLines(const LoadedEd2d& data,
+                                                 const OverlayData& overlay) {
+  std::vector<OverlayLine> lines;
+  appendResolvedModelLinesForView(data, overlay.view_transform, overlay, lines);
+  for (const auto& extra : overlay.extra_views) {
+    const auto extra_loaded = readEd2d(extra.ed2d_path);
+    if (!extra_loaded.ok) continue;
+    appendResolvedModelLinesForView(extra_loaded, extra.vt, overlay, lines);
   }
   return lines;
 }
@@ -773,10 +980,11 @@ ExportResult exportDxfR2010(const LoadedEd2d& data,
   return writeOutputFile(out_path, dxf.str(), "DXF");
 }
 
-ExportResult exportSvg(const LoadedEd2d& data,
+ExportResult exportSvg(const std::filesystem::path& primary_ed2d_path,
+                       const LoadedEd2d& data,
                        const OverlayData& overlay,
                        const std::filesystem::path& out_path) {
-  const auto model_lines = buildResolvedModelLines(data, overlay);
+  const auto views = buildResolvedModelViews(primary_ed2d_path, data, overlay);
   const bool sheet_mode = (overlay.mode == "sheet" && overlay.sheet.present);
 
   std::ostringstream svg;
@@ -793,15 +1001,24 @@ ExportResult exportSvg(const LoadedEd2d& data,
     svg << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" << W
         << "mm\" height=\"" << H << "mm\" viewBox=\"0 0 " << W << " " << H
         << "\">\n";
-    if (overlay.view_transform.has_clip) {
-      const auto& r = overlay.view_transform.clip_rect_mm;
-      const double cx = std::min(r[0], r[2]);
-      const double cy_max = std::max(r[1], r[3]);
-      const double cw = std::abs(r[2] - r[0]);
-      const double ch = std::abs(r[3] - r[1]);
-      svg << "  <defs><clipPath id=\"vp-clip\"><rect x=\"" << cx << "\" y=\""
-          << (H - cy_max) << "\" width=\"" << cw << "\" height=\"" << ch
-          << "\"/></clipPath></defs>\n";
+    bool any_clip = false;
+    for (const auto& vb : views) {
+      if (vb.vt.has_clip) any_clip = true;
+    }
+    if (any_clip) {
+      svg << "  <defs>\n";
+      for (size_t vi = 0; vi < views.size(); ++vi) {
+        if (!views[vi].vt.has_clip) continue;
+        const auto& r = views[vi].vt.clip_rect_mm;
+        const double cx = std::min(r[0], r[2]);
+        const double cy_max = std::max(r[1], r[3]);
+        const double cw = std::abs(r[2] - r[0]);
+        const double ch = std::abs(r[3] - r[1]);
+        svg << "    <clipPath id=\"vp-clip-" << vi << "\"><rect x=\"" << cx
+            << "\" y=\"" << (H - cy_max) << "\" width=\"" << cw
+            << "\" height=\"" << ch << "\"/></clipPath>\n";
+      }
+      svg << "  </defs>\n";
     }
     svg << "  <rect x=\"0\" y=\"0\" width=\"" << W << "\" height=\"" << H
         << "\" fill=\"#ffffff\"/>\n";
@@ -840,13 +1057,27 @@ ExportResult exportSvg(const LoadedEd2d& data,
     svg << "/>\n";
   };
 
-  if (sheet_mode && overlay.view_transform.has_clip) {
-    svg << "  <g stroke-linecap=\"round\" fill=\"none\" clip-path=\"url(#vp-clip)\">\n";
-  } else {
-    svg << "  <g stroke-linecap=\"round\" fill=\"none\">\n";
+  for (size_t vi = 0; vi < views.size(); ++vi) {
+    const auto& vb = views[vi];
+    if (sheet_mode && vb.vt.has_clip) {
+      svg << "  <g clip-path=\"url(#vp-clip-" << vi << ")\">\n";
+    } else {
+      svg << "  <g>\n";
+    }
+    for (const auto& sp : vb.shaded_polys) {
+      svg << "    <polygon points=\"";
+      for (size_t i = 0; i < sp.points.size(); ++i) {
+        if (i > 0) svg << " ";
+        svg << sp.points[i][0] << "," << mapY(sp.points[i][1]);
+      }
+      svg << "\" fill=\"" << rgbStr(sp.fill_rgba) << "\" stroke=\"" << rgbStr(sp.fill_rgba)
+          << "\" stroke-width=\"0.05\"/>\n";
+    }
+    svg << "    <g stroke-linecap=\"round\" fill=\"none\">\n";
+    for (const auto& l : vb.lines) emitLine(l);
+    svg << "    </g>\n";
+    svg << "  </g>\n";
   }
-  for (const auto& l : model_lines) emitLine(l);
-  svg << "  </g>\n";
 
   // Overlay polygons (fills/hatches beneath crisp overlay strokes)
   for (const auto& poly : overlay.polygons) {
@@ -963,10 +1194,11 @@ void appendPdfArcBezier(std::ostringstream& stream,
   stream << "S\n";
 }
 
-ExportResult exportPdf(const LoadedEd2d& data,
+ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
+                       const LoadedEd2d& data,
                        const OverlayData& overlay,
                        const std::filesystem::path& out_path) {
-  const auto model_lines = buildResolvedModelLines(data, overlay);
+  const auto views = buildResolvedModelViews(primary_ed2d_path, data, overlay);
   const bool sheet_mode = (overlay.mode == "sheet" && overlay.sheet.present);
 
   const double page_w_pt = sheet_mode ? (overlay.sheet.width_mm * kMmToPt) : 841.89;
@@ -1006,26 +1238,39 @@ ExportResult exportPdf(const LoadedEd2d& data,
   std::ostringstream stream;
   stream << std::fixed << std::setprecision(3);
 
-  // Model lines with optional clip rect in sheet mode
-  if (sheet_mode && overlay.view_transform.has_clip) {
-    const auto& r = overlay.view_transform.clip_rect_mm;
-    const double cx = std::min(r[0], r[2]) * kMmToPt;
-    const double cy = std::min(r[1], r[3]) * kMmToPt;
-    const double cw = std::abs(r[2] - r[0]) * kMmToPt;
-    const double ch = std::abs(r[3] - r[1]) * kMmToPt;
-    stream << "q " << cx << " " << cy << " " << cw << " " << ch << " re W n\n";
-  }
-
-  for (const auto& l : model_lines) {
-    const double lw_pt = std::max(0.25, l.lineweight_mm * kMmToPt);
-    stream << lw_pt << " w " << pdfDashCommand(l.linetype);
-    setStrokeColor(stream, l.rgba);
-    stream << toPtX(l.x0) << " " << toPtY(l.y0) << " m "
-           << toPtX(l.x1) << " " << toPtY(l.y1) << " l S\n";
-  }
-
-  if (sheet_mode && overlay.view_transform.has_clip) {
-    stream << "Q\n";
+  // Per-view shaded polygons + lines with optional clip rect in sheet mode
+  for (const auto& vb : views) {
+    const bool clip = (sheet_mode && vb.vt.has_clip);
+    if (clip) {
+      const auto& r = vb.vt.clip_rect_mm;
+      const double cx = std::min(r[0], r[2]) * kMmToPt;
+      const double cy = std::min(r[1], r[3]) * kMmToPt;
+      const double cw = std::abs(r[2] - r[0]) * kMmToPt;
+      const double ch = std::abs(r[3] - r[1]) * kMmToPt;
+      stream << "q " << cx << " " << cy << " " << cw << " " << ch << " re W n\n";
+    }
+    if (!vb.shaded_polys.empty()) {
+      stream << "[] 0 d\n";
+      for (const auto& sp : vb.shaded_polys) {
+        if (sp.points.size() < 3) continue;
+        setFillColor(stream, sp.fill_rgba);
+        stream << toPtX(sp.points[0][0]) << " " << toPtY(sp.points[0][1]) << " m ";
+        for (size_t i = 1; i < sp.points.size(); ++i) {
+          stream << toPtX(sp.points[i][0]) << " " << toPtY(sp.points[i][1]) << " l ";
+        }
+        stream << "h f\n";
+      }
+    }
+    for (const auto& l : vb.lines) {
+      const double lw_pt = std::max(0.25, l.lineweight_mm * kMmToPt);
+      stream << lw_pt << " w " << pdfDashCommand(l.linetype);
+      setStrokeColor(stream, l.rgba);
+      stream << toPtX(l.x0) << " " << toPtY(l.y0) << " m "
+             << toPtX(l.x1) << " " << toPtY(l.y1) << " l S\n";
+    }
+    if (clip) {
+      stream << "Q\n";
+    }
   }
 
   // Polygons (fills / hatches)
@@ -1167,9 +1412,9 @@ ExportResult exportEd2dToVector(const std::filesystem::path& ed2d_path,
     case VectorFormat::Dxf:
       return exportDxfR2010(loaded, overlay, output_path);
     case VectorFormat::Svg:
-      return exportSvg(loaded, overlay, output_path);
+      return exportSvg(ed2d_path, loaded, overlay, output_path);
     case VectorFormat::Pdf:
-      return exportPdf(loaded, overlay, output_path);
+      return exportPdf(ed2d_path, loaded, overlay, output_path);
   }
   ExportResult unknown;
   unknown.error_message = "Unsupported vector export format";
