@@ -46,6 +46,7 @@ export function SheetBar({ onOpenTitleBlockModal }: SheetBarProps) {
 
   const workspaceMode = useViewportStore((s) => s.workspaceMode);
   const setWorkspaceMode = useViewportStore((s) => s.setWorkspaceMode);
+  const switchActiveSheetCamera = useViewportStore((s) => s.switchActiveSheetCamera);
   const cursorMm = useViewportStore((s) => s.cursorMm);
   const activeSnap = useViewportStore((s) => s.activeSnap);
   const segmentCount = useViewportStore((s) => s.segmentCount);
@@ -74,13 +75,13 @@ export function SheetBar({ onOpenTitleBlockModal }: SheetBarProps) {
         <div className="mode-switch">
           <button
             className={`sheet-tab ${workspaceMode === "model" ? "active" : ""}`}
-            onClick={() => setWorkspaceMode("model")}
+            onClick={() => setWorkspaceMode("model", activeSheet?.id)}
           >
             Model
           </button>
           <button
             className={`sheet-tab ${workspaceMode === "sheet" ? "active" : ""}`}
-            onClick={() => setWorkspaceMode("sheet")}
+            onClick={() => setWorkspaceMode("sheet", activeSheet?.id)}
           >
             Sheet
           </button>
@@ -93,7 +94,10 @@ export function SheetBar({ onOpenTitleBlockModal }: SheetBarProps) {
           >
             <button
               className={`sheet-tab ${s.id === activeSheetId ? "active" : ""}`}
-              onClick={() => setActiveSheet(s.id)}
+              onClick={() => {
+                setActiveSheet(s.id);
+                switchActiveSheetCamera(s.id);
+              }}
             >
               {s.number}: {s.name}
             </button>

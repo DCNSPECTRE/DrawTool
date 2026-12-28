@@ -140,6 +140,9 @@ export function RibbonBar({
   const setProjectionStandard = useDocumentStore((s) => s.setProjectionStandard);
   const setDisplayUnits = useDocumentStore((s) => s.setDisplayUnits);
   const addProjectionSymbol = useDocumentStore((s) => s.addProjectionSymbol);
+  const addScaleBar = useDocumentStore((s) => s.addScaleBar);
+  const addCompass = useDocumentStore((s) => s.addCompass);
+  const upsertCustomTable = useDocumentStore((s) => s.upsertCustomTable);
   const addBalloon = useDocumentStore((s) => s.addBalloon);
   const updateBalloon = useDocumentStore((s) => s.updateBalloon);
   const upsertBomTable = useDocumentStore((s) => s.upsertBomTable);
@@ -221,12 +224,82 @@ export function RibbonBar({
       sizeMm: 12,
       showLabel: true,
     });
-    setWorkspaceMode("sheet");
+    setWorkspaceMode("sheet", activeSheet.id);
     setActiveTool("select");
     setSelection({ kind: "projection_symbol", id });
     setStatus(
       `Placed movable ${standard === "third_angle" ? "3rd Angle" : "1st Angle"} symbol — drag anywhere on sheet`
     );
+  };
+
+  const handlePlaceScaleBar = () => {
+    if (!activeSheet) return;
+    const count = doc.scaleBars.filter((s) => s.sheetId === activeSheet.id).length;
+    const id = `sb-${Date.now().toString(36)}`;
+    addScaleBar({
+      id,
+      sheetId: activeSheet.id,
+      originMm: { x: 40 + (count % 3) * 110, y: 26 + Math.floor(count / 3) * 20 },
+      widthMm: 90,
+      heightMm: 4.5,
+      divisions: 4,
+      units: displayUnits === "in" ? "ft" : displayUnits === "m" ? "m" : "mm",
+      style: "alternating",
+    });
+    setWorkspaceMode("sheet", activeSheet.id);
+    setActiveTool("select");
+    setSelection({ kind: "scale_bar", id });
+    setStatus("Placed Scale Bar — drag to reposition or edit in Properties");
+  };
+
+  const handlePlaceCompass = () => {
+    if (!activeSheet) return;
+    const count = doc.compasses.filter((c) => c.sheetId === activeSheet.id).length;
+    const id = `cmp-${Date.now().toString(36)}`;
+    addCompass({
+      id,
+      sheetId: activeSheet.id,
+      originMm: {
+        x: Math.max(60, activeSheet.widthMm - (activeSheet.titleBlock.widthMm ?? 180) - 42 - (count % 3) * 40),
+        y: Math.max(30, (activeSheet.titleBlock.marginBottomMm ?? 10) + 26 + Math.floor(count / 3) * 38),
+      },
+      radiusMm: 16,
+      rotationDeg: 0,
+      style: "north_arrow",
+      label: "N",
+    });
+    setWorkspaceMode("sheet", activeSheet.id);
+    setActiveTool("select");
+    setSelection({ kind: "compass", id });
+    setStatus("Placed Compass / North Arrow — drag to reposition or rotate in Properties");
+  };
+
+  const handlePlaceCustomTable = () => {
+    if (!activeSheet) return;
+    const id = `tbl-${Date.now().toString(36)}`;
+    upsertCustomTable({
+      id,
+      sheetId: activeSheet.id,
+      title: "Custom Table",
+      originMm: {
+        x: 165,
+        y: Math.max(18, (activeSheet.titleBlock.marginBottomMm ?? 10) + 8),
+      },
+      columns: [
+        { id: "c1", header: "COL 1", widthMm: 30 },
+        { id: "c2", header: "COL 2", widthMm: 40 },
+        { id: "c3", header: "COL 3", widthMm: 35 },
+      ],
+      rows: [
+        ["", "", ""],
+        ["", "", ""],
+      ],
+      rowHeightMm: 6.5,
+    });
+    setWorkspaceMode("sheet", activeSheet.id);
+    setActiveTool("select");
+    setSelection({ kind: "custom_table", id });
+    setStatus("Placed Custom Table — edit cells in the BOM → Custom Tables tab");
   };
 
   const handlePlaceBom = () => {
@@ -235,7 +308,7 @@ export function RibbonBar({
     const x = Math.max(24, activeSheet.widthMm - 180 - 16);
     const y = Math.max(70, activeSheet.heightMm - 20 - (bom.rows.length + 1) * 6.5);
     upsertBomTable(buildBomTable(activeSheet.id, { x, y }, bom.rows));
-    setWorkspaceMode("sheet");
+    setWorkspaceMode("sheet", activeSheet.id);
     setStatus(`Placed BOM table (${bom.rows.length} rows) on ${activeSheet.number}`);
   };
 
@@ -283,7 +356,7 @@ export function RibbonBar({
       },
       rows,
     });
-    setWorkspaceMode("sheet");
+    setWorkspaceMode("sheet", activeSheet.id);
     setStatus(`Placed Revision Table on ${activeSheet.number}`);
   };
 
@@ -307,7 +380,7 @@ export function RibbonBar({
       originMm: { x: (activeSheet.titleBlock.marginLeftMm ?? 20) + 6, y: 80 },
       rows,
     });
-    setWorkspaceMode("sheet");
+    setWorkspaceMode("sheet", activeSheet.id);
     setStatus(`Placed Hole Table (${rows.length} entries)`);
   };
 
@@ -327,7 +400,7 @@ export function RibbonBar({
         ["3", "TOLERANCE", "ISO 2768-mK"],
       ],
     });
-    setWorkspaceMode("sheet");
+    setWorkspaceMode("sheet", activeSheet.id);
     setActiveTool("select");
     setSelection({ kind: "general_table", id });
     setStatus(`Placed General Table on ${activeSheet.number} — drag to reposition`);
@@ -393,14 +466,14 @@ export function RibbonBar({
           <div className="workspace-segmented">
             <button
               className={workspaceMode === "sheet" ? "active" : ""}
-              onClick={() => setWorkspaceMode("sheet")}
+              onClick={() => setWorkspaceMode("sheet", activeSheet?.id)}
               title="Drafting Sheet (Outlined Page)"
             >
               Sheet
             </button>
             <button
               className={workspaceMode === "model" ? "active" : ""}
-              onClick={() => setWorkspaceMode("model")}
+              onClick={() => setWorkspaceMode("model", activeSheet?.id)}
               title="Unbounded Model Space"
             >
               Model
@@ -680,7 +753,26 @@ export function RibbonBar({
                 {toolBtn("centerline", "Centerline", <IconLine />, "Centerline Segment")}
                 {toolBtn("text_note", "Text", <IconSheet />, "Place Movable Text Note (Shift+T)")}
                 {toolBtn("leader_note", "Leader", <IconBalloon />, "Leader Note with Arrow")}
-                {toolBtn("revision_cloud", "Rev Cloud", <IconRect />, "Revision Cloud Box")}
+                {toolBtn("revision_cloud", "Rev Cloud", <IconRect />, "Revision Cloud Box/Polygon (Outward)")}
+                {toolBtn("rev_cloud_reverse", "Rev Cloud (In)", <IconRect />, "Reverse Revision Cloud (Inward, Shift+U)")}
+                <button
+                  type="button"
+                  className="rib-btn"
+                  onClick={handlePlaceScaleBar}
+                  title="Place movable graphic Scale Bar on sheet"
+                >
+                  <span className="rib-icon"><IconDim /></span>
+                  <span className="rib-label">+ Scale Bar</span>
+                </button>
+                <button
+                  type="button"
+                  className="rib-btn"
+                  onClick={handlePlaceCompass}
+                  title="Place movable Compass / North Arrow on sheet"
+                >
+                  <span className="rib-icon"><IconAngle /></span>
+                  <span className="rib-label">+ Compass</span>
+                </button>
               </div>
               <div className="rib-panel-title">Centerlines & Notes</div>
             </div>
@@ -748,6 +840,10 @@ export function RibbonBar({
                   <span className="rib-icon"><IconTable /></span>
                   <span className="rib-label">General Table</span>
                 </button>
+                <button type="button" className="rib-btn" onClick={handlePlaceCustomTable}>
+                  <span className="rib-icon"><IconTable /></span>
+                  <span className="rib-label">+ Custom Table</span>
+                </button>
               </div>
               <div className="rib-panel-title">Engineering Tables</div>
             </div>
@@ -811,6 +907,20 @@ export function RibbonBar({
                     onClick={() => handlePlaceProjectionSymbol("first_angle")}
                   >
                     + 1st Angle Sym
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-mini"
+                    onClick={handlePlaceScaleBar}
+                  >
+                    + Scale Bar
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-mini"
+                    onClick={handlePlaceCompass}
+                  >
+                    + Compass
                   </button>
                 </div>
               </div>
@@ -884,6 +994,16 @@ export function RibbonBar({
                 <button type="button" className="rib-btn" disabled={isBusy} onClick={() => onExportVector("dxf")}>
                   <span className="rib-icon"><IconExport /></span>
                   <span className="rib-label">Export DXF</span>
+                </button>
+                <button
+                  type="button"
+                  className="rib-btn"
+                  disabled={isBusy}
+                  onClick={() => onExportVector("dwg")}
+                  title="Export AutoCAD DWG (uses external ODA File Converter or dxf2dwg)"
+                >
+                  <span className="rib-icon"><IconExport /></span>
+                  <span className="rib-label">Export DWG</span>
                 </button>
                 <button type="button" className="rib-btn" disabled={isBusy} onClick={() => onExportVector("svg")}>
                   <span className="rib-icon"><IconExport /></span>

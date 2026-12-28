@@ -27,6 +27,7 @@ export function ModelBrowser({
   const setActiveSheet = useDocumentStore((s) => s.setActiveSheet);
   const deleteView = useDocumentStore((s) => s.deleteView);
   const setWorkspaceMode = useViewportStore((s) => s.setWorkspaceMode);
+  const switchActiveSheetCamera = useViewportStore((s) => s.switchActiveSheetCamera);
 
   const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
 
@@ -65,7 +66,11 @@ export function ModelBrowser({
                     className={`browser-item ${s.id === doc.activeSheetId ? "active" : ""}`}
                     onClick={() => {
                       setActiveSheet(s.id);
-                      setWorkspaceMode("sheet");
+                      if (useViewportStore.getState().workspaceMode === "sheet") {
+                        switchActiveSheetCamera(s.id);
+                      } else {
+                        setWorkspaceMode("sheet", s.id);
+                      }
                     }}
                   >
                     <span className="browser-item-name">{s.number}: {s.name}</span>

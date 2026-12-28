@@ -31,7 +31,6 @@ import { RibbonBar } from "@/components/RibbonBar";
 import { SheetBar } from "@/components/SheetBar";
 import { TitleBlockDesignerModal } from "@/components/TitleBlockDesignerModal";
 import { ViewportHud } from "@/components/ViewportHud";
-import { generateAutoLayersFromXcaf } from "@/engine/autoLayering";
 import { buildExportOverlayPayload } from "@/engine/exportPayloadBuilder";
 import { geometryStore } from "@/engine/geometryStore";
 import {
@@ -294,15 +293,6 @@ export function App() {
           sourceSha256: summary.sourceSha256,
           xcafNodes: summary.nodes,
         });
-        if (summary.nodes.length > 0) {
-          const { layers: autoLayers } = generateAutoLayersFromXcaf(
-            summary.nodes,
-            docStore.doc.layers
-          );
-          if (Object.keys(autoLayers).length > 1) {
-            docStore.applyAutoLayers(autoLayers);
-          }
-        }
         const activeViewId = useDocumentStore.getState().doc.activeViewId;
         useViewportStore
           .getState()
@@ -375,10 +365,6 @@ export function App() {
         .setStatusMessage(`Vector export (${format.toUpperCase()}) requires desktop sidecar`);
       return;
     }
-    if (!activeView?.ed2dPath) {
-      useViewportStore.getState().setStatusMessage("No projected view available to export");
-      return;
-    }
     const defaultName = deriveDefaultProjectFilename(doc.projectName, format);
     const outPath = await saveVectorExportDialog(format, defaultName);
     if (!outPath) return;
@@ -386,7 +372,9 @@ export function App() {
     setIsBusy(true);
     try {
       const mode = useViewportStore.getState().workspaceMode;
-      const snap = geometryStore.getViewSnapshot(activeView.id) ?? geometryStore.getSnapshot();
+      const snap =
+        (activeView ? geometryStore.getViewSnapshot(activeView.id) : undefined) ??
+        geometryStore.getSnapshot();
       const allSnaps = geometryStore.getAllViewSnapshots();
       const viewBboxes = new Map<number, [number, number, number, number]>();
       for (const [vid, vs] of allSnaps.entries()) {
@@ -395,11 +383,11 @@ export function App() {
       const overlay = buildExportOverlayPayload(doc, {
         mode,
         activeSheetId: doc.activeSheetId,
-        activeViewId: activeView.id,
+        activeViewId: activeView?.id ?? 1,
         modelBbox2d: snap.bbox2d,
         viewBboxes,
       });
-      await exportVectorFile(activeView.ed2dPath, format, outPath, JSON.stringify(overlay));
+      await exportVectorFile(activeView?.ed2dPath ?? "", format, outPath, JSON.stringify(overlay));
       useViewportStore
         .getState()
         .setStatusMessage(`Exported ${format.toUpperCase()} (${mode} mode): ${outPath}`);
@@ -572,9 +560,9 @@ export function App() {
     const mB = sheet.titleBlock.marginBottomMm ?? 10;
     const tbH = sheet.titleBlock.heightMm ?? 52;
     const areaX = mL + 10;
-    const areaY = mB + tbH + 10;
+    const areaY = mB + tbH + 16;
     const areaW = Math.max(120, sheet.widthMm - mL - mR - 20);
-    const areaH = Math.max(100, sheet.heightMm - mT - mB - tbH - 20);
+    const areaH = Math.max(100, sheet.heightMm - mT - mB - tbH - 26);
 
     const gap = 14;
     const colW = (areaW - gap) * 0.56;
@@ -688,7 +676,7 @@ export function App() {
     }
 
     docStore.setActiveView(frontId);
-    useViewportStore.getState().setWorkspaceMode("sheet");
+    useViewportStore.getState().setWorkspaceMode("sheet", sheet.id);
     const canvas = document.querySelector<HTMLCanvasElement>(".cad-canvas");
     if (canvas) {
       useViewportStore.getState().fitBounds([0, 0, sheet.widthMm, sheet.heightMm], canvas.clientWidth, canvas.clientHeight);
@@ -726,7 +714,9 @@ export function App() {
     let unlistenProgress: (() => void) | undefined;
 
     // Launch into outlined Sheet workspace while keeping viewportStore initial state "model" for unit tests
-    useViewportStore.getState().setWorkspaceMode("sheet");
+    useViewportStore
+      .getState()
+      .setWorkspaceMode("sheet", useDocumentStore.getState().doc.activeSheetId);
 
     void pingEngine().then((pong) => {
       useViewportStore
@@ -778,6 +768,18 @@ export function App() {
           break;
         case "balloon":
           ds.deleteBalloon(String(sel.id));
+          break;
+        case "bom":
+          ds.deleteBomTable(String(sel.id));
+          break;
+        case "custom_table":
+          ds.deleteCustomTable(String(sel.id));
+          break;
+        case "scale_bar":
+          ds.deleteScaleBar(String(sel.id));
+          break;
+        case "compass":
+          ds.deleteCompass(String(sel.id));
           break;
         case "gdt":
           ds.deleteGdtFrame(String(sel.id));
@@ -894,6 +896,7 @@ export function App() {
         else if (lower === "p") useViewportStore.getState().setActiveTool("projected_view");
         else if (lower === "t") useViewportStore.getState().setActiveTool("text_note");
         else if (lower === "e") useViewportStore.getState().setActiveTool("modify_rotate");
+        else if (lower === "u") useViewportStore.getState().setActiveTool("rev_cloud_reverse");
         return;
       }
 

@@ -97,12 +97,22 @@ export class SectionViewTool implements ICadTool {
       this.commit(ctx);
       return true;
     }
+    if (ev.key === "Backspace") {
+      this.points.pop();
+      return true;
+    }
     if (ev.key === "Escape") {
       this.points = [];
       this.current = null;
       return true;
     }
     return false;
+  }
+
+  onDoubleClick(_ev: PointerEventMm, ctx: ToolContext): void {
+    if (this.points.length >= 2) {
+      this.commit(ctx);
+    }
   }
 
   getOverlaySegments(): ToolOverlaySegment[] {

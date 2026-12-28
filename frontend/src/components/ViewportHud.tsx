@@ -32,6 +32,7 @@ export function ViewportHud({
   const measured = useViewportStore((s) => s.measuredDistanceMm);
 
   const displayUnits = useDocumentStore((s) => s.doc.displayUnits ?? "mm");
+  const activeSheetId = useDocumentStore((s) => s.doc.activeSheetId);
   const activeView = useDocumentStore((s) =>
     s.doc.views.find((v) => v.id === s.doc.activeViewId)
   );
@@ -133,7 +134,9 @@ export function ViewportHud({
         <button
           className={`nav-btn wide ${workspaceMode === "sheet" ? "active" : ""}`}
           title="Toggle Sheet / Model Space"
-          onClick={() => setWorkspaceMode(workspaceMode === "sheet" ? "model" : "sheet")}
+          onClick={() =>
+            setWorkspaceMode(workspaceMode === "sheet" ? "model" : "sheet", activeSheetId)
+          }
         >
           {workspaceMode === "sheet" ? "SHEET" : "MODEL"}
         </button>

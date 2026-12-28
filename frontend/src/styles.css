@@ -494,6 +494,7 @@ select {
   border: 1px solid var(--border);
   border-radius: 3px;
   padding: 2px 6px;
+  white-space: nowrap;
   cursor: pointer;
   font-size: 10.5px;
   font-weight: 500;
@@ -936,6 +937,14 @@ select {
   font-size: 10.5px;
 }
 
+.tree-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .layer-item-rich {
   display: flex;
   flex-direction: column;
@@ -1160,6 +1169,8 @@ select {
   inset: 0;
   pointer-events: none;
   z-index: 2;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* Autodesk-style ViewCube */
@@ -1277,6 +1288,7 @@ select {
 .nav-btn.wide {
   padding: 0 8px;
   letter-spacing: 0.03em;
+  white-space: nowrap;
 }
 
 .nav-btn.caret {
@@ -1942,4 +1954,254 @@ button.tb-preset-card {
 .view-resize-handle:hover {
   fill: #0284c7;
 }
+
+/* ==========================================================================
+   Local Additions — Cursors, Tool Hint HUD, Overrides, Custom Tables & Notes
+   ========================================================================== */
+
+.cad-canvas.cursor-default {
+  cursor: default;
+}
+
+.cad-canvas.cursor-grab {
+  cursor: grab;
+}
+
+.cad-canvas.cursor-grabbing {
+  cursor: grabbing;
+}
+
+.cad-canvas.cursor-crosshair {
+  cursor: crosshair;
+}
+
+.tool-hud-pill {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 6;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--hud-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: var(--hud-shadow);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.tree-override-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--border);
+  font-size: 10.5px;
+}
+
+.tree-override-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.tree-override-field input[type="color"] {
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+  background: var(--input-bg);
+  cursor: pointer;
+}
+
+.tree-override-field .mini-select {
+  max-width: 110px;
+  height: 20px;
+  font-size: 10px;
+  background: var(--input-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+
+.tree-layer-badge {
+  display: inline-block;
+  margin-right: 4px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.subtab-bar {
+  display: flex;
+  gap: 2px;
+  padding: 4px 6px 0;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.subtab-btn {
+  flex: 1;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.subtab-btn:hover:not(.active) {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.subtab-btn.active {
+  background: var(--panel-bg);
+  border-color: var(--border);
+  color: var(--accent-text);
+}
+
+.bom-col-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  background: var(--chrome-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.bom-col-chip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bom-col-chip input {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 5px;
+  font-size: 10.5px;
+  background: var(--input-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+
+.bom-col-add {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bom-col-add input {
+  flex: 1;
+  min-width: 0;
+  padding: 2px 5px;
+  font-size: 10.5px;
+  background: var(--input-bg);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+
+.custom-tables-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding-bottom: 6px;
+}
+
+.custom-table-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 6px;
+  flex: 1;
+  min-height: 0;
+}
+
+.custom-grid-scroll {
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-elevated);
+  flex: 1;
+  min-height: 0;
+}
+
+.custom-edit-grid {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+}
+
+.custom-edit-grid th,
+.custom-edit-grid td {
+  border: 1px solid var(--border-subtle);
+  padding: 0;
+  min-width: 60px;
+}
+
+.custom-edit-grid th input {
+  width: 100%;
+  box-sizing: border-box;
+  border: none;
+  padding: 3px 4px;
+  background: var(--chrome-bg);
+  color: var(--text-primary);
+  font-weight: 700;
+  font-size: 10px;
+}
+
+.custom-edit-grid td input {
+  width: 100%;
+  box-sizing: border-box;
+  border: none;
+  padding: 3px 4px;
+  background: var(--input-bg);
+  color: var(--text-primary);
+  font-size: 10.5px;
+}
+
+.insp-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.insp-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 5px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
 

@@ -222,6 +222,16 @@ impl ProjectDb {
             insert_group("hatches", "hatch")?;
             insert_group("balloons", "balloon")?;
             insert_group("bomTables", "bom_table")?;
+            insert_group("customTables", "custom_table")?;
+            insert_group("scaleBars", "scale_bar")?;
+            insert_group("compasses", "compass")?;
+            insert_group("revisionClouds", "rev_cloud")?;
+            insert_group("leaderNotes", "leader_note")?;
+            insert_group("textNotes", "text_note")?;
+            insert_group("projectionSymbols", "projection_symbol")?;
+            insert_group("generalTables", "general_table")?;
+            insert_group("centerMarks", "center_mark")?;
+            insert_group("centerlines", "centerline")?;
 
             tx.execute("DELETE FROM bom_overrides", [])?;
             if let Some(overrides) = doc.get("bomOverrides").and_then(|v| v.as_object()) {

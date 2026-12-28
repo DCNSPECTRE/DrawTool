@@ -13,7 +13,7 @@ import {
   type SheetViewportTransform,
 } from "@/engine/webgl2Renderer";
 import { useDocumentStore } from "@/store/documentStore";
-import { useViewportStore } from "@/store/viewportStore";
+import { useViewportStore, type SelectionKind } from "@/store/viewportStore";
 import {
   DatumTagTool,
   GdtTool,
@@ -39,6 +39,7 @@ import {
   HoleCalloutTool,
   LeaderNoteTool,
   ProjectedViewTool,
+  ReverseCloudTool,
   RevisionCloudTool,
   SketchSplineTool,
   TextNoteTool,
@@ -95,6 +96,7 @@ toolRegistry.register(new CenterlineTool());
 toolRegistry.register(new TextNoteTool());
 toolRegistry.register(new LeaderNoteTool());
 toolRegistry.register(new RevisionCloudTool());
+toolRegistry.register(new ReverseCloudTool());
 toolRegistry.register(new GdtTool());
 toolRegistry.register(new DatumTagTool());
 toolRegistry.register(new SurfaceFinishTool());
@@ -112,6 +114,7 @@ const SHEET_SPACE_TOOLS = new Set<ToolId>([
   "text_note",
   "leader_note",
   "revision_cloud",
+  "rev_cloud_reverse",
 ]);
 
 function expandHiddenNodes(
@@ -198,6 +201,9 @@ export function CadViewport({
 
   const activeProjectionJobId = useViewportStore((s) => s.activeProjectionJobId);
   const projectionProgress = useViewportStore((s) => s.projectionProgress);
+  const activeTool = useViewportStore((s) => s.activeTool);
+  const activeToolHint = useViewportStore((s) => s.activeToolHint);
+  const [isPanning, setIsPanning] = useState(false);
 
   const snapRafRef = useRef<number>(0);
   const pendingPointerRef = useRef<{
@@ -247,6 +253,9 @@ export function CadViewport({
       getActiveSheetId: () => useDocumentStore.getState().doc.activeSheetId,
       getPxPerMm: () => useViewportStore.getState().pxPerMm * effScale,
       setStatusMessage: (msg) => useViewportStore.getState().setStatusMessage(msg),
+      setActiveToolHint: (hint) => useViewportStore.getState().setActiveToolHint(hint),
+      selectTyped: (kind, id) =>
+        useViewportStore.getState().setSelection({ kind: kind as SelectionKind, id }),
       addSketchEntity: (entity) => useDocumentStore.getState().addSketchEntity(entity),
       updateSketchEntity: (id, patch) =>
         useDocumentStore.getState().updateSketchEntity(id, patch),
@@ -397,6 +406,8 @@ export function CadViewport({
         hiddenNodeIds: hiddenExpanded,
         highlightedNodeIds: vp.highlightedNodeIds,
         selectedEntityId: vp.selectedEntityId,
+        nodeLayerOverrides: doc.nodeLayerOverrides,
+        nodeColorOverrides: doc.nodeColorOverrides,
         backgroundColor,
         sheetPaperRectMm: sheetCtx?.paperRect ?? null,
         sheetPaperColor: [1.0, 1.0, 1.0, 1.0],
@@ -459,6 +470,8 @@ export function CadViewport({
       if (
         state.doc.layers !== prev.doc.layers ||
         state.doc.hiddenNodeIds !== prev.doc.hiddenNodeIds ||
+        state.doc.nodeLayerOverrides !== prev.doc.nodeLayerOverrides ||
+        state.doc.nodeColorOverrides !== prev.doc.nodeColorOverrides ||
         state.doc.activeViewId !== prev.doc.activeViewId ||
         state.doc.activeSheetId !== prev.doc.activeSheetId ||
         state.doc.sheets !== prev.doc.sheets ||
@@ -471,7 +484,15 @@ export function CadViewport({
           state.doc.activeSheetId !== prev.doc.activeSheetId &&
           useViewportStore.getState().workspaceMode === "sheet"
         ) {
-          fitSheetNow();
+          const vpNow = useViewportStore.getState();
+          const hadSaved =
+            vpNow.activeSheetKey === state.doc.activeSheetId
+              ? Boolean(
+                  vpNow.hasVisitedSheet[state.doc.activeSheetId] &&
+                    vpNow.sheetCameras[state.doc.activeSheetId]
+                )
+              : vpNow.switchActiveSheetCamera(state.doc.activeSheetId);
+          if (!hadSaved) fitSheetNow();
         }
         scheduleRender();
       }
@@ -496,8 +517,11 @@ export function CadViewport({
 
       if (state.workspaceMode !== prev.workspaceMode) {
         if (state.workspaceMode === "sheet") {
-          fitSheetNow();
-        } else {
+          const activeId = useDocumentStore.getState().doc.activeSheetId;
+          if (!state.sheetCameras[activeId] || !state.hasVisitedSheet[activeId]) {
+            fitSheetNow();
+          }
+        } else if (!state.hasVisitedModel) {
           const snap = geometryStore.getSnapshot();
           if (snap.segmentCount > 0) {
             state.fitBounds(snap.bbox2d, canvas.clientWidth, canvas.clientHeight);
@@ -554,6 +578,20 @@ export function CadViewport({
     };
     window.addEventListener("keydown", onKeyDown);
 
+    const onNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const vp = useViewportStore.getState();
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left - rect.width * 0.5;
+      const sy = rect.height * 0.5 - (e.clientY - rect.top);
+      const beforeX = vp.cameraCenterXMm + sx / vp.pxPerMm;
+      const beforeY = vp.cameraCenterYMm + sy / vp.pxPerMm;
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      const nextPxPerMm = Math.max(1e-5, Math.min(200, vp.pxPerMm * factor));
+      vp.setCamera(beforeX - sx / nextPxPerMm, beforeY - sy / nextPxPerMm, nextPxPerMm);
+    };
+    canvas.addEventListener("wheel", onNativeWheel, { passive: false });
+
     const resize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const cw = canvas.clientWidth;
@@ -585,6 +623,7 @@ export function CadViewport({
       disposed = true;
       scheduleRenderRef.current = () => {};
       window.removeEventListener("keydown", onKeyDown);
+      canvas.removeEventListener("wheel", onNativeWheel);
       if (renderRafId !== 0) cancelAnimationFrame(renderRafId);
       if (snapRafRef.current !== 0) {
         cancelAnimationFrame(snapRafRef.current);
@@ -667,6 +706,7 @@ export function CadViewport({
         camX: vp.cameraCenterXMm,
         camY: vp.cameraCenterYMm,
       };
+      setIsPanning(true);
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
@@ -799,32 +839,80 @@ export function CadViewport({
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (panDragRef.current.active) {
       panDragRef.current.active = false;
+      setIsPanning(false);
       e.currentTarget.releasePointerCapture(e.pointerId);
+      return;
     }
+    const vp = useViewportStore.getState();
+    const pt = screenToModelMm(e.clientX, e.clientY);
+    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
+    const snapped =
+      !isSheetSpace && vp.snapEnabled && vp.activeSnap
+        ? vp.activeSnap.pointMm
+        : applyGridAndOrtho(rawTarget, e.shiftKey, isSheetSpace);
+    const tool = toolRegistry.get(vp.activeTool);
+    tool.onPointerUp?.(
+      {
+        worldMm: snapped,
+        sheetMm: { x: pt.sheetX, y: pt.sheetY },
+        screenX: pt.localX,
+        screenY: pt.localY,
+        button: e.button,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+      },
+      buildToolContext()
+    );
+    setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
+    scheduleRenderRef.current();
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const vp = useViewportStore.getState();
-    const before = screenToCameraMm(e.clientX, e.clientY);
-    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-    const nextPxPerMm = Math.max(1e-5, Math.min(200, vp.pxPerMm * factor));
-    const canvas = canvasRef.current!;
-    const rect = canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left - rect.width * 0.5;
-    const sy = rect.height * 0.5 - (e.clientY - rect.top);
-    vp.setCamera(before.x - sx / nextPxPerMm, before.y - sy / nextPxPerMm, nextPxPerMm);
+    const pt = screenToModelMm(e.clientX, e.clientY);
+    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
+    const snapped =
+      !isSheetSpace && vp.snapEnabled && vp.activeSnap
+        ? vp.activeSnap.pointMm
+        : applyGridAndOrtho(rawTarget, e.shiftKey, isSheetSpace);
+    const tool = toolRegistry.get(vp.activeTool);
+    tool.onDoubleClick?.(
+      {
+        worldMm: snapped,
+        sheetMm: { x: pt.sheetX, y: pt.sheetY },
+        screenX: pt.localX,
+        screenY: pt.localY,
+        button: e.button,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+      },
+      buildToolContext()
+    );
+    setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
+    scheduleRenderRef.current();
   };
+
+  const cursorClass = isPanning
+    ? "cursor-grabbing"
+    : activeTool === "pan"
+    ? "cursor-grab"
+    : activeTool === "select"
+    ? "cursor-default"
+    : "cursor-crosshair";
 
   return (
     <div className="viewport-stage">
       <canvas
         ref={canvasRef}
-        className="cad-canvas"
+        className={`cad-canvas ${cursorClass}`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onWheel={handleWheel}
+        onDoubleClick={handleDoubleClick}
         onContextMenu={(e) => e.preventDefault()}
       />
       <VectorOverlayLayer
@@ -835,6 +923,7 @@ export function CadViewport({
         onDoubleClickTitleBlock={onOpenTitleBlockModal}
       />
       {hud}
+      {activeToolHint && <div className="tool-hud-pill">{activeToolHint}</div>}
       {activeProjectionJobId !== null && (
         <div className="progress-overlay">
           <div className="progress-bar-track">
