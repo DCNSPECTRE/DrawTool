@@ -282,6 +282,8 @@ export interface LeaderNoteEntity {
   elbowMm: Point2DMm;
   text: string;
   fontSizeMm: number;
+  arrowStyle?: "closed_filled" | "open" | "dot" | "none";
+  rgba?: number;
 }
 
 export interface RevisionCloudEntity {
@@ -293,6 +295,11 @@ export interface RevisionCloudEntity {
   p1: Point2DMm;
   arcRadiusMm?: number;
   label?: string;
+  points?: Point2DMm[];
+  closed?: boolean;
+  arcChordMm?: number;
+  inverted?: boolean;
+  rgba?: number;
 }
 
 export interface GeneralTableEntity {
@@ -304,6 +311,46 @@ export interface GeneralTableEntity {
   rows: string[][];
   colWidthsMm?: number[];
   rowHeightMm?: number;
+}
+
+export interface CustomTableColumn {
+  id: string;
+  header: string;
+  widthMm: number;
+}
+
+export interface CustomTable {
+  id: string;
+  sheetId: string;
+  title: string;
+  originMm: Point2DMm;
+  columns: CustomTableColumn[];
+  rows: string[][];
+  rowHeightMm?: number;
+  layerId?: number;
+}
+
+export interface ScaleBarAnnotation {
+  id: string;
+  sheetId: string;
+  viewId?: number;
+  originMm: Point2DMm;
+  widthMm: number;
+  heightMm: number;
+  divisions: number;
+  units: "mm" | "m" | "ft";
+  label?: string;
+  style: "alternating" | "ticks";
+}
+
+export interface CompassAnnotation {
+  id: string;
+  sheetId: string;
+  originMm: Point2DMm;
+  radiusMm: number;
+  rotationDeg: number;
+  style: "north_arrow" | "compass_rose";
+  label?: string;
 }
 
 // 4. Associative BOM, Ballooning & Tables
@@ -345,11 +392,19 @@ export interface BomOverride {
   customProperties?: Record<string, string>;
 }
 
+export interface BomTableColumn {
+  key: string;
+  header: string;
+  widthMm: number;
+}
+
 export interface BomTable {
   id: string;
   sheetId: string;
   title?: string;
   columnWidthsMm?: number[];
+  columns?: BomTableColumn[];
+  isCustom?: boolean;
   originMm: Point2DMm;
   rows: BomRow[];
 }
@@ -740,6 +795,8 @@ export interface VectorExportOverlayPayload {
   extraViews?: VectorExportExtraView[];
   layers: VectorExportLayerConfig[];
   hiddenNodeIds: number[];
+  nodeLayerOverrides?: Record<string, number>;
+  nodeColorOverrides?: Record<string, number>;
   lines: VectorExportLine[];
   polylines: VectorExportPolyline[];
   circles: VectorExportCircle[];

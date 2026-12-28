@@ -58,6 +58,8 @@ uniform float uPxPerMm;
 uniform usampler2D uLayerLutTex;
 uniform usampler2D uEntityStateTex;
 uniform uint uEntityMaxId;
+uniform usampler2D uEntityOverrideTex;
+uniform uint uEntityOverrideMaxId;
 uniform int uIsOverlay;
 uniform int uDisplayMode;
 uniform float uRotationRad;
@@ -116,7 +118,14 @@ void main() {
     return;
   }
 
-  uint lid = min(aLayerId, uint(${MAX_LUT_LAYERS - 1}));
+  uvec4 ov = uvec4(0u);
+  if (uIsOverlay == 0 && aEntityId <= uEntityOverrideMaxId) {
+    ivec2 oc = ivec2(int(aEntityId & 1023u), int(aEntityId >> 10u));
+    ov = texelFetch(uEntityOverrideTex, oc, 0);
+  }
+
+  uint effectiveLayerId = (uIsOverlay == 0 && ov.r != 0u) ? ov.g : aLayerId;
+  uint lid = min(effectiveLayerId, uint(${MAX_LUT_LAYERS - 1}));
   ivec2 lc = ivec2(int(lid & 255u), int(lid >> 8u));
   uvec4 lut = texelFetch(uLayerLutTex, lc, 0);
 
@@ -169,6 +178,8 @@ void main() {
   } else if (uIsOverlay == 0 && uDisplayMode == 3) {
     // Crisp charcoal edge overlay on shaded color views
     vColor = vec4(0.12, 0.16, 0.23, 0.92);
+  } else if (uIsOverlay == 0 && ov.b != 0u) {
+    vColor = unpackRgba(ov.a);
   } else if (uIsOverlay == 0 && lut.g != 0u) {
     vColor = unpackRgba(lut.g);
   } else {
@@ -239,6 +250,8 @@ uniform float uRotationRad;
 uniform usampler2D uLayerLutTex;
 uniform usampler2D uEntityStateTex;
 uniform uint uEntityMaxId;
+uniform usampler2D uEntityOverrideTex;
+uniform uint uEntityOverrideMaxId;
 
 out vec4 vColor;
 
@@ -262,7 +275,14 @@ void main() {
     }
   }
 
-  uint lid = min(aLayerId, uint(${MAX_LUT_LAYERS - 1}));
+  uvec4 ov = uvec4(0u);
+  if (aEntityId <= uEntityOverrideMaxId) {
+    ivec2 oc = ivec2(int(aEntityId & 1023u), int(aEntityId >> 10u));
+    ov = texelFetch(uEntityOverrideTex, oc, 0);
+  }
+
+  uint effectiveLayerId = (ov.r != 0u) ? ov.g : aLayerId;
+  uint lid = min(effectiveLayerId, uint(${MAX_LUT_LAYERS - 1}));
   ivec2 lc = ivec2(int(lid & 255u), int(lid >> 8u));
   uvec4 lut = texelFetch(uLayerLutTex, lc, 0);
   if (lut.r == 0u) {
@@ -282,6 +302,12 @@ void main() {
   gl_Position = vec4(ndc, 0.0, 1.0);
 
   vec4 col = unpackRgba(aRgba);
+  if (ov.b != 0u) {
+    vec4 customCol = unpackRgba(ov.a);
+    float baseLum = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+    float shade = mix(0.62, 1.15, clamp(baseLum, 0.0, 1.0));
+    col = vec4(clamp(customCol.rgb * shade, 0.0, 1.0), max(customCol.a, col.a));
+  }
   if ((entityState & 2u) != 0u) {
     col = mix(col, vec4(0.22, 0.85, 0.98, 1.0), 0.35);
   } else if (uGrayscale != 0) {
@@ -363,6 +389,8 @@ export interface RenderParams {
   hiddenNodeIds?: readonly number[];
   highlightedNodeIds?: readonly number[];
   selectedEntityId?: number | null;
+  nodeLayerOverrides?: Record<number, number>;
+  nodeColorOverrides?: Record<number, number>;
   backgroundColor?: [number, number, number, number];
   sheetPaperRectMm?: [number, number, number, number] | null;
   sheetPaperColor?: [number, number, number, number];
@@ -420,6 +448,11 @@ export class WebGL2CadRenderer {
   private entityStateMaxId = 0;
   private lastEntityKey = "";
 
+  private readonly entityOverrideTex: WebGLTexture;
+  private entityOverrideHeight = 1;
+  private entityOverrideMaxId = 0;
+  private lastOverrideKey = "";
+
   // Line shader uniforms
   private readonly uViewportSizePx: WebGLUniformLocation | null;
   private readonly uCameraOffsetRtc: WebGLUniformLocation | null;
@@ -427,6 +460,8 @@ export class WebGL2CadRenderer {
   private readonly uLayerLutTex: WebGLUniformLocation | null;
   private readonly uEntityStateTex: WebGLUniformLocation | null;
   private readonly uEntityMaxId: WebGLUniformLocation | null;
+  private readonly uEntityOverrideTex: WebGLUniformLocation | null;
+  private readonly uEntityOverrideMaxId: WebGLUniformLocation | null;
   private readonly uIsOverlay: WebGLUniformLocation | null;
   private readonly uDisplayMode: WebGLUniformLocation | null;
   private readonly uRotationRad: WebGLUniformLocation | null;
@@ -441,6 +476,8 @@ export class WebGL2CadRenderer {
   private readonly usLayerLutTex: WebGLUniformLocation | null;
   private readonly usEntityStateTex: WebGLUniformLocation | null;
   private readonly usEntityMaxId: WebGLUniformLocation | null;
+  private readonly usEntityOverrideTex: WebGLUniformLocation | null;
+  private readonly usEntityOverrideMaxId: WebGLUniformLocation | null;
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", {
@@ -462,6 +499,8 @@ export class WebGL2CadRenderer {
     this.uLayerLutTex = gl.getUniformLocation(this.program, "uLayerLutTex");
     this.uEntityStateTex = gl.getUniformLocation(this.program, "uEntityStateTex");
     this.uEntityMaxId = gl.getUniformLocation(this.program, "uEntityMaxId");
+    this.uEntityOverrideTex = gl.getUniformLocation(this.program, "uEntityOverrideTex");
+    this.uEntityOverrideMaxId = gl.getUniformLocation(this.program, "uEntityOverrideMaxId");
     this.uIsOverlay = gl.getUniformLocation(this.program, "uIsOverlay");
     this.uDisplayMode = gl.getUniformLocation(this.program, "uDisplayMode");
     this.uRotationRad = gl.getUniformLocation(this.program, "uRotationRad");
@@ -475,6 +514,8 @@ export class WebGL2CadRenderer {
     this.usLayerLutTex = gl.getUniformLocation(this.shadeProgram, "uLayerLutTex");
     this.usEntityStateTex = gl.getUniformLocation(this.shadeProgram, "uEntityStateTex");
     this.usEntityMaxId = gl.getUniformLocation(this.shadeProgram, "uEntityMaxId");
+    this.usEntityOverrideTex = gl.getUniformLocation(this.shadeProgram, "uEntityOverrideTex");
+    this.usEntityOverrideMaxId = gl.getUniformLocation(this.shadeProgram, "uEntityOverrideMaxId");
 
     const quadCorners = new Float32Array([
       0, -1, 1, -1, 1, 1,
@@ -523,6 +564,18 @@ export class WebGL2CadRenderer {
     gl.texImage2D(
       gl.TEXTURE_2D, 0, gl.R8UI, ENTITY_TEX_W, 1, 0,
       gl.RED_INTEGER, gl.UNSIGNED_BYTE, new Uint8Array(ENTITY_TEX_W)
+    );
+
+    // RGBA32UI 2D Entity Override texture (r=hasLayer, g=layerId, b=hasColor, a=packedRgba)
+    this.entityOverrideTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, this.entityOverrideTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D, 0, gl.RGBA32UI, ENTITY_TEX_W, 1, 0,
+      gl.RGBA_INTEGER, gl.UNSIGNED_INT, new Uint32Array(ENTITY_TEX_W * 4)
     );
 
     gl.enable(gl.BLEND);
@@ -685,6 +738,67 @@ export class WebGL2CadRenderer {
     }
   }
 
+  private uploadEntityOverrides(
+    layerOverrides: Record<number, number> | undefined,
+    colorOverrides: Record<number, number> | undefined
+  ): void {
+    const lEntries = layerOverrides ? Object.entries(layerOverrides) : [];
+    const cEntries = colorOverrides ? Object.entries(colorOverrides) : [];
+    const key =
+      lEntries.map(([k, v]) => `${k}:${v}`).join(",") +
+      "|" +
+      cEntries.map(([k, v]) => `${k}:${v >>> 0}`).join(",");
+    if (key === this.lastOverrideKey) return;
+    this.lastOverrideKey = key;
+
+    let maxId = 0;
+    const maxCap = ENTITY_TEX_W * ENTITY_TEX_MAX_H;
+    for (const [k] of lEntries) {
+      const id = Number(k);
+      if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
+    }
+    for (const [k] of cEntries) {
+      const id = Number(k);
+      if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
+    }
+
+    const needH = Math.min(ENTITY_TEX_MAX_H, Math.max(1, Math.ceil((maxId + 1) / ENTITY_TEX_W)));
+    const buf = new Uint32Array(ENTITY_TEX_W * needH * 4);
+    for (const [k, v] of lEntries) {
+      const id = Number(k);
+      if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
+        const o = id * 4;
+        buf[o] = 1;
+        buf[o + 1] = v >>> 0;
+      }
+    }
+    for (const [k, v] of cEntries) {
+      const id = Number(k);
+      if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
+        const o = id * 4;
+        buf[o + 2] = 1;
+        buf[o + 3] = v >>> 0;
+      }
+    }
+
+    this.entityOverrideMaxId = ENTITY_TEX_W * needH - 1;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.entityOverrideTex);
+    if (needH !== this.entityOverrideHeight) {
+      this.entityOverrideHeight = needH;
+      gl.texImage2D(
+        gl.TEXTURE_2D, 0, gl.RGBA32UI, ENTITY_TEX_W, needH, 0,
+        gl.RGBA_INTEGER, gl.UNSIGNED_INT, buf
+      );
+    } else {
+      gl.texSubImage2D(
+        gl.TEXTURE_2D, 0, 0, 0, ENTITY_TEX_W, needH,
+        gl.RGBA_INTEGER, gl.UNSIGNED_INT, buf
+      );
+    }
+  }
+
   private drawViewPass(
     viewId: number,
     snapshot: GeometryStoreSnapshot,
@@ -777,6 +891,8 @@ export class WebGL2CadRenderer {
       gl.uniform1i(this.usLayerLutTex, 0);
       gl.uniform1i(this.usEntityStateTex, 1);
       gl.uniform1ui(this.usEntityMaxId, this.entityStateMaxId);
+      gl.uniform1i(this.usEntityOverrideTex, 2);
+      gl.uniform1ui(this.usEntityOverrideMaxId, this.entityOverrideMaxId);
       gl.uniform2f(this.usViewportSizePx, viewportWidthPx, viewportHeightPx);
       gl.uniform2f(
         this.usCameraOffsetShade,
@@ -798,6 +914,8 @@ export class WebGL2CadRenderer {
       gl.uniform1i(this.uLayerLutTex, 0);
       gl.uniform1i(this.uEntityStateTex, 1);
       gl.uniform1ui(this.uEntityMaxId, this.entityStateMaxId);
+      gl.uniform1i(this.uEntityOverrideTex, 2);
+      gl.uniform1ui(this.uEntityOverrideMaxId, this.entityOverrideMaxId);
       gl.uniform2f(this.uViewportSizePx, viewportWidthPx, viewportHeightPx);
       gl.uniform2f(
         this.uCameraOffsetRtc,
@@ -861,6 +979,7 @@ export class WebGL2CadRenderer {
       params.highlightedNodeIds ?? [],
       params.selectedEntityId ?? null
     );
+    this.uploadEntityOverrides(params.nodeLayerOverrides, params.nodeColorOverrides);
 
     if (params.views && params.views.length > 0) {
       // Prune stale cached views
@@ -905,6 +1024,8 @@ export class WebGL2CadRenderer {
     gl.uniform1i(this.uLayerLutTex, 0);
     gl.uniform1i(this.uEntityStateTex, 1);
     gl.uniform1ui(this.uEntityMaxId, this.entityStateMaxId);
+    gl.uniform1i(this.uEntityOverrideTex, 2);
+    gl.uniform1ui(this.uEntityOverrideMaxId, this.entityOverrideMaxId);
     gl.uniform2f(this.uViewportSizePx, viewportWidthPx, viewportHeightPx);
     gl.uniform2f(
       this.uCameraOffsetRtc,
@@ -1006,6 +1127,7 @@ export class WebGL2CadRenderer {
     this.viewCache.clear();
     gl.deleteTexture(this.layerLutTex);
     gl.deleteTexture(this.entityStateTex);
+    gl.deleteTexture(this.entityOverrideTex);
     gl.deleteBuffer(this.quadVbo);
     gl.deleteBuffer(this.overlayEndpointsVbo);
     gl.deleteBuffer(this.overlayRgbaVbo);

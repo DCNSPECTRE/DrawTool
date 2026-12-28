@@ -38,6 +38,7 @@ export type ToolId =
   | "text_note"
   | "leader_note"
   | "revision_cloud"
+  | "rev_cloud_reverse"
   | "dimension_chain"
   | "hole_callout"
   | "sketch_spline"
@@ -123,6 +124,9 @@ export interface ToolContext {
   getActiveSheetId?: () => string;
   getPxPerMm?: () => number;
   setStatusMessage?: (msg: string) => void;
+  getActiveToolHint?: () => string | null;
+  setActiveToolHint?: (hint: string | null) => void;
+  selectTyped?: (kind: string, id: string | number) => void;
   addSketchEntity?: (entity: SketchEntity) => void;
   updateSketchEntity?: (id: string, patch: Partial<SketchEntity>) => void;
   deleteSketchEntity?: (id: string) => void;
@@ -156,6 +160,7 @@ export interface ICadTool {
   onPointerDown?(ev: PointerEventMm, ctx: ToolContext): void;
   onPointerMove?(ev: PointerEventMm, ctx: ToolContext): void;
   onPointerUp?(ev: PointerEventMm, ctx: ToolContext): void;
+  onDoubleClick?(ev: PointerEventMm, ctx: ToolContext): void;
   onKeyDown?(ev: KeyEventInfo, ctx: ToolContext): boolean | void;
   getOverlaySegments?(): ToolOverlaySegment[];
   getPreviewAnnotations?(): ToolPreviewAnnotation[];

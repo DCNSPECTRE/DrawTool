@@ -8,6 +8,8 @@ import {
   type BomTable,
   type CenterlineEntity,
   type CenterMarkEntity,
+  type CompassAnnotation,
+  type CustomTable,
   type CutSectionLoop,
   type DatumTag,
   type DimensionEntity,
@@ -28,6 +30,7 @@ import {
   type ProjectionTier,
   type RevisionCloudEntity,
   type RevisionTable,
+  type ScaleBarAnnotation,
   type SketchEntity,
   type StandardViewOrientation,
   type SurfaceFinishSymbol,
@@ -125,10 +128,15 @@ export interface CadDocumentData {
   activeViewId: number;
   xcafNodes: XcafTreeNode[];
   hiddenNodeIds: number[];
+  nodeLayerOverrides: Record<number, number>;
+  nodeColorOverrides: Record<number, number>;
   dimensions: DimensionEntity[];
   balloons: BalloonCallout[];
   bomTables: BomTable[];
   bomOverrides: Record<string, BomOverride>;
+  customTables: CustomTable[];
+  scaleBars: ScaleBarAnnotation[];
+  compasses: CompassAnnotation[];
   sketchEntities: SketchEntity[];
   hatches: HatchRegion[];
   // Day-1 extended drafting schemas (optional arrays preserved across round-trips)
@@ -286,10 +294,15 @@ function createInitialDocument(): CadDocumentData {
       },
     ],
     hiddenNodeIds: [],
+    nodeLayerOverrides: {},
+    nodeColorOverrides: {},
     dimensions: [],
     balloons: [],
     bomTables: [],
     bomOverrides: {},
+    customTables: [],
+    scaleBars: [],
+    compasses: [],
     sketchEntities: [],
     hatches: [],
   };
@@ -357,6 +370,13 @@ export interface DocumentStoreState {
   updateLayer: (layerId: number, patch: Partial<Omit<LayerEntry, "id">>) => void;
   deleteLayer: (layerId: number) => void;
   applyAutoLayers: (layers: LayerTable) => void;
+  applyAutoColorAndLayers: (
+    layers: LayerTable,
+    nodeLayerMap: Map<number, number>,
+    nodeColorMap?: Map<number, number>
+  ) => void;
+  assignNodesToLayer: (nodeIds: number[], layerId: number | null) => void;
+  setNodesColorOverride: (nodeIds: number[], rgba: number | null) => void;
 
   // Assembly node visibility
   setHiddenNodeIds: (nodeIds: number[]) => void;
@@ -411,6 +431,19 @@ export interface DocumentStoreState {
   updateBalloon: (id: string, patch: Partial<Omit<BalloonCallout, "id">>) => void;
   deleteBalloon: (id: string) => void;
   renumberBalloons: (updates: Array<{ id: string; itemNumber: number; quantity?: number }>) => void;
+
+  // Custom Tables
+  upsertCustomTable: (table: CustomTable) => void;
+  updateCustomTable: (id: string, patch: Partial<Omit<CustomTable, "id">>) => void;
+  deleteCustomTable: (id: string) => void;
+
+  // Scale Bars & Compasses (movable sheet elements)
+  addScaleBar: (bar: ScaleBarAnnotation) => void;
+  updateScaleBar: (id: string, patch: Partial<Omit<ScaleBarAnnotation, "id">>) => void;
+  deleteScaleBar: (id: string) => void;
+  addCompass: (compass: CompassAnnotation) => void;
+  updateCompass: (id: string, patch: Partial<Omit<CompassAnnotation, "id">>) => void;
+  deleteCompass: (id: string) => void;
 
   // Phase 3: Custom title block replacement & manufacturing symbols/tables
   applyTitleBlockTemplate: (sheetId: string, template: TitleBlockTemplate, applyToAll?: boolean) => void;
@@ -588,6 +621,18 @@ export const useDocumentStore = create<DocumentStoreState>()(
                 )
               )
             : [],
+          nodeLayerOverrides:
+            raw.nodeLayerOverrides &&
+            typeof raw.nodeLayerOverrides === "object" &&
+            !Array.isArray(raw.nodeLayerOverrides)
+              ? deepClone(raw.nodeLayerOverrides)
+              : {},
+          nodeColorOverrides:
+            raw.nodeColorOverrides &&
+            typeof raw.nodeColorOverrides === "object" &&
+            !Array.isArray(raw.nodeColorOverrides)
+              ? deepClone(raw.nodeColorOverrides)
+              : {},
           dimensions: Array.isArray(raw.dimensions) ? deepClone(raw.dimensions) : [],
           balloons: Array.isArray(raw.balloons) ? deepClone(raw.balloons) : [],
           bomTables: Array.isArray(raw.bomTables) ? deepClone(raw.bomTables) : [],
@@ -597,6 +642,9 @@ export const useDocumentStore = create<DocumentStoreState>()(
             !Array.isArray(raw.bomOverrides)
               ? deepClone(raw.bomOverrides)
               : {},
+          customTables: Array.isArray(raw.customTables) ? deepClone(raw.customTables) : [],
+          scaleBars: Array.isArray(raw.scaleBars) ? deepClone(raw.scaleBars) : [],
+          compasses: Array.isArray(raw.compasses) ? deepClone(raw.compasses) : [],
           sketchEntities: Array.isArray(raw.sketchEntities) ? deepClone(raw.sketchEntities) : [],
           hatches: Array.isArray(raw.hatches) ? deepClone(raw.hatches) : [],
           schemaVersion: 1,
@@ -616,6 +664,10 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (Array.isArray(raw.symbolBlocks)) hydrated.symbolBlocks = deepClone(raw.symbolBlocks);
         if (Array.isArray(raw.symbolInstances)) {
           hydrated.symbolInstances = deepClone(raw.symbolInstances);
+        }
+        if (Array.isArray(raw.leaderNotes)) hydrated.leaderNotes = deepClone(raw.leaderNotes);
+        if (Array.isArray(raw.revisionClouds)) {
+          hydrated.revisionClouds = deepClone(raw.revisionClouds);
         }
 
         state.doc = hydrated;
@@ -763,6 +815,97 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
           revert: (d) => {
             d.layers = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    applyAutoColorAndLayers: (layers, nodeLayerMap, nodeColorMap) =>
+      set((state) => {
+        const prevLayers = deepClone(state.doc.layers);
+        const prevNodeLayers = deepClone(state.doc.nodeLayerOverrides);
+        const prevNodeColors = deepClone(state.doc.nodeColorOverrides);
+        const nextLayers = deepClone(layers);
+        const nextNodeLayers = { ...prevNodeLayers };
+        nodeLayerMap.forEach((layerId, nodeId) => {
+          nextNodeLayers[nodeId] = layerId;
+        });
+        const nextNodeColors = { ...prevNodeColors };
+        if (nodeColorMap) {
+          nodeColorMap.forEach((rgba, nodeId) => {
+            nextNodeColors[nodeId] = rgba >>> 0;
+          });
+        }
+        if (
+          deepEqual(prevLayers, nextLayers) &&
+          deepEqual(prevNodeLayers, nextNodeLayers) &&
+          deepEqual(prevNodeColors, nextNodeColors)
+        ) {
+          return;
+        }
+        const cmd: DocumentCommand = {
+          label: "Auto-color and layer from 3D model",
+          apply: (d) => {
+            d.layers = deepClone(nextLayers);
+            d.nodeLayerOverrides = deepClone(nextNodeLayers);
+            d.nodeColorOverrides = deepClone(nextNodeColors);
+          },
+          revert: (d) => {
+            d.layers = deepClone(prevLayers);
+            d.nodeLayerOverrides = deepClone(prevNodeLayers);
+            d.nodeColorOverrides = deepClone(prevNodeColors);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    assignNodesToLayer: (nodeIds, layerId) =>
+      set((state) => {
+        const unique = normalizeNodeIds(nodeIds);
+        if (unique.length === 0) return;
+        const prev = deepClone(state.doc.nodeLayerOverrides);
+        const next = deepClone(prev);
+        for (const id of unique) {
+          if (layerId === null) delete next[id];
+          else next[id] = layerId;
+        }
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: layerId === null ? "Clear node layer assignment" : `Assign nodes to layer ${layerId}`,
+          apply: (d) => {
+            d.nodeLayerOverrides = deepClone(next);
+          },
+          revert: (d) => {
+            d.nodeLayerOverrides = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    setNodesColorOverride: (nodeIds, rgba) =>
+      set((state) => {
+        const unique = normalizeNodeIds(nodeIds);
+        if (unique.length === 0) return;
+        const prev = deepClone(state.doc.nodeColorOverrides);
+        const next = deepClone(prev);
+        for (const id of unique) {
+          if (rgba === null) delete next[id];
+          else next[id] = rgba >>> 0;
+        }
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: rgba === null ? "Reset node color override" : "Set custom node color",
+          apply: (d) => {
+            d.nodeColorOverrides = deepClone(next);
+          },
+          revert: (d) => {
+            d.nodeColorOverrides = deepClone(prev);
           },
         };
         cmd.apply(state.doc);
@@ -1607,6 +1750,194 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
           revert: (d) => {
             d.balloons = deepClone(prevBalloons);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    upsertCustomTable: (table) =>
+      set((state) => {
+        const idx = state.doc.customTables.findIndex((t) => t.id === table.id);
+        const prev = idx !== -1 ? deepClone(state.doc.customTables[idx]) : undefined;
+        const next = deepClone(table);
+        if (prev && deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: prev ? `Update table "${next.title}"` : `Add table "${next.title}"`,
+          apply: (d) => {
+            const i = d.customTables.findIndex((t) => t.id === next.id);
+            if (i !== -1) d.customTables[i] = deepClone(next);
+            else d.customTables.push(deepClone(next));
+          },
+          revert: (d) => {
+            if (prev) {
+              const i = d.customTables.findIndex((t) => t.id === prev.id);
+              if (i !== -1) d.customTables[i] = deepClone(prev);
+              else d.customTables.splice(Math.min(idx, d.customTables.length), 0, deepClone(prev));
+            } else {
+              d.customTables = d.customTables.filter((t) => t.id !== next.id);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    updateCustomTable: (id, patch) =>
+      set((state) => {
+        const idx = state.doc.customTables.findIndex((t) => t.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(state.doc.customTables[idx]);
+        const next: CustomTable = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: `Update table "${prev.title}"`,
+          apply: (d) => {
+            const i = d.customTables.findIndex((t) => t.id === id);
+            if (i !== -1) d.customTables[i] = deepClone(next);
+          },
+          revert: (d) => {
+            const i = d.customTables.findIndex((t) => t.id === id);
+            if (i !== -1) d.customTables[i] = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteCustomTable: (id) =>
+      set((state) => {
+        const idx = state.doc.customTables.findIndex((t) => t.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(state.doc.customTables[idx]);
+        const cmd: DocumentCommand = {
+          label: `Delete table "${prev.title}"`,
+          apply: (d) => {
+            d.customTables = d.customTables.filter((t) => t.id !== id);
+          },
+          revert: (d) => {
+            d.customTables.splice(Math.min(idx, d.customTables.length), 0, deepClone(prev));
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addScaleBar: (bar) =>
+      set((state) => {
+        const next = deepClone(bar);
+        const cmd: DocumentCommand = {
+          label: "Add scale bar",
+          apply: (d) => {
+            d.scaleBars.push(deepClone(next));
+          },
+          revert: (d) => {
+            d.scaleBars = d.scaleBars.filter((x) => x.id !== next.id);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    updateScaleBar: (id, patch) =>
+      set((state) => {
+        const idx = state.doc.scaleBars.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(state.doc.scaleBars[idx]);
+        const next: ScaleBarAnnotation = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: "Update scale bar",
+          apply: (d) => {
+            const i = d.scaleBars.findIndex((x) => x.id === id);
+            if (i !== -1) d.scaleBars[i] = deepClone(next);
+          },
+          revert: (d) => {
+            const i = d.scaleBars.findIndex((x) => x.id === id);
+            if (i !== -1) d.scaleBars[i] = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteScaleBar: (id) =>
+      set((state) => {
+        const idx = state.doc.scaleBars.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(state.doc.scaleBars[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete scale bar",
+          apply: (d) => {
+            d.scaleBars = d.scaleBars.filter((x) => x.id !== id);
+          },
+          revert: (d) => {
+            d.scaleBars.splice(Math.min(idx, d.scaleBars.length), 0, deepClone(prev));
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    addCompass: (compass) =>
+      set((state) => {
+        const next = deepClone(compass);
+        const cmd: DocumentCommand = {
+          label: "Add compass",
+          apply: (d) => {
+            d.compasses.push(deepClone(next));
+          },
+          revert: (d) => {
+            d.compasses = d.compasses.filter((x) => x.id !== next.id);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    updateCompass: (id, patch) =>
+      set((state) => {
+        const idx = state.doc.compasses.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(state.doc.compasses[idx]);
+        const next: CompassAnnotation = deepClone({ ...prev, ...deepClone(patch), id });
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: "Update compass",
+          apply: (d) => {
+            const i = d.compasses.findIndex((x) => x.id === id);
+            if (i !== -1) d.compasses[i] = deepClone(next);
+          },
+          revert: (d) => {
+            const i = d.compasses.findIndex((x) => x.id === id);
+            if (i !== -1) d.compasses[i] = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteCompass: (id) =>
+      set((state) => {
+        const idx = state.doc.compasses.findIndex((x) => x.id === id);
+        if (idx === -1) return;
+        const prev = deepClone(state.doc.compasses[idx]);
+        const cmd: DocumentCommand = {
+          label: "Delete compass",
+          apply: (d) => {
+            d.compasses = d.compasses.filter((x) => x.id !== id);
+          },
+          revert: (d) => {
+            d.compasses.splice(Math.min(idx, d.compasses.length), 0, deepClone(prev));
           },
         };
         cmd.apply(state.doc);

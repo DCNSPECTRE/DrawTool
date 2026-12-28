@@ -13,17 +13,42 @@ interface FlatTreeRow {
   isExpanded: boolean;
 }
 
+function rgbaToHex(rgba: number): string {
+  const r = (rgba & 0xff).toString(16).padStart(2, "0");
+  const g = ((rgba >>> 8) & 0xff).toString(16).padStart(2, "0");
+  const b = ((rgba >>> 16) & 0xff).toString(16).padStart(2, "0");
+  return `#${r}${g}${b}`;
+}
+
+function hexToRgba(hex: string): number {
+  const clean = hex.replace("#", "");
+  const r = parseInt(clean.slice(0, 2), 16) || 0;
+  const g = parseInt(clean.slice(2, 4), 16) || 0;
+  const b = parseInt(clean.slice(4, 6), 16) || 0;
+  return ((0xff << 24) | (b << 16) | (g << 8) | r) >>> 0;
+}
+
 export function AssemblyTreePanel() {
   const nodes = useDocumentStore((s) => s.doc.xcafNodes);
   const projectName = useDocumentStore((s) => s.doc.projectName);
   const hiddenNodeIds = useDocumentStore((s) => s.doc.hiddenNodeIds);
+  const layers = useDocumentStore((s) => s.doc.layers);
+  const nodeLayerOverrides = useDocumentStore((s) => s.doc.nodeLayerOverrides);
+  const nodeColorOverrides = useDocumentStore((s) => s.doc.nodeColorOverrides);
   const toggleNodesVisibility = useDocumentStore((s) => s.toggleNodesVisibility);
   const isolateNodes = useDocumentStore((s) => s.isolateNodes);
   const showAllNodes = useDocumentStore((s) => s.showAllNodes);
+  const assignNodesToLayer = useDocumentStore((s) => s.assignNodesToLayer);
+  const setNodesColorOverride = useDocumentStore((s) => s.setNodesColorOverride);
 
   const selectedEntityId = useViewportStore((s) => s.selectedEntityId);
   const setSelectedEntityId = useViewportStore((s) => s.setSelectedEntityId);
   const setHighlightedNodeIds = useViewportStore((s) => s.setHighlightedNodeIds);
+
+  const layerList = useMemo(
+    () => Object.values(layers).sort((a, b) => a.id - b.id),
+    [layers]
+  );
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
@@ -213,6 +238,55 @@ export function AssemblyTreePanel() {
         value={filterText}
         onChange={(e) => setFilterText(e.target.value)}
       />
+      {selectedEntityId !== null && nodeMap.has(selectedEntityId) && (() => {
+        const selNode = nodeMap.get(selectedEntityId)!;
+        const subtree = collectSubtreeIds(selectedEntityId);
+        const curRgba = nodeColorOverrides[selectedEntityId] ?? selNode.rgba;
+        const hasColorOverride = nodeColorOverrides[selectedEntityId] !== undefined;
+        const assignedLayer = nodeLayerOverrides[selectedEntityId];
+        return (
+          <div className="tree-override-bar">
+            <label className="tree-override-field" title="Override color for selected part/assembly">
+              <span>Color</span>
+              <input
+                type="color"
+                value={rgbaToHex(curRgba)}
+                onChange={(e) => setNodesColorOverride(subtree, hexToRgba(e.target.value))}
+              />
+              {hasColorOverride && (
+                <button
+                  type="button"
+                  className="btn-mini"
+                  onClick={() => setNodesColorOverride(subtree, null)}
+                  title="Reset custom color override"
+                >
+                  ↺
+                </button>
+              )}
+            </label>
+            <label className="tree-override-field" title="Assign selected part/assembly to layer">
+              <span>Layer</span>
+              <select
+                className="mini-select"
+                value={assignedLayer !== undefined ? String(assignedLayer) : ""}
+                onChange={(e) =>
+                  assignNodesToLayer(
+                    subtree,
+                    e.target.value === "" ? null : Number(e.target.value)
+                  )
+                }
+              >
+                <option value="">Default</option>
+                {layerList.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.id}: {l.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        );
+      })()}
       <div
         ref={viewportRef}
         className="tree-viewport"
@@ -222,9 +296,11 @@ export function AssemblyTreePanel() {
           {visibleSlice.map((row, i) => {
             const { node, depth, hasChildren, isExpanded } = row;
             const index = startIdx + i;
-            const r = node.rgba & 0xff;
-            const g = (node.rgba >> 8) & 0xff;
-            const b = (node.rgba >> 16) & 0xff;
+            const effectiveRgba = nodeColorOverrides[node.nodeId] ?? node.rgba;
+            const r = effectiveRgba & 0xff;
+            const g = (effectiveRgba >> 8) & 0xff;
+            const b = (effectiveRgba >> 16) & 0xff;
+            const assignedLayerId = nodeLayerOverrides[node.nodeId];
             const isHidden = hiddenSet.has(node.nodeId);
             const isSelected = selectedEntityId === node.nodeId;
             return (
@@ -273,7 +349,14 @@ export function AssemblyTreePanel() {
                     {node.name}
                   </span>
                 </span>
-                <span className="tree-meta">×{node.instanceCount}</span>
+                <span className="tree-meta">
+                  {assignedLayerId !== undefined && (
+                    <span className="tree-layer-badge" title={`Layer ${assignedLayerId}`}>
+                      L{assignedLayerId}
+                    </span>
+                  )}
+                  ×{node.instanceCount}
+                </span>
               </li>
             );
           })}

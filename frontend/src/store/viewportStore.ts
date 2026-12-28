@@ -7,6 +7,12 @@ export type WorkspaceMode = "model" | "sheet";
 export type UiTheme = "light" | "dark";
 export type RibbonTab = "create" | "sketch" | "annotate" | "tables" | "sheet" | "export";
 
+export interface SavedCameraState {
+  centerXMm: number;
+  centerYMm: number;
+  pxPerMm: number;
+}
+
 export type SelectionKind =
   | "xcaf"
   | "sketch"
@@ -14,6 +20,9 @@ export type SelectionKind =
   | "hatch"
   | "balloon"
   | "bom"
+  | "custom_table"
+  | "scale_bar"
+  | "compass"
   | "view"
   | "gdt"
   | "datum"
@@ -66,8 +75,14 @@ function createInitialViewportState() {
     cameraCenterXMm: 24000,
     cameraCenterYMm: 12000,
     pxPerMm: 0.02,
+    modelCamera: { centerXMm: 24000, centerYMm: 12000, pxPerMm: 0.02 } as SavedCameraState,
+    sheetCameras: {} as Record<string, SavedCameraState>,
+    hasVisitedModel: false,
+    hasVisitedSheet: {} as Record<string, boolean>,
+    activeSheetKey: "sheet-1",
     cursorMm: { x: 0, y: 0 },
     activeTool: "select" as ToolId,
+    activeToolHint: null as string | null,
     workspaceMode: "model" as WorkspaceMode,
     uiTheme: "light" as UiTheme,
     ribbonTab: "create" as RibbonTab,
@@ -96,8 +111,14 @@ export interface ViewportState {
   cameraCenterXMm: number;
   cameraCenterYMm: number;
   pxPerMm: number;
+  modelCamera: SavedCameraState;
+  sheetCameras: Record<string, SavedCameraState>;
+  hasVisitedModel: boolean;
+  hasVisitedSheet: Record<string, boolean>;
+  activeSheetKey: string;
   cursorMm: Point2DMm;
   activeTool: ToolId;
+  activeToolHint: string | null;
   workspaceMode: WorkspaceMode;
   uiTheme: UiTheme;
   ribbonTab: RibbonTab;
@@ -120,11 +141,14 @@ export interface ViewportState {
   activeProjectionJobId: number | null;
   projectionProgress: ProjectionProgressState | null;
 
-  setCamera: (xMm: number, yMm: number, pxPerMm: number) => void;
+  setCamera: (xMm: number, yMm: number, pxPerMm: number, sheetId?: string) => void;
   fitBounds: (bbox: [number, number, number, number], widthPx: number, heightPx: number) => void;
   setCursorMm: (pt: Point2DMm, snap: SnapCandidate | null) => void;
   setActiveTool: (tool: ToolId) => void;
-  setWorkspaceMode: (mode: WorkspaceMode) => void;
+  setActiveToolHint: (hint: string | null) => void;
+  setWorkspaceMode: (mode: WorkspaceMode, sheetId?: string) => void;
+  switchWorkspaceMode: (mode: WorkspaceMode, sheetId?: string) => boolean;
+  switchActiveSheetCamera: (sheetId: string) => boolean;
   setUiTheme: (theme: UiTheme) => void;
   toggleUiTheme: () => void;
   setRibbonTab: (tab: RibbonTab) => void;
@@ -151,11 +175,32 @@ export interface ViewportState {
 export const useViewportStore = create<ViewportState>((set) => ({
   ...createInitialViewportState(),
 
-  setCamera: (cameraCenterXMm, cameraCenterYMm, pxPerMm) =>
-    set({
-      cameraCenterXMm,
-      cameraCenterYMm,
-      pxPerMm: Math.max(1e-5, Math.min(200, pxPerMm)),
+  setCamera: (cameraCenterXMm, cameraCenterYMm, pxPerMm, sheetId) =>
+    set((s) => {
+      const clampedPx = Math.max(1e-5, Math.min(200, pxPerMm));
+      const cam: SavedCameraState = {
+        centerXMm: cameraCenterXMm,
+        centerYMm: cameraCenterYMm,
+        pxPerMm: clampedPx,
+      };
+      if (s.workspaceMode === "sheet") {
+        const key = sheetId ?? s.activeSheetKey;
+        return {
+          cameraCenterXMm,
+          cameraCenterYMm,
+          pxPerMm: clampedPx,
+          activeSheetKey: key,
+          sheetCameras: { ...s.sheetCameras, [key]: cam },
+          hasVisitedSheet: { ...s.hasVisitedSheet, [key]: true },
+        };
+      }
+      return {
+        cameraCenterXMm,
+        cameraCenterYMm,
+        pxPerMm: clampedPx,
+        modelCamera: cam,
+        hasVisitedModel: true,
+      };
     }),
 
   fitBounds: (bbox, widthPx, heightPx) => {
@@ -164,10 +209,28 @@ export const useViewportStore = create<ViewportState>((set) => ({
     const pad = 0.85;
     const scaleX = (Math.max(widthPx, 200) * pad) / spanX;
     const scaleY = (Math.max(heightPx, 200) * pad) / spanY;
-    set({
-      cameraCenterXMm: 0.5 * (bbox[0] + bbox[2]),
-      cameraCenterYMm: 0.5 * (bbox[1] + bbox[3]),
+    const cam: SavedCameraState = {
+      centerXMm: 0.5 * (bbox[0] + bbox[2]),
+      centerYMm: 0.5 * (bbox[1] + bbox[3]),
       pxPerMm: Math.max(1e-5, Math.min(scaleX, scaleY)),
+    };
+    set((s) => {
+      if (s.workspaceMode === "sheet") {
+        return {
+          cameraCenterXMm: cam.centerXMm,
+          cameraCenterYMm: cam.centerYMm,
+          pxPerMm: cam.pxPerMm,
+          sheetCameras: { ...s.sheetCameras, [s.activeSheetKey]: cam },
+          hasVisitedSheet: { ...s.hasVisitedSheet, [s.activeSheetKey]: true },
+        };
+      }
+      return {
+        cameraCenterXMm: cam.centerXMm,
+        cameraCenterYMm: cam.centerYMm,
+        pxPerMm: cam.pxPerMm,
+        modelCamera: cam,
+        hasVisitedModel: true,
+      };
     });
   },
 
@@ -179,7 +242,149 @@ export const useViewportStore = create<ViewportState>((set) => ({
         : null,
     }),
   setActiveTool: (activeTool) => set({ activeTool }),
-  setWorkspaceMode: (workspaceMode) => set({ workspaceMode }),
+  setActiveToolHint: (activeToolHint) => set({ activeToolHint }),
+
+  switchWorkspaceMode: (mode, sheetId) => {
+    let hadSaved = false;
+    set((s) => {
+      const targetSheet = sheetId ?? s.activeSheetKey;
+      const nextSheetCameras = { ...s.sheetCameras };
+      const nextHasVisitedSheet = { ...s.hasVisitedSheet };
+      let nextModelCamera = s.modelCamera;
+      let nextHasVisitedModel = s.hasVisitedModel;
+
+      const currentCam: SavedCameraState = {
+        centerXMm: s.cameraCenterXMm,
+        centerYMm: s.cameraCenterYMm,
+        pxPerMm: s.pxPerMm,
+      };
+      if (s.workspaceMode === "sheet") {
+        nextSheetCameras[s.activeSheetKey] = currentCam;
+        nextHasVisitedSheet[s.activeSheetKey] = true;
+      } else {
+        nextModelCamera = currentCam;
+        nextHasVisitedModel = true;
+      }
+
+      if (mode === "sheet") {
+        const saved = nextSheetCameras[targetSheet];
+        hadSaved = Boolean(nextHasVisitedSheet[targetSheet] && saved);
+        return {
+          workspaceMode: mode,
+          activeSheetKey: targetSheet,
+          modelCamera: nextModelCamera,
+          hasVisitedModel: nextHasVisitedModel,
+          sheetCameras: nextSheetCameras,
+          hasVisitedSheet: nextHasVisitedSheet,
+          ...(saved
+            ? {
+                cameraCenterXMm: saved.centerXMm,
+                cameraCenterYMm: saved.centerYMm,
+                pxPerMm: saved.pxPerMm,
+              }
+            : {}),
+        };
+      }
+      hadSaved = Boolean(nextHasVisitedModel);
+      return {
+        workspaceMode: mode,
+        activeSheetKey: targetSheet,
+        modelCamera: nextModelCamera,
+        hasVisitedModel: nextHasVisitedModel,
+        sheetCameras: nextSheetCameras,
+        hasVisitedSheet: nextHasVisitedSheet,
+        cameraCenterXMm: nextModelCamera.centerXMm,
+        cameraCenterYMm: nextModelCamera.centerYMm,
+        pxPerMm: nextModelCamera.pxPerMm,
+      };
+    });
+    return hadSaved;
+  },
+
+  setWorkspaceMode: (workspaceMode, sheetId) => {
+    set((s) => {
+      const targetSheet = sheetId ?? s.activeSheetKey;
+      const nextSheetCameras = { ...s.sheetCameras };
+      const nextHasVisitedSheet = { ...s.hasVisitedSheet };
+      let nextModelCamera = s.modelCamera;
+      let nextHasVisitedModel = s.hasVisitedModel;
+
+      const currentCam: SavedCameraState = {
+        centerXMm: s.cameraCenterXMm,
+        centerYMm: s.cameraCenterYMm,
+        pxPerMm: s.pxPerMm,
+      };
+      if (s.workspaceMode === "sheet") {
+        nextSheetCameras[s.activeSheetKey] = currentCam;
+        nextHasVisitedSheet[s.activeSheetKey] = true;
+      } else {
+        nextModelCamera = currentCam;
+        nextHasVisitedModel = true;
+      }
+
+      if (workspaceMode === "sheet") {
+        const saved = nextSheetCameras[targetSheet];
+        return {
+          workspaceMode,
+          activeSheetKey: targetSheet,
+          modelCamera: nextModelCamera,
+          hasVisitedModel: nextHasVisitedModel,
+          sheetCameras: nextSheetCameras,
+          hasVisitedSheet: nextHasVisitedSheet,
+          ...(saved
+            ? {
+                cameraCenterXMm: saved.centerXMm,
+                cameraCenterYMm: saved.centerYMm,
+                pxPerMm: saved.pxPerMm,
+              }
+            : {}),
+        };
+      }
+      return {
+        workspaceMode,
+        activeSheetKey: targetSheet,
+        modelCamera: nextModelCamera,
+        hasVisitedModel: nextHasVisitedModel,
+        sheetCameras: nextSheetCameras,
+        hasVisitedSheet: nextHasVisitedSheet,
+        cameraCenterXMm: nextModelCamera.centerXMm,
+        cameraCenterYMm: nextModelCamera.centerYMm,
+        pxPerMm: nextModelCamera.pxPerMm,
+      };
+    });
+  },
+
+  switchActiveSheetCamera: (sheetId) => {
+    let hadSaved = false;
+    set((s) => {
+      const nextSheetCameras = { ...s.sheetCameras };
+      const nextHasVisitedSheet = { ...s.hasVisitedSheet };
+      if (s.workspaceMode === "sheet") {
+        nextSheetCameras[s.activeSheetKey] = {
+          centerXMm: s.cameraCenterXMm,
+          centerYMm: s.cameraCenterYMm,
+          pxPerMm: s.pxPerMm,
+        };
+        nextHasVisitedSheet[s.activeSheetKey] = true;
+      }
+      const saved = nextSheetCameras[sheetId];
+      hadSaved = Boolean(nextHasVisitedSheet[sheetId] && saved);
+      return {
+        activeSheetKey: sheetId,
+        sheetCameras: nextSheetCameras,
+        hasVisitedSheet: nextHasVisitedSheet,
+        ...(s.workspaceMode === "sheet" && saved
+          ? {
+              cameraCenterXMm: saved.centerXMm,
+              cameraCenterYMm: saved.centerYMm,
+              pxPerMm: saved.pxPerMm,
+            }
+          : {}),
+      };
+    });
+    return hadSaved;
+  },
+
   setUiTheme: (uiTheme) => set({ uiTheme }),
   toggleUiTheme: () => set((s) => ({ uiTheme: s.uiTheme === "light" ? "dark" : "light" })),
   setRibbonTab: (ribbonTab) => set({ ribbonTab }),

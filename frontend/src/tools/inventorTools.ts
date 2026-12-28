@@ -305,7 +305,15 @@ export class LeaderNoteTool implements ICadTool {
   onActivate(ctx: ToolContext): void {
     this.arrowTip = null;
     this.cur = null;
-    ctx.setStatusMessage?.("Leader Note: click arrow tip, then click text location");
+    const hint = "Leader Note: click arrow tip, then click elbow/text location (Esc=Cancel)";
+    ctx.setStatusMessage?.(hint);
+    ctx.setActiveToolHint?.(hint);
+  }
+
+  onDeactivate(ctx: ToolContext): void {
+    this.arrowTip = null;
+    this.cur = null;
+    ctx.setActiveToolHint?.(null);
   }
 
   onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
@@ -317,15 +325,18 @@ export class LeaderNoteTool implements ICadTool {
       ctx.setStatusMessage?.("Leader Note: click elbow/text location");
       return;
     }
+    const id = makeInvId("ldr");
     ctx.addLeaderNote?.({
-      id: makeInvId("ldr"),
+      id,
       sheetId: ctx.getActiveSheetId?.() ?? "sheet-1",
       layerId: ctx.getActiveLayerId?.() ?? 0,
       arrowTipMm: this.arrowTip,
       elbowMm: { ...pt },
       text: "CALLOUT",
       fontSizeMm: 3.5,
+      arrowStyle: "closed_filled",
     });
+    ctx.selectTyped?.("leader_note", id);
     this.arrowTip = null;
     this.cur = null;
     ctx.requestRender?.();
@@ -335,61 +346,189 @@ export class LeaderNoteTool implements ICadTool {
     if (this.arrowTip) this.cur = ev.sheetMm ?? ev.worldMm;
   }
 
+  onKeyDown(ev: KeyEventInfo): boolean {
+    if (ev.key === "Escape" && this.arrowTip) {
+      this.arrowTip = null;
+      this.cur = null;
+      return true;
+    }
+    return false;
+  }
+
   getOverlaySegments(): ToolOverlaySegment[] {
     if (!this.arrowTip || !this.cur) return [];
     return [{ p0: this.arrowTip, p1: this.cur, rgba: 0xffd79606 }];
   }
 }
 
-export class RevisionCloudTool implements ICadTool {
-  readonly id = "revision_cloud" as const;
-  readonly label = "Revision Cloud";
-  readonly shortcut = "";
-  private p0: Point2DMm | null = null;
+function buildBoxFromPoints(pts: Point2DMm[]): { p0: Point2DMm; p1: Point2DMm } {
+  const xs = pts.map((p) => p.x);
+  const ys = pts.map((p) => p.y);
+  return {
+    p0: { x: Math.min(...xs), y: Math.min(...ys) },
+    p1: { x: Math.max(...xs), y: Math.max(...ys) },
+  };
+}
+
+class BaseCloudTool implements ICadTool {
+  readonly id: "revision_cloud" | "rev_cloud_reverse";
+  readonly label: string;
+  readonly shortcut: string;
+  private readonly inverted: boolean;
+  private readonly previewColor: number;
+  private points: Point2DMm[] = [];
+  private startScreen: { x: number; y: number } | null = null;
   private cur: Point2DMm | null = null;
 
-  onActivate(ctx: ToolContext): void {
-    this.p0 = null;
-    this.cur = null;
-    ctx.setStatusMessage?.("Revision Cloud: click first corner, then opposite corner");
+  constructor(id: "revision_cloud" | "rev_cloud_reverse", label: string, shortcut: string, inverted: boolean) {
+    this.id = id;
+    this.label = label;
+    this.shortcut = shortcut;
+    this.inverted = inverted;
+    this.previewColor = inverted ? 0xff4444ef : 0xff2626dc;
   }
 
-  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
-    if (ev.button !== 0) return;
-    const pt = ev.sheetMm ?? ev.worldMm;
-    if (!this.p0) {
-      this.p0 = { ...pt };
-      this.cur = { ...pt };
-      return;
+  onActivate(ctx: ToolContext): void {
+    this.points = [];
+    this.startScreen = null;
+    this.cur = null;
+    const hint = this.inverted
+      ? "Rev Cloud (In): drag box OR click polygon vertices (Enter/DblClick/RMB=Finish, Backspace=Undo)"
+      : "Revision Cloud: drag box OR click polygon vertices (Enter/DblClick/RMB=Finish, Backspace=Undo)";
+    ctx.setStatusMessage?.(hint);
+    ctx.setActiveToolHint?.(hint);
+  }
+
+  onDeactivate(ctx: ToolContext): void {
+    this.points = [];
+    this.startScreen = null;
+    this.cur = null;
+    ctx.setActiveToolHint?.(null);
+  }
+
+  private commitPoints(pts: Point2DMm[], ctx: ToolContext): void {
+    if (pts.length >= 2) {
+      const box = buildBoxFromPoints(pts);
+      const id = makeInvId(this.inverted ? "revcloud-in" : "revcloud");
+      ctx.addRevisionCloud?.({
+        id,
+        sheetId: ctx.getActiveSheetId?.() ?? "sheet-1",
+        layerId: ctx.getActiveLayerId?.() ?? 0,
+        p0: box.p0,
+        p1: box.p1,
+        points: pts.map((p) => ({ ...p })),
+        closed: pts.length >= 3,
+        arcRadiusMm: 7,
+        arcChordMm: 10,
+        inverted: this.inverted,
+        rgba: this.previewColor,
+        label: this.inverted ? "REV IN" : "REV",
+      });
+      ctx.selectTyped?.("revision_cloud", id);
     }
-    ctx.addRevisionCloud?.({
-      id: makeInvId("revcloud"),
-      sheetId: ctx.getActiveSheetId?.() ?? "sheet-1",
-      layerId: ctx.getActiveLayerId?.() ?? 0,
-      p0: this.p0,
-      p1: { ...pt },
-      arcRadiusMm: 7,
-      label: "REV",
-    });
-    this.p0 = null;
+    this.points = [];
+    this.startScreen = null;
     this.cur = null;
     ctx.requestRender?.();
   }
 
+  onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button === 2) {
+      if (this.points.length >= 2) this.commitPoints(this.points, ctx);
+      return;
+    }
+    if (ev.button !== 0) return;
+    const pt = ev.sheetMm ?? ev.worldMm;
+    if (this.points.length === 0) {
+      this.startScreen = { x: ev.screenX, y: ev.screenY };
+    } else {
+      this.startScreen = null;
+    }
+    this.points.push({ ...pt });
+    this.cur = { ...pt };
+    ctx.requestRender?.();
+  }
+
+  onPointerUp(ev: PointerEventMm, ctx: ToolContext): void {
+    if (this.points.length === 1 && this.startScreen) {
+      const dragPx = Math.hypot(ev.screenX - this.startScreen.x, ev.screenY - this.startScreen.y);
+      if (dragPx > 8) {
+        const a = this.points[0];
+        const b = ev.sheetMm ?? ev.worldMm;
+        const rectPts: Point2DMm[] = [
+          { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y) },
+          { x: Math.max(a.x, b.x), y: Math.min(a.y, b.y) },
+          { x: Math.max(a.x, b.x), y: Math.max(a.y, b.y) },
+          { x: Math.min(a.x, b.x), y: Math.max(a.y, b.y) },
+        ];
+        if (Math.abs(b.x - a.x) > 1e-2 && Math.abs(b.y - a.y) > 1e-2) {
+          this.commitPoints(rectPts, ctx);
+          return;
+        }
+      }
+      this.startScreen = null;
+    }
+  }
+
+  onDoubleClick(_ev: PointerEventMm, ctx: ToolContext): void {
+    if (this.points.length >= 2) {
+      this.commitPoints(this.points, ctx);
+    }
+  }
+
   onPointerMove(ev: PointerEventMm): void {
-    if (this.p0) this.cur = ev.sheetMm ?? ev.worldMm;
+    if (this.points.length > 0) this.cur = ev.sheetMm ?? ev.worldMm;
+  }
+
+  onKeyDown(ev: KeyEventInfo, ctx: ToolContext): boolean {
+    if (this.points.length === 0) return false;
+    if (ev.key === "Enter") {
+      this.commitPoints(this.points, ctx);
+      return true;
+    }
+    if (ev.key === "Backspace") {
+      this.points.pop();
+      return true;
+    }
+    if (ev.key === "Escape") {
+      this.points = [];
+      this.startScreen = null;
+      this.cur = null;
+      return true;
+    }
+    return false;
   }
 
   getOverlaySegments(): ToolOverlaySegment[] {
-    if (!this.p0 || !this.cur) return [];
-    const { x: x0, y: y0 } = this.p0;
-    const { x: x1, y: y1 } = this.cur;
-    return [
-      { p0: { x: x0, y: y0 }, p1: { x: x1, y: y0 }, rgba: 0xff2626dc, dashed: true },
-      { p0: { x: x1, y: y0 }, p1: { x: x1, y: y1 }, rgba: 0xff2626dc, dashed: true },
-      { p0: { x: x1, y: y1 }, p1: { x: x0, y: y1 }, rgba: 0xff2626dc, dashed: true },
-      { p0: { x: x0, y: y1 }, p1: { x: x0, y: y0 }, rgba: 0xff2626dc, dashed: true },
-    ];
+    if (this.points.length === 0 || !this.cur) return [];
+    if (this.points.length === 1 && this.startScreen) {
+      const { x: x0, y: y0 } = this.points[0];
+      const { x: x1, y: y1 } = this.cur;
+      return [
+        { p0: { x: x0, y: y0 }, p1: { x: x1, y: y0 }, rgba: this.previewColor, dashed: true },
+        { p0: { x: x1, y: y0 }, p1: { x: x1, y: y1 }, rgba: this.previewColor, dashed: true },
+        { p0: { x: x1, y: y1 }, p1: { x: x0, y: y1 }, rgba: this.previewColor, dashed: true },
+        { p0: { x: x0, y: y1 }, p1: { x: x0, y: y0 }, rgba: this.previewColor, dashed: true },
+      ];
+    }
+    const segs: ToolOverlaySegment[] = [];
+    for (let i = 0; i + 1 < this.points.length; i++) {
+      segs.push({ p0: this.points[i], p1: this.points[i + 1], rgba: this.previewColor });
+    }
+    segs.push({ p0: this.points[this.points.length - 1], p1: this.cur, rgba: this.previewColor, dashed: true });
+    return segs;
+  }
+}
+
+export class RevisionCloudTool extends BaseCloudTool {
+  constructor() {
+    super("revision_cloud", "Revision Cloud", "", false);
+  }
+}
+
+export class ReverseCloudTool extends BaseCloudTool {
+  constructor() {
+    super("rev_cloud_reverse", "Rev Cloud (In)", "Shift+U", true);
   }
 }
 
