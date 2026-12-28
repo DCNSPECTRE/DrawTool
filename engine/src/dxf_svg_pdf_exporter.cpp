@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iomanip>
 #include <locale>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -78,6 +79,7 @@ struct OverlayLayer {
   uint32_t color_override_rgba = 0;
   double lineweight_mm = 0.25;
   std::string linetype = "Continuous";
+  double opacity = 1.0;
 };
 
 struct OverlaySheet {
@@ -100,6 +102,14 @@ struct OverlayViewTransform {
   std::string display_style = "wireframe_color";
   bool has_clip = false;
   std::array<double, 4> clip_rect_mm{0.0, 0.0, 0.0, 0.0};
+  bool has_clip_circle = false;
+  std::array<double, 3> clip_circle_mm{0.0, 0.0, 0.0};
+  std::unordered_set<uint32_t> hidden_node_ids;
+  std::unordered_map<uint32_t, uint32_t> node_layer_overrides;
+  std::unordered_map<uint32_t, uint32_t> node_color_overrides;
+  std::unordered_map<uint32_t, double> node_opacity_overrides;
+  std::unordered_map<uint32_t, double> node_lineweight_overrides;
+  std::unordered_map<uint32_t, std::string> node_linetype_overrides;
 };
 
 struct OverlayExtraView {
@@ -170,6 +180,9 @@ struct OverlayData {
   std::unordered_set<uint32_t> hidden_node_ids;
   std::unordered_map<uint32_t, uint32_t> node_layer_overrides;
   std::unordered_map<uint32_t, uint32_t> node_color_overrides;
+  std::unordered_map<uint32_t, double> node_opacity_overrides;
+  std::unordered_map<uint32_t, double> node_lineweight_overrides;
+  std::unordered_map<uint32_t, std::string> node_linetype_overrides;
   std::vector<OverlayLine> lines;
   std::vector<OverlayPolyline> polylines;
   std::vector<OverlayCircle> circles;
@@ -209,7 +222,66 @@ bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) 
     out.sheet.sheet_name = s.value("sheetName", "");
   }
 
-  auto parseVt = [](const nlohmann::json& vt, OverlayViewTransform& out_vt) {
+  auto parseNodeMaps = [](const nlohmann::json& obj,
+                          std::unordered_set<uint32_t>& hidden,
+                          std::unordered_map<uint32_t, uint32_t>& layer_ov,
+                          std::unordered_map<uint32_t, uint32_t>& color_ov,
+                          std::unordered_map<uint32_t, double>& opacity_ov,
+                          std::unordered_map<uint32_t, double>& lw_ov,
+                          std::unordered_map<uint32_t, std::string>& lt_ov) {
+    if (obj.contains("hiddenNodeIds") && obj["hiddenNodeIds"].is_array()) {
+      for (const auto& id : obj["hiddenNodeIds"]) {
+        if (id.is_number_unsigned() || id.is_number_integer()) {
+          hidden.insert(id.get<uint32_t>());
+        }
+      }
+    }
+    if (obj.contains("nodeLayerOverrides") && obj["nodeLayerOverrides"].is_object()) {
+      for (const auto& [k, v] : obj["nodeLayerOverrides"].items()) {
+        if (v.is_number_unsigned() || v.is_number_integer()) {
+          try { layer_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>(); } catch (...) {}
+        }
+      }
+    }
+    if (obj.contains("nodeColorOverrides") && obj["nodeColorOverrides"].is_object()) {
+      for (const auto& [k, v] : obj["nodeColorOverrides"].items()) {
+        if (v.is_number_unsigned() || v.is_number_integer()) {
+          try { color_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>(); } catch (...) {}
+        }
+      }
+    }
+    if (obj.contains("nodeOpacityOverrides") && obj["nodeOpacityOverrides"].is_object()) {
+      for (const auto& [k, v] : obj["nodeOpacityOverrides"].items()) {
+        if (v.is_number()) {
+          try {
+            opacity_ov[static_cast<uint32_t>(std::stoul(k))] =
+                std::clamp(v.get<double>(), 0.05, 1.0);
+          } catch (...) {}
+        }
+      }
+    }
+    if (obj.contains("nodeLineweightOverrides") && obj["nodeLineweightOverrides"].is_object()) {
+      for (const auto& [k, v] : obj["nodeLineweightOverrides"].items()) {
+        if (v.is_number()) {
+          try {
+            lw_ov[static_cast<uint32_t>(std::stoul(k))] =
+                std::max(0.05, v.get<double>());
+          } catch (...) {}
+        }
+      }
+    }
+    if (obj.contains("nodeLinetypeOverrides") && obj["nodeLinetypeOverrides"].is_object()) {
+      for (const auto& [k, v] : obj["nodeLinetypeOverrides"].items()) {
+        if (v.is_string()) {
+          try {
+            lt_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<std::string>();
+          } catch (...) {}
+        }
+      }
+    }
+  };
+
+  auto parseVt = [&](const nlohmann::json& vt, OverlayViewTransform& out_vt) {
     out_vt.present = true;
     if (vt.contains("originMm") && vt["originMm"].is_array() &&
         vt["originMm"].size() >= 2) {
@@ -226,6 +298,21 @@ bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) 
         out_vt.clip_rect_mm[i] = vt["clipRectMm"][i].get<double>();
       }
     }
+    if (vt.contains("clipCircleMm") && vt["clipCircleMm"].is_array() &&
+        vt["clipCircleMm"].size() >= 3) {
+      const double r = vt["clipCircleMm"][2].get<double>();
+      if (r > 1e-6) {
+        out_vt.has_clip_circle = true;
+        out_vt.clip_circle_mm = {
+            vt["clipCircleMm"][0].get<double>(),
+            vt["clipCircleMm"][1].get<double>(),
+            r,
+        };
+      }
+    }
+    parseNodeMaps(vt, out_vt.hidden_node_ids, out_vt.node_layer_overrides,
+                  out_vt.node_color_overrides, out_vt.node_opacity_overrides,
+                  out_vt.node_lineweight_overrides, out_vt.node_linetype_overrides);
   };
 
   if (doc.contains("viewTransform") && doc["viewTransform"].is_object()) {
@@ -260,37 +347,14 @@ bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) 
       }
       layer.lineweight_mm = std::max(0.05, l.value("lineweightMm", 0.25));
       layer.linetype = l.value("linetype", "Continuous");
+      layer.opacity = std::clamp(l.value("opacity", 1.0), 0.05, 1.0);
       out.layers[layer.id] = std::move(layer);
     }
   }
 
-  if (doc.contains("hiddenNodeIds") && doc["hiddenNodeIds"].is_array()) {
-    for (const auto& id : doc["hiddenNodeIds"]) {
-      if (id.is_number_unsigned() || id.is_number_integer()) {
-        out.hidden_node_ids.insert(id.get<uint32_t>());
-      }
-    }
-  }
-
-  if (doc.contains("nodeLayerOverrides") && doc["nodeLayerOverrides"].is_object()) {
-    for (const auto& [k, v] : doc["nodeLayerOverrides"].items()) {
-      if (v.is_number_unsigned() || v.is_number_integer()) {
-        try {
-          out.node_layer_overrides[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>();
-        } catch (...) {}
-      }
-    }
-  }
-
-  if (doc.contains("nodeColorOverrides") && doc["nodeColorOverrides"].is_object()) {
-    for (const auto& [k, v] : doc["nodeColorOverrides"].items()) {
-      if (v.is_number_unsigned() || v.is_number_integer()) {
-        try {
-          out.node_color_overrides[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>();
-        } catch (...) {}
-      }
-    }
-  }
+  parseNodeMaps(doc, out.hidden_node_ids, out.node_layer_overrides,
+                out.node_color_overrides, out.node_opacity_overrides,
+                out.node_lineweight_overrides, out.node_linetype_overrides);
 
   if (doc.contains("lines") && doc["lines"].is_array()) {
     for (const auto& item : doc["lines"]) {
@@ -582,13 +646,58 @@ struct ExportShadeHeader {
   double origin_x_mm;
   double origin_y_mm;
 };
-struct ExportShadeTri {
+struct ExportShadeTriV1 {
   float x0, y0, x1, y1, x2, y2;
   uint32_t rgba;
   uint32_t entity_id;
   uint32_t layer_id;
 };
+struct ExportShadeTriV2 {
+  float x0, y0, z0;
+  float x1, y1, z1;
+  float x2, y2, z2;
+  uint32_t rgba;
+  uint32_t entity_id;
+  uint32_t layer_id;
+};
 #pragma pack(pop)
+
+bool clipLineCircle(double& x0,
+                    double& y0,
+                    double& x1,
+                    double& y1,
+                    const std::array<double, 3>& circ) {
+  const double cx = circ[0];
+  const double cy = circ[1];
+  const double r = circ[2];
+  const double dx = x1 - x0;
+  const double dy = y1 - y0;
+  const double fx = x0 - cx;
+  const double fy = y0 - cy;
+  const double a = dx * dx + dy * dy;
+  if (a < 1e-12) return (fx * fx + fy * fy) <= r * r;
+  const double b = 2.0 * (fx * dx + fy * dy);
+  const double c = fx * fx + fy * fy - r * r;
+  const double disc = b * b - 4.0 * a * c;
+  if (disc < 0.0) return false;
+  const double sq = std::sqrt(std::max(0.0, disc));
+  const double t0 = std::max(0.0, (-b - sq) / (2.0 * a));
+  const double t1 = std::min(1.0, (-b + sq) / (2.0 * a));
+  if (t1 <= t0 + 1e-9) return false;
+  const double ox0 = x0, oy0 = y0;
+  x0 = ox0 + t0 * dx;
+  y0 = oy0 + t0 * dy;
+  x1 = ox0 + t1 * dx;
+  y1 = oy0 + t1 * dy;
+  return true;
+}
+
+uint32_t applyAlphaToRgba(uint32_t rgba, double opacity) {
+  const double a_base = static_cast<double>((rgba >> 24u) & 0xFFu);
+  const double a_eff = (a_base > 0.0 ? a_base : 255.0) * std::clamp(opacity, 0.05, 1.0);
+  const uint32_t ab = static_cast<uint32_t>(std::clamp(std::lround(a_eff), 1L, 255L));
+  return (rgba & 0x00FFFFFFu) | (ab << 24u);
+}
 
 uint32_t toGrayscaleShade(uint32_t rgba) {
   const double r = static_cast<double>(rgba & 0xFFu);
@@ -596,7 +705,7 @@ uint32_t toGrayscaleShade(uint32_t rgba) {
   const double b = static_cast<double>((rgba >> 16u) & 0xFFu);
   const uint32_t a = (rgba >> 24u) & 0xFFu;
   const double lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-  const double remapped = 0.35 + 0.57 * std::clamp(lum, 0.0, 1.0);
+  const double remapped = 0.42 + 0.52 * std::clamp(lum, 0.0, 1.0);
   const uint32_t gv = static_cast<uint32_t>(std::clamp(std::lround(remapped * 255.0), 0L, 255L));
   return gv | (gv << 8u) | (gv << 16u) | ((a > 0 ? a : 255u) << 24u);
 }
@@ -625,16 +734,41 @@ void appendShadedPolygonsForView(const std::filesystem::path& ed2d_path,
   ifs.seekg(0, std::ios::beg);
   ExportShadeHeader hdr{};
   ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-  if (std::memcmp(hdr.magic, "EDSH", 4) != 0 || hdr.version != 1) return;
-  const uint64_t expected =
-      sizeof(ExportShadeHeader) +
-      static_cast<uint64_t>(hdr.triangle_count) * sizeof(ExportShadeTri);
-  if (sz < expected || hdr.triangle_count == 0) return;
+  if (std::memcmp(hdr.magic, "EDSH", 4) != 0 || (hdr.version != 1 && hdr.version != 2)) return;
+  if (hdr.triangle_count == 0) return;
 
-  std::vector<ExportShadeTri> tris(hdr.triangle_count);
-  ifs.read(reinterpret_cast<char*>(tris.data()),
-           static_cast<std::streamsize>(tris.size() * sizeof(ExportShadeTri)));
-  if (!ifs.good()) return;
+  struct DecodedShade {
+    float x0, y0, x1, y1, x2, y2;
+    uint32_t rgba, entity_id, layer_id;
+  };
+  std::vector<DecodedShade> tris;
+  if (hdr.version == 2) {
+    const uint64_t expected =
+        sizeof(ExportShadeHeader) +
+        static_cast<uint64_t>(hdr.triangle_count) * sizeof(ExportShadeTriV2);
+    if (sz < expected) return;
+    std::vector<ExportShadeTriV2> raw(hdr.triangle_count);
+    ifs.read(reinterpret_cast<char*>(raw.data()),
+             static_cast<std::streamsize>(raw.size() * sizeof(ExportShadeTriV2)));
+    if (!ifs.good()) return;
+    tris.reserve(raw.size());
+    for (const auto& t : raw) {
+      tris.push_back({t.x0, t.y0, t.x1, t.y1, t.x2, t.y2, t.rgba, t.entity_id, t.layer_id});
+    }
+  } else {
+    const uint64_t expected =
+        sizeof(ExportShadeHeader) +
+        static_cast<uint64_t>(hdr.triangle_count) * sizeof(ExportShadeTriV1);
+    if (sz < expected) return;
+    std::vector<ExportShadeTriV1> raw(hdr.triangle_count);
+    ifs.read(reinterpret_cast<char*>(raw.data()),
+             static_cast<std::streamsize>(raw.size() * sizeof(ExportShadeTriV1)));
+    if (!ifs.good()) return;
+    tris.reserve(raw.size());
+    for (const auto& t : raw) {
+      tris.push_back({t.x0, t.y0, t.x1, t.y1, t.x2, t.y2, t.rgba, t.entity_id, t.layer_id});
+    }
+  }
 
   const bool has_vt = vt.present;
   const double ox = vt.origin_x_mm;
@@ -645,11 +779,6 @@ void appendShadedPolygonsForView(const std::filesystem::path& ed2d_path,
   const double sin_r = std::sin(rad);
   const double cx = 0.5 * (data.header.bbox_2d[0] + data.header.bbox_2d[2]);
   const double cy = 0.5 * (data.header.bbox_2d[1] + data.header.bbox_2d[3]);
-
-  constexpr size_t kMaxExportPolys = 15000;
-  const size_t stride =
-      tris.size() > kMaxExportPolys ? (tris.size() + kMaxExportPolys - 1) / kMaxExportPolys : 1;
-  out_polys.reserve(out_polys.size() + std::min(tris.size(), kMaxExportPolys));
 
   auto xformPt = [&](double mx, double my) -> std::array<double, 2> {
     if (std::abs(rad) > 1e-6) {
@@ -662,27 +791,60 @@ void appendShadedPolygonsForView(const std::filesystem::path& ed2d_path,
                   : std::array<double, 2>{mx, my};
   };
 
-  for (size_t i = 0; i < tris.size(); i += stride) {
+  struct CandidatePoly {
+    size_t painter_idx;
+    double area2;
+    OverlayPolygon poly;
+  };
+  std::vector<CandidatePoly> candidates;
+  candidates.reserve(tris.size());
+
+  for (size_t i = 0; i < tris.size(); ++i) {
     const auto& t = tris[i];
-    if (overlay.hidden_node_ids.count(t.entity_id) > 0) continue;
+    if (overlay.hidden_node_ids.count(t.entity_id) > 0 ||
+        vt.hidden_node_ids.count(t.entity_id) > 0) {
+      continue;
+    }
     uint32_t layer_id = t.layer_id;
     if (auto lit = overlay.node_layer_overrides.find(t.entity_id);
         lit != overlay.node_layer_overrides.end()) {
       layer_id = lit->second;
     }
+    if (auto vlit = vt.node_layer_overrides.find(t.entity_id);
+        vlit != vt.node_layer_overrides.end()) {
+      layer_id = vlit->second;
+    }
+
     uint32_t tri_rgba = t.rgba;
+    double layer_opacity = 1.0;
     if (auto it = overlay.layers.find(layer_id); it != overlay.layers.end()) {
       const auto& l = it->second;
       if (!l.visible || l.frozen || !l.plottable) continue;
+      layer_opacity = l.opacity;
       if (l.has_color_override) tri_rgba = l.color_override_rgba;
     }
     if (auto cit = overlay.node_color_overrides.find(t.entity_id);
         cit != overlay.node_color_overrides.end()) {
       tri_rgba = cit->second;
     }
+    if (auto vcit = vt.node_color_overrides.find(t.entity_id);
+        vcit != vt.node_color_overrides.end()) {
+      tri_rgba = vcit->second;
+    }
+    double node_opacity = 1.0;
+    if (auto oit = overlay.node_opacity_overrides.find(t.entity_id);
+        oit != overlay.node_opacity_overrides.end()) {
+      node_opacity = oit->second;
+    }
+    if (auto voit = vt.node_opacity_overrides.find(t.entity_id);
+        voit != vt.node_opacity_overrides.end()) {
+      node_opacity = voit->second;
+    }
+
     auto p0 = xformPt(hdr.origin_x_mm + t.x0, hdr.origin_y_mm + t.y0);
     auto p1 = xformPt(hdr.origin_x_mm + t.x1, hdr.origin_y_mm + t.y1);
     auto p2 = xformPt(hdr.origin_x_mm + t.x2, hdr.origin_y_mm + t.y2);
+
     if (has_vt && vt.has_clip) {
       const double rminx = std::min(vt.clip_rect_mm[0], vt.clip_rect_mm[2]);
       const double rmaxx = std::max(vt.clip_rect_mm[0], vt.clip_rect_mm[2]);
@@ -694,13 +856,46 @@ void appendShadedPolygonsForView(const std::filesystem::path& ed2d_path,
       const double tmaxy = std::max({p0[1], p1[1], p2[1]});
       if (tmaxx < rminx || tminx > rmaxx || tmaxy < rminy || tminy > rmaxy) continue;
     }
+    if (has_vt && vt.has_clip_circle) {
+      const double ccx = vt.clip_circle_mm[0];
+      const double ccy = vt.clip_circle_mm[1];
+      const double cr = vt.clip_circle_mm[2];
+      const double tminx = std::min({p0[0], p1[0], p2[0]});
+      const double tmaxx = std::max({p0[0], p1[0], p2[0]});
+      const double tminy = std::min({p0[1], p1[1], p2[1]});
+      const double tmaxy = std::max({p0[1], p1[1], p2[1]});
+      if (tmaxx < ccx - cr || tminx > ccx + cr || tmaxy < ccy - cr || tminy > ccy + cr) continue;
+    }
+
+    const double area2 = std::abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]));
+    if (area2 < 1e-5) continue;
+
+    uint32_t final_rgba = shaded_bw ? toGrayscaleShade(tri_rgba) : tri_rgba;
+    final_rgba = applyAlphaToRgba(final_rgba, layer_opacity * node_opacity);
+
     OverlayPolygon poly;
     poly.points = {p0, p1, p2};
     poly.has_fill = true;
-    poly.fill_rgba = shaded_bw ? toGrayscaleShade(tri_rgba) : tri_rgba;
+    poly.fill_rgba = final_rgba;
     poly.has_stroke = false;
     poly.layer_id = layer_id;
-    out_polys.push_back(std::move(poly));
+    candidates.push_back({i, area2, std::move(poly)});
+  }
+
+  constexpr size_t kMaxExportPolys = 80000;
+  if (candidates.size() > kMaxExportPolys) {
+    std::nth_element(candidates.begin(),
+                     candidates.begin() + static_cast<ptrdiff_t>(kMaxExportPolys),
+                     candidates.end(),
+                     [](const CandidatePoly& a, const CandidatePoly& b) { return a.area2 > b.area2; });
+    candidates.resize(kMaxExportPolys);
+    std::sort(candidates.begin(), candidates.end(),
+              [](const CandidatePoly& a, const CandidatePoly& b) { return a.painter_idx < b.painter_idx; });
+  }
+
+  out_polys.reserve(out_polys.size() + candidates.size());
+  for (auto& c : candidates) {
+    out_polys.push_back(std::move(c.poly));
   }
 }
 
@@ -726,7 +921,10 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
   const bool is_shaded_color = (ds == "shaded_color");
 
   for (const auto& seg : data.segments) {
-    if (overlay.hidden_node_ids.count(seg.entity_id) > 0) continue;
+    if (overlay.hidden_node_ids.count(seg.entity_id) > 0 ||
+        vt.hidden_node_ids.count(seg.entity_id) > 0) {
+      continue;
+    }
     const bool is_hidden = (seg.style_flags & format::kStyleFlagHidden) != 0;
     if (hide_hidden && is_hidden) continue;
 
@@ -735,15 +933,25 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
         lit != overlay.node_layer_overrides.end()) {
       layer_id = lit->second;
     }
+    if (auto vlit = vt.node_layer_overrides.find(seg.entity_id);
+        vlit != vt.node_layer_overrides.end()) {
+      layer_id = vlit->second;
+    }
 
     uint32_t rgba = seg.rgba;
     double lw_mm = 0.25;
     std::string linetype = "Continuous";
+    double layer_opacity = 1.0;
+    bool has_explicit_color = false;
 
     if (auto it = overlay.layers.find(layer_id); it != overlay.layers.end()) {
       const auto& l = it->second;
       if (!l.visible || l.frozen || !l.plottable) continue;
-      if (l.has_color_override) rgba = l.color_override_rgba;
+      layer_opacity = l.opacity;
+      if (l.has_color_override) {
+        rgba = l.color_override_rgba;
+        has_explicit_color = true;
+      }
       lw_mm = l.lineweight_mm;
       linetype = l.linetype;
     }
@@ -751,6 +959,40 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
     if (auto cit = overlay.node_color_overrides.find(seg.entity_id);
         cit != overlay.node_color_overrides.end()) {
       rgba = cit->second;
+      has_explicit_color = true;
+    }
+    if (auto vcit = vt.node_color_overrides.find(seg.entity_id);
+        vcit != vt.node_color_overrides.end()) {
+      rgba = vcit->second;
+      has_explicit_color = true;
+    }
+
+    double node_opacity = 1.0;
+    if (auto oit = overlay.node_opacity_overrides.find(seg.entity_id);
+        oit != overlay.node_opacity_overrides.end()) {
+      node_opacity = oit->second;
+    }
+    if (auto voit = vt.node_opacity_overrides.find(seg.entity_id);
+        voit != vt.node_opacity_overrides.end()) {
+      node_opacity = voit->second;
+    }
+
+    if (auto lwit = overlay.node_lineweight_overrides.find(seg.entity_id);
+        lwit != overlay.node_lineweight_overrides.end()) {
+      lw_mm = lwit->second;
+    }
+    if (auto vlwit = vt.node_lineweight_overrides.find(seg.entity_id);
+        vlwit != vt.node_lineweight_overrides.end()) {
+      lw_mm = vlwit->second;
+    }
+
+    if (auto ltit = overlay.node_linetype_overrides.find(seg.entity_id);
+        ltit != overlay.node_linetype_overrides.end()) {
+      linetype = ltit->second;
+    }
+    if (auto vltit = vt.node_linetype_overrides.find(seg.entity_id);
+        vltit != vt.node_linetype_overrides.end()) {
+      linetype = vltit->second;
     }
 
     if (is_hidden) {
@@ -762,11 +1004,15 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
       lw_mm = std::max(lw_mm, 0.35);
     }
 
-    if (is_bw) {
-      rgba = is_hidden ? 0xFF64748Bu : 0xFF0F172Au;
-    } else if (is_shaded_color) {
-      rgba = 0xFF1E293Bu;
+    // Explicit layer/node color overrides WIN over B/W & shaded default ink (matching Sample.pdf!)
+    if (!has_explicit_color) {
+      if (is_bw) {
+        rgba = is_hidden ? 0xFF8B7464u : 0xFF2A170Fu;
+      } else if (is_shaded_color) {
+        rgba = 0xFF3B291Eu;
+      }
     }
+    rgba = applyAlphaToRgba(rgba, layer_opacity * node_opacity);
 
     double x0 = seg.x0;
     double y0 = seg.y0;
@@ -785,10 +1031,11 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
       y0 = oy + y0 * sc;
       x1 = ox + x1 * sc;
       y1 = oy + y1 * sc;
-      if (vt.has_clip) {
-        if (!clipLineRect(x0, y0, x1, y1, vt.clip_rect_mm)) {
-          continue;
-        }
+      if (vt.has_clip && !clipLineRect(x0, y0, x1, y1, vt.clip_rect_mm)) {
+        continue;
+      }
+      if (vt.has_clip_circle && !clipLineCircle(x0, y0, x1, y1, vt.clip_circle_mm)) {
+        continue;
       }
     }
 
@@ -1118,20 +1365,26 @@ ExportResult exportSvg(const std::filesystem::path& primary_ed2d_path,
         << "\">\n";
     bool any_clip = false;
     for (const auto& vb : views) {
-      if (vb.vt.has_clip) any_clip = true;
+      if (vb.vt.has_clip || vb.vt.has_clip_circle) any_clip = true;
     }
     if (any_clip) {
       svg << "  <defs>\n";
       for (size_t vi = 0; vi < views.size(); ++vi) {
-        if (!views[vi].vt.has_clip) continue;
-        const auto& r = views[vi].vt.clip_rect_mm;
-        const double cx = std::min(r[0], r[2]);
-        const double cy_max = std::max(r[1], r[3]);
-        const double cw = std::abs(r[2] - r[0]);
-        const double ch = std::abs(r[3] - r[1]);
-        svg << "    <clipPath id=\"vp-clip-" << vi << "\"><rect x=\"" << cx
-            << "\" y=\"" << (H - cy_max) << "\" width=\"" << cw
-            << "\" height=\"" << ch << "\"/></clipPath>\n";
+        if (views[vi].vt.has_clip_circle) {
+          const auto& c = views[vi].vt.clip_circle_mm;
+          svg << "    <clipPath id=\"vp-clip-" << vi << "\"><circle cx=\"" << c[0]
+              << "\" cy=\"" << (H - c[1]) << "\" r=\"" << c[2]
+              << "\"/></clipPath>\n";
+        } else if (views[vi].vt.has_clip) {
+          const auto& r = views[vi].vt.clip_rect_mm;
+          const double cx = std::min(r[0], r[2]);
+          const double cy_max = std::max(r[1], r[3]);
+          const double cw = std::abs(r[2] - r[0]);
+          const double ch = std::abs(r[3] - r[1]);
+          svg << "    <clipPath id=\"vp-clip-" << vi << "\"><rect x=\"" << cx
+              << "\" y=\"" << (H - cy_max) << "\" width=\"" << cw
+              << "\" height=\"" << ch << "\"/></clipPath>\n";
+        }
       }
       svg << "  </defs>\n";
     }
@@ -1159,12 +1412,20 @@ ExportResult exportSvg(const std::filesystem::path& primary_ed2d_path,
     return "rgb(" + std::to_string(r) + "," + std::to_string(g) + "," +
            std::to_string(b) + ")";
   };
+  auto alphaOf = [](uint32_t rgba) -> double {
+    const uint32_t a = (rgba >> 24u) & 0xFFu;
+    return a == 0 ? 1.0 : static_cast<double>(a) / 255.0;
+  };
 
   auto emitLine = [&](const OverlayLine& l) {
     const double sw = sheet_mode ? l.lineweight_mm : std::max(default_sw, l.lineweight_mm);
+    const double al = alphaOf(l.rgba);
     svg << "    <line x1=\"" << l.x0 << "\" y1=\"" << mapY(l.y0) << "\" x2=\""
         << l.x1 << "\" y2=\"" << mapY(l.y1) << "\" stroke=\"" << rgbStr(l.rgba)
         << "\" stroke-width=\"" << sw << "\"";
+    if (al < 0.995) {
+      svg << " stroke-opacity=\"" << al << "\"";
+    }
     const std::string dash = svgDashArray(l.linetype, sw);
     if (!dash.empty()) {
       svg << " stroke-dasharray=\"" << dash << "\"";
@@ -1174,19 +1435,24 @@ ExportResult exportSvg(const std::filesystem::path& primary_ed2d_path,
 
   for (size_t vi = 0; vi < views.size(); ++vi) {
     const auto& vb = views[vi];
-    if (sheet_mode && vb.vt.has_clip) {
+    if (sheet_mode && (vb.vt.has_clip || vb.vt.has_clip_circle)) {
       svg << "  <g clip-path=\"url(#vp-clip-" << vi << ")\">\n";
     } else {
       svg << "  <g>\n";
     }
     for (const auto& sp : vb.shaded_polys) {
+      const double al = alphaOf(sp.fill_rgba);
       svg << "    <polygon points=\"";
       for (size_t i = 0; i < sp.points.size(); ++i) {
         if (i > 0) svg << " ";
         svg << sp.points[i][0] << "," << mapY(sp.points[i][1]);
       }
       svg << "\" fill=\"" << rgbStr(sp.fill_rgba) << "\" stroke=\"" << rgbStr(sp.fill_rgba)
-          << "\" stroke-width=\"0.05\"/>\n";
+          << "\" stroke-width=\"0.05\"";
+      if (al < 0.995) {
+        svg << " fill-opacity=\"" << al << "\" stroke-opacity=\"" << al << "\"";
+      }
+      svg << "/>\n";
     }
     svg << "    <g stroke-linecap=\"round\" fill=\"none\">\n";
     for (const auto& l : vb.lines) emitLine(l);
@@ -1196,6 +1462,7 @@ ExportResult exportSvg(const std::filesystem::path& primary_ed2d_path,
 
   // Overlay polygons (fills/hatches beneath crisp overlay strokes)
   for (const auto& poly : overlay.polygons) {
+    const double fal = alphaOf(poly.fill_rgba);
     svg << "  <polygon points=\"";
     for (size_t i = 0; i < poly.points.size(); ++i) {
       if (i > 0) svg << " ";
@@ -1203,7 +1470,11 @@ ExportResult exportSvg(const std::filesystem::path& primary_ed2d_path,
     }
     svg << "\" fill=\"" << (poly.has_fill ? rgbStr(poly.fill_rgba) : "none")
         << "\" stroke=\"" << (poly.has_stroke ? rgbStr(poly.stroke_rgba) : "none")
-        << "\" stroke-width=\"" << (sheet_mode ? 0.18 : default_sw) << "\"/>\n";
+        << "\" stroke-width=\"" << (sheet_mode ? 0.18 : default_sw) << "\"";
+    if (poly.has_fill && fal < 0.995) {
+      svg << " fill-opacity=\"" << fal << "\"";
+    }
+    svg << "/>\n";
   }
 
   svg << "  <g stroke-linecap=\"round\" fill=\"none\">\n";
@@ -1371,36 +1642,67 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       << (static_cast<double>(b) / 255.0) << " RG ";
   };
   auto setFillColor = [&](std::ostringstream& s, uint32_t rgba) {
-    uint32_t r = rgba & 0xFFu;
-    uint32_t g = (rgba >> 8u) & 0xFFu;
-    uint32_t b = (rgba >> 16u) & 0xFFu;
-    if (sheet_mode && r > 235 && g > 235 && b > 235) {
-      r = 30; g = 41; b = 59;
-    }
+    const uint32_t r = rgba & 0xFFu;
+    const uint32_t g = (rgba >> 8u) & 0xFFu;
+    const uint32_t b = (rgba >> 16u) & 0xFFu;
     s << (static_cast<double>(r) / 255.0) << " "
       << (static_cast<double>(g) / 255.0) << " "
       << (static_cast<double>(b) / 255.0) << " rg ";
+  };
+
+  int current_gs_pct = 100;
+  std::set<int> used_gs_pcts;
+  auto applyAlphaState = [&](std::ostringstream& s, uint32_t rgba) {
+    const uint32_t a = (rgba >> 24u) & 0xFFu;
+    const double al = (a == 0) ? 1.0 : static_cast<double>(a) / 255.0;
+    const int pct = al >= 0.975 ? 100 : std::clamp(static_cast<int>(std::lround(al * 20.0)) * 5, 5, 95);
+    if (pct != current_gs_pct) {
+      used_gs_pcts.insert(pct);
+      current_gs_pct = pct;
+      s << "/GS" << pct << " gs ";
+    }
+  };
+  auto appendPdfCircleClip = [&](std::ostringstream& s, double cx, double cy, double r) {
+    const double k = 0.552284749831 * r;
+    s << (cx + r) << " " << cy << " m "
+      << (cx + r) << " " << (cy + k) << " " << (cx + k) << " " << (cy + r) << " " << cx << " " << (cy + r) << " c "
+      << (cx - k) << " " << (cy + r) << " " << (cx - r) << " " << (cy + k) << " " << (cx - r) << " " << cy << " c "
+      << (cx - r) << " " << (cy - k) << " " << (cx - k) << " " << (cy - r) << " " << cx << " " << (cy - r) << " c "
+      << (cx + k) << " " << (cy - r) << " " << (cx + r) << " " << (cy - k) << " " << (cx + r) << " " << cy << " c h W n\n";
   };
 
   std::ostringstream stream;
   stream.imbue(std::locale::classic());
   stream << std::fixed << std::setprecision(3);
 
-  // Per-view shaded polygons + lines with optional clip rect in sheet mode
+  // Per-view shaded polygons + lines with optional rectangular or circular clip path in sheet mode
   for (const auto& vb : views) {
-    const bool clip = (sheet_mode && vb.vt.has_clip);
+    const bool clip_circle = (sheet_mode && vb.vt.has_clip_circle);
+    const bool clip_rect = (sheet_mode && !clip_circle && vb.vt.has_clip);
+    const bool clip = clip_circle || clip_rect;
     if (clip) {
-      const auto& r = vb.vt.clip_rect_mm;
-      const double cx = std::min(r[0], r[2]) * kMmToPt;
-      const double cy = std::min(r[1], r[3]) * kMmToPt;
-      const double cw = std::abs(r[2] - r[0]) * kMmToPt;
-      const double ch = std::abs(r[3] - r[1]) * kMmToPt;
-      stream << "q " << cx << " " << cy << " " << cw << " " << ch << " re W n\n";
+      stream << "q ";
+      if (clip_circle) {
+        appendPdfCircleClip(
+            stream,
+            vb.vt.clip_circle_mm[0] * kMmToPt,
+            vb.vt.clip_circle_mm[1] * kMmToPt,
+            vb.vt.clip_circle_mm[2] * kMmToPt);
+      } else {
+        const auto& r = vb.vt.clip_rect_mm;
+        const double cx = std::min(r[0], r[2]) * kMmToPt;
+        const double cy = std::min(r[1], r[3]) * kMmToPt;
+        const double cw = std::abs(r[2] - r[0]) * kMmToPt;
+        const double ch = std::abs(r[3] - r[1]) * kMmToPt;
+        stream << cx << " " << cy << " " << cw << " " << ch << " re W n\n";
+      }
+      current_gs_pct = 100;
     }
     if (!vb.shaded_polys.empty()) {
       stream << "[] 0 d\n";
       for (const auto& sp : vb.shaded_polys) {
         if (sp.points.size() < 3) continue;
+        applyAlphaState(stream, sp.fill_rgba);
         setFillColor(stream, sp.fill_rgba);
         stream << toPtX(sp.points[0][0]) << " " << toPtY(sp.points[0][1]) << " m ";
         for (size_t i = 1; i < sp.points.size(); ++i) {
@@ -1411,6 +1713,7 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
     }
     for (const auto& l : vb.lines) {
       const double lw_pt = std::max(0.25, l.lineweight_mm * kMmToPt);
+      applyAlphaState(stream, l.rgba);
       stream << lw_pt << " w " << pdfDashCommand(l.linetype);
       setStrokeColor(stream, l.rgba);
       stream << toPtX(l.x0) << " " << toPtY(l.y0) << " m "
@@ -1418,14 +1721,25 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
     }
     if (clip) {
       stream << "Q\n";
+      current_gs_pct = 100;
     }
+  }
+
+  // Ensure overlays reset to opaque state if previously translucent
+  if (current_gs_pct != 100) {
+    used_gs_pcts.insert(100);
+    current_gs_pct = 100;
+    stream << "/GS100 gs\n";
   }
 
   // Polygons (fills / hatches)
   stream << "[] 0 d\n";
   for (const auto& poly : overlay.polygons) {
     if (poly.points.size() < 3) continue;
-    if (poly.has_fill) setFillColor(stream, poly.fill_rgba);
+    if (poly.has_fill) {
+      applyAlphaState(stream, poly.fill_rgba);
+      setFillColor(stream, poly.fill_rgba);
+    }
     if (poly.has_stroke) {
       stream << "0.5 w ";
       setStrokeColor(stream, poly.stroke_rgba);
@@ -1438,6 +1752,11 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
     if (poly.has_fill && poly.has_stroke) stream << "B\n";
     else if (poly.has_fill) stream << "f\n";
     else stream << "S\n";
+  }
+  if (current_gs_pct != 100) {
+    used_gs_pcts.insert(100);
+    current_gs_pct = 100;
+    stream << "/GS100 gs\n";
   }
 
   for (const auto& l : overlay.lines) {
@@ -1499,6 +1818,21 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
 
   const std::string content_stream = stream.str();
 
+  // Build optional /ExtGState resource dictionary for transparency
+  std::string ext_gs_res;
+  if (!used_gs_pcts.empty()) {
+    used_gs_pcts.insert(100);
+    std::ostringstream gs;
+    gs.imbue(std::locale::classic());
+    gs << std::fixed << std::setprecision(2) << " /ExtGState << ";
+    for (int pct : used_gs_pcts) {
+      const double a = static_cast<double>(pct) / 100.0;
+      gs << "/GS" << pct << " << /Type /ExtGState /ca " << a << " /CA " << a << " >> ";
+    }
+    gs << ">>";
+    ext_gs_res = gs.str();
+  }
+
   std::ostringstream pdf;
   pdf.imbue(std::locale::classic());
   std::vector<size_t> offsets;
@@ -1511,7 +1845,8 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
   pdf << std::fixed << std::setprecision(2)
       << "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 " << page_w_pt
       << " " << page_h_pt
-      << "] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >> endobj\n";
+      << "] /Resources << /Font << /F1 5 0 R >>" << ext_gs_res
+      << " >> /Contents 4 0 R >> endobj\n";
   offsets.push_back(pdf.str().size());
   pdf << "4 0 obj << /Length " << content_stream.size() << " >> stream\n"
       << content_stream << "endstream endobj\n";

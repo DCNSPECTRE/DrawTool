@@ -1,11 +1,54 @@
 import { create } from "zustand";
-import type { Point2DMm } from "@/types/cad";
+import type { BalloonShape, Point2DMm, ViewDisplayStyle } from "@/types/cad";
 import type { ToolId } from "@/types/tools";
 import type { SnapCandidate } from "@/engine/spatialIndex";
 
 export type WorkspaceMode = "model" | "sheet";
 export type UiTheme = "light" | "dark";
 export type RibbonTab = "create" | "sketch" | "annotate" | "tables" | "sheet" | "export";
+
+export interface BalloonDraftState {
+  mode: "custom" | "bom";
+  nextLabel: string;
+  autoIncrement: boolean;
+  shape: BalloonShape;
+  leaderStyle: "arrow" | "dot" | "none";
+}
+
+export interface PendingViewPlacementState {
+  kind: "section" | "detail" | "projected";
+  parentViewId: number;
+  label: string;
+  scale: number;
+  displayStyle: ViewDisplayStyle;
+  sectionFlip?: boolean;
+  detailBoundaryStyle?: "circle" | "rectangle";
+}
+
+export function incrementBalloonLabel(raw: string): string {
+  const s = raw.trim();
+  if (!s) return "1";
+  const m = s.match(/^(.*?)(\d+)$/);
+  if (m) {
+    const num = Number.parseInt(m[2], 10);
+    return `${m[1]}${num + 1}`;
+  }
+  if (/^[A-Za-z]$/.test(s)) {
+    const code = s.charCodeAt(0);
+    if (code === 90) return "AA";
+    if (code === 122) return "aa";
+    return String.fromCharCode(code + 1);
+  }
+  return s;
+}
+
+const DEFAULT_BALLOON_DRAFT: BalloonDraftState = {
+  mode: "custom",
+  nextLabel: "1",
+  autoIncrement: true,
+  shape: "circle",
+  leaderStyle: "arrow",
+};
 
 export interface SavedCameraState {
   centerXMm: number;
@@ -97,6 +140,9 @@ function createInitialViewportState() {
     activeSnap: null as SnapCandidate | null,
     selectedEntityId: null as number | null,
     selection: null as TypedSelection | null,
+    hoveredViewId: null as number | null,
+    balloonDraft: { ...DEFAULT_BALLOON_DRAFT } as BalloonDraftState,
+    pendingViewPlacement: null as PendingViewPlacementState | null,
     highlightedNodeIds: [] as number[],
     measuredDistanceMm: null as number | null,
     segmentCount: 0,
@@ -133,6 +179,9 @@ export interface ViewportState {
   activeSnap: SnapCandidate | null;
   selectedEntityId: number | null;
   selection: TypedSelection | null;
+  hoveredViewId: number | null;
+  balloonDraft: BalloonDraftState;
+  pendingViewPlacement: PendingViewPlacementState | null;
   highlightedNodeIds: number[];
   measuredDistanceMm: number | null;
   segmentCount: number;
@@ -163,6 +212,11 @@ export interface ViewportState {
   setOsnapModes: (patch: Partial<OsnapModes>) => void;
   setSelectedEntityId: (entityId: number | null) => void;
   setSelection: (selection: TypedSelection | null) => void;
+  setHoveredViewId: (viewId: number | null) => void;
+  setBalloonDraft: (patch: Partial<BalloonDraftState>) => void;
+  advanceBalloonDraftLabel: () => void;
+  setPendingViewPlacement: (pending: PendingViewPlacementState | null) => void;
+  patchPendingViewPlacement: (patch: Partial<PendingViewPlacementState>) => void;
   setHighlightedNodeIds: (nodeIds: number[]) => void;
   setMeasuredDistanceMm: (distance: number | null) => void;
   setMetrics: (segmentCount: number, fps: number) => void;
@@ -420,6 +474,26 @@ export const useViewportStore = create<ViewportState>((set) => ({
       selectedEntityId:
         selection?.kind === "xcaf" && typeof selection.id === "number" ? selection.id : null,
     }),
+  setHoveredViewId: (hoveredViewId) => set({ hoveredViewId }),
+  setBalloonDraft: (patch) =>
+    set((s) => ({
+      balloonDraft: { ...s.balloonDraft, ...patch },
+    })),
+  advanceBalloonDraftLabel: () =>
+    set((s) => ({
+      balloonDraft: {
+        ...s.balloonDraft,
+        nextLabel: incrementBalloonLabel(s.balloonDraft.nextLabel),
+      },
+    })),
+  setPendingViewPlacement: (pendingViewPlacement) =>
+    set({ pendingViewPlacement: pendingViewPlacement ? { ...pendingViewPlacement } : null }),
+  patchPendingViewPlacement: (patch) =>
+    set((s) => ({
+      pendingViewPlacement: s.pendingViewPlacement
+        ? { ...s.pendingViewPlacement, ...patch }
+        : null,
+    })),
   setHighlightedNodeIds: (nodeIds) =>
     set({
       highlightedNodeIds: Array.from(new Set(nodeIds)),

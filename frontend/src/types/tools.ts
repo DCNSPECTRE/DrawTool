@@ -88,6 +88,7 @@ export type ToolPreviewAnnotation =
       radiusMm: number;
       rgba: number;
       dashed?: boolean;
+      space?: "model" | "sheet";
     }
   | {
       kind: "arc";
@@ -97,6 +98,7 @@ export type ToolPreviewAnnotation =
       endAngleRad: number;
       rgba: number;
       dashed?: boolean;
+      space?: "model" | "sheet";
     }
   | {
       kind: "polyline";
@@ -105,6 +107,7 @@ export type ToolPreviewAnnotation =
       rgba: number;
       fillRgba?: number;
       dashed?: boolean;
+      space?: "model" | "sheet";
     }
   | {
       kind: "text";
@@ -113,6 +116,7 @@ export type ToolPreviewAnnotation =
       fontSizeMm?: number;
       rotationDeg?: number;
       rgba: number;
+      space?: "model" | "sheet";
     };
 
 export interface ToolContext {
@@ -123,6 +127,9 @@ export interface ToolContext {
   getActiveViewId?: () => number;
   getActiveSheetId?: () => string;
   getPxPerMm?: () => number;
+  getWorkspaceMode?: () => "model" | "sheet";
+  getModelBbox2d?: (viewId?: number) => readonly [number, number, number, number] | null;
+  setActiveTool?: (tool: ToolId) => void;
   setStatusMessage?: (msg: string) => void;
   getActiveToolHint?: () => string | null;
   setActiveToolHint?: (hint: string | null) => void;

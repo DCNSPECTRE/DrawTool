@@ -512,6 +512,122 @@ int main() {
   CHECK(!ifc_res.ok);
   CHECK(ifc_res.error_message.find("IfcConvert") != std::string::npos);
 
+  // 14) Phase 5: EDSH v2 depth-sorted shade, section-clipped shade, FastPreview Z-buffer HLR, circular clip, opacity & explicit color priority
+  auto verifyShadeV2 = [](const std::filesystem::path& ed2d_file) -> uint32_t {
+    const std::filesystem::path sp = ed2d_file.string() + ".shade";
+    CHECK(std::filesystem::exists(sp));
+    std::ifstream ifs(sp, std::ios::binary | std::ios::ate);
+    CHECK(ifs.is_open());
+    const auto fsize = static_cast<size_t>(ifs.tellg());
+    CHECK(fsize >= 32);
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(fsize);
+    ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsize));
+    CHECK(std::memcmp(buf.data(), "EDSH", 4) == 0);
+    uint32_t version = 0, tri_count = 0;
+    std::memcpy(&version, buf.data() + 4, 4);
+    std::memcpy(&tri_count, buf.data() + 12, 4);
+    CHECK(version == 2);
+    CHECK(tri_count > 0);
+    CHECK(fsize == 32 + static_cast<size_t>(tri_count) * 48);
+    for (uint32_t i = 0; i < tri_count; ++i) {
+      const size_t base = 32 + static_cast<size_t>(i) * 48;
+      float z0 = 0.0f, z1 = 0.0f, z2 = 0.0f;
+      std::memcpy(&z0, buf.data() + base + 8, 4);
+      std::memcpy(&z1, buf.data() + base + 20, 4);
+      std::memcpy(&z2, buf.data() + base + 32, 4);
+      CHECK(z0 >= 0.0f && z0 <= 1.0f);
+      CHECK(z1 >= 0.0f && z1 <= 1.0f);
+      CHECK(z2 >= 0.0f && z2 <= 1.0f);
+    }
+    return tri_count;
+  };
+  const uint32_t poly_tris = verifyShadeV2(ed2d_poly_top);
+  const uint32_t sec_tris = verifyShadeV2(ed2d_sec);
+  CHECK(poly_tris > 0);
+  CHECK(sec_tris > 0);
+
+  // FastPreview with live_scene activates 1536x1536 Z-buffer hidden-edge classification + EDSH v2
+  drawtool::ProjectionOptions fp_zb_opts = top_opts;
+  fp_zb_opts.view_id = 40;
+  fp_zb_opts.live_scene = &imported.scene;
+  fp_zb_opts.view_matrix = poly_front_opts.view_matrix;
+  const auto ed2d_fp_zb = work_dir / "fp_zbuf.ed2d";
+  auto proj_fp_zb = drawtool::projectSceneToEd2d(in_mem_cached, fp_zb_opts, ed2d_fp_zb, cancel);
+  CHECK(proj_fp_zb.ok);
+  CHECK(proj_fp_zb.segment_count > 0);
+  const auto fp_zb_segs = readEd2dSegments(ed2d_fp_zb);
+  bool fp_has_hidden = false;
+  for (const auto& s : fp_zb_segs) {
+    if ((s.style_flags & drawtool::format::kStyleFlagHidden) != 0) {
+      fp_has_hidden = true;
+      break;
+    }
+  }
+  CHECK(fp_has_hidden);
+  CHECK(verifyShadeV2(ed2d_fp_zb) > 0);
+
+  // Export circular detail clip + B/W HLR style with explicit Conduit Green color override & 0.35 opacity
+  uint32_t override_node_id = 0;
+  for (const auto& s : poly_top_segs) {
+    if ((s.style_flags & drawtool::format::kStyleFlagHidden) != 0) continue;
+    const double mx = 120.0 + 0.5 * (s.x0 + s.x1) * 0.05;
+    const double my = 120.0 + 0.5 * (s.y0 + s.y1) * 0.05;
+    if (std::hypot(mx - 360.0, my - 260.0) <= 170.0) {
+      override_node_id = s.entity_id;
+      break;
+    }
+  }
+  CHECK(override_node_id != 0);
+  nlohmann::json p5_overlay = {
+      {"schemaVersion", 1},
+      {"mode", "sheet"},
+      {"sheet",
+       {{"paperStandard", "ISO_A1"},
+        {"widthMm", 841.0},
+        {"heightMm", 594.0},
+        {"marginLeftMm", 18.0},
+        {"marginMm", 10.0},
+        {"sheetNumber", "1/1"},
+        {"sheetName", "Phase 5 Detail"}}},
+      {"viewTransform",
+       {{"originMm", {120.0, 120.0}},
+        {"scale", 0.05},
+        {"displayStyle", "wireframe_no_hidden_bw"},
+        {"clipCircleMm", {360.0, 260.0, 180.0}}}},
+      {"layers",
+       nlohmann::json::array({
+           {{"id", 0}, {"name", "Visible"}, {"visible", true}, {"frozen", false}, {"plottable", true}, {"colorOverrideRgba", nullptr}, {"lineweightMm", 0.25}, {"linetype", "Continuous"}},
+       })},
+      {"hiddenNodeIds", nlohmann::json::array()},
+      {"nodeColorOverrides", {{std::to_string(override_node_id), 0xFF4AA316u}}},
+      {"nodeOpacityOverrides", {{std::to_string(override_node_id), 0.35}}},
+      {"lines", nlohmann::json::array()},
+      {"polylines", nlohmann::json::array()},
+      {"circles", nlohmann::json::array()},
+      {"arcs", nlohmann::json::array()},
+      {"polygons", nlohmann::json::array()},
+      {"texts", nlohmann::json::array()},
+  };
+  const std::string p5_overlay_str = p5_overlay.dump();
+  const auto p5_svg = work_dir / "phase5_detail.svg";
+  const auto p5_pdf = work_dir / "phase5_detail.pdf";
+  CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Svg, p5_svg, p5_overlay_str).ok);
+  CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Pdf, p5_pdf, p5_overlay_str).ok);
+
+  const std::string p5_svg_text = slurp(p5_svg);
+  CHECK(p5_svg_text.find("<clipPath") != std::string::npos);
+  CHECK(p5_svg_text.find("<circle") != std::string::npos);
+  CHECK(p5_svg_text.find("stroke-opacity=\"0.349") != std::string::npos);
+  CHECK(p5_svg_text.find("rgb(22,163,74)") != std::string::npos);
+  CHECK(p5_svg_text.find("rgb(15,23,42)") != std::string::npos);
+
+  const std::string p5_pdf_text = slurp(p5_pdf);
+  CHECK(p5_pdf_text.find("c h W n\n") != std::string::npos);
+  CHECK(p5_pdf_text.find("/ExtGState") != std::string::npos);
+  CHECK(p5_pdf_text.find("/GS35") != std::string::npos);
+  CHECK(p5_pdf_text.find("0.086 0.639 0.290 RG") != std::string::npos);
+
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()
             << " instances=" << reloaded.scene.instances.size()
             << " total_edges=" << written.total_edges
@@ -522,6 +638,8 @@ int main() {
             << " section=" << proj_sec.segment_count
             << " cut_loops=" << proj_sec.cut_loops.size()
             << " detail=" << proj_det.segment_count
+            << " poly_tris=" << poly_tris
+            << " sec_tris=" << sec_tris
             << " break_span_x=" << brk_span_x << "\n";
 
   std::filesystem::remove_all(work_dir);

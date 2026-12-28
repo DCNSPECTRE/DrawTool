@@ -34,8 +34,27 @@ std::unordered_set<uint32_t> buildHiddenNodeSet(
     const std::vector<uint32_t>& explicit_hidden);
 
 void ensurePrototypeMeshed(const TopoDS_Shape& shape,
-                           double lin_def = 0.5,
+                           double lin_def = 0.0,
                            double ang_def = 0.35);
+
+struct SegmentWithZ {
+  format::Segment2DRecord seg{};
+  double z0 = 0.0;
+  double z1 = 0.0;
+  double view_z_min = 0.0;
+  double view_z_max = 0.0;
+};
+
+struct RawShadeTri {
+  double x0 = 0.0, y0 = 0.0, z0 = 0.0;
+  double x1 = 0.0, y1 = 0.0, z1 = 0.0;
+  double x2 = 0.0, y2 = 0.0, z2 = 0.0;
+  double z_avg = 0.0;
+  double area2 = 0.0;
+  uint32_t rgba = 0xFFD0D5DDu;
+  uint32_t entity_id = 0;
+  uint32_t layer_id = 0;
+};
 
 void clipSegmentsDetailCircle(std::vector<format::Segment2DRecord>& segs,
                               const DetailClipParams& clip);
@@ -59,6 +78,21 @@ void dedupAndWriteEd2d(uint32_t view_id,
                        const std::filesystem::path& output_ed2d_path,
                        ProjectionResult& result,
                        double elapsed_ms);
+
+void buildShadedTriangles(const ProjectionOptions& options,
+                          const std::unordered_set<uint32_t>& hidden_set,
+                          const std::atomic<bool>& cancel_flag,
+                          std::vector<RawShadeTri>& out_tris,
+                          bool for_zbuffer_only = false);
+
+void classifyHiddenSegmentsWithZBuffer(
+    std::vector<SegmentWithZ>& segs_with_z,
+    const std::vector<RawShadeTri>& tris,
+    std::vector<format::Segment2DRecord>& out_segments);
+
+void writeShadedMeshFromTriangles(uint32_t view_id,
+                                  std::vector<RawShadeTri>& tris,
+                                  const std::filesystem::path& output_ed2d_path);
 
 void writeShadedMeshCompanion(const ProjectionOptions& options,
                               const std::unordered_set<uint32_t>& hidden_set,

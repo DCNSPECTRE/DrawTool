@@ -15,6 +15,7 @@
 #include <TDF_LabelSequence.hxx>
 #include <TDF_Tool.hxx>
 #include <TDocStd_Document.hxx>
+#include <TopExp_Explorer.hxx>
 #include <TopLoc_Location.hxx>
 #include <XCAFApp_Application.hxx>
 #include <XCAFDoc.hxx>
@@ -497,6 +498,27 @@ class XcafTraverser {
     TopoDS_Shape proto_shape;
     if (!XCAFDoc_ShapeTool::GetShape(target_label, proto_shape) || proto_shape.IsNull()) {
       return;
+    }
+    if (rgba == inherited_rgba && !color_tool_.IsNull()) {
+      Quantity_Color shape_col;
+      if (color_tool_->GetColor(proto_shape, XCAFDoc_ColorSurf, shape_col) ||
+          color_tool_->GetColor(proto_shape, XCAFDoc_ColorGen, shape_col) ||
+          color_tool_->GetColor(proto_shape, XCAFDoc_ColorCurv, shape_col)) {
+        rgba = occt::packSrgbColor(shape_col, 255);
+      } else {
+        int checked_faces = 0;
+        for (TopExp_Explorer fexp(proto_shape, TopAbs_FACE);
+             fexp.More() && checked_faces < 32;
+             fexp.Next(), ++checked_faces) {
+          Quantity_Color face_col;
+          if (color_tool_->GetColor(fexp.Current(), XCAFDoc_ColorSurf, face_col) ||
+              color_tool_->GetColor(fexp.Current(), XCAFDoc_ColorGen, face_col)) {
+            rgba = occt::packSrgbColor(face_col, 255);
+            break;
+          }
+        }
+      }
+      scene_.nodes[node_id].rgba = rgba;
     }
     // Strip the prototype's own location if it was already incorporated into current_trsf.
     TopoDS_Shape unlocated_shape = proto_shape.Located(TopLoc_Location());

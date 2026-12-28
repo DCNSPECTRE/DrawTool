@@ -196,6 +196,64 @@ export function createMinimalDetailTitleBlock(): TitleBlockTemplate {
   };
 }
 
+export function createInventorIsoTitleBlock(): TitleBlockTemplate {
+  return {
+    id: "inventor-a1-12x8",
+    name: "Inventor A1 — 12×8 Zones (200×64)",
+    borderZoneGrid: true,
+    zoneColumns: 12,
+    zoneRows: 8,
+    reverseZoneColumns: true,
+    bottomToTopZoneRows: true,
+    widthMm: 200,
+    heightMm: 64,
+    marginLeftMm: 18,
+    marginRightMm: 10,
+    marginTopMm: 10,
+    marginBottomMm: 10,
+    showCenterMarks: true,
+    showCropMarks: true,
+    outerBorderLineweightMm: 0.7,
+    sourceFormat: "builtin",
+    logoBox: { xMm: 2, yMm: 42, widthMm: 36, heightMm: 18 },
+    vectorLogoPaths: [],
+    rects: [
+      { xMm: 0, yMm: 0, widthMm: 200, heightMm: 64, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+    ],
+    lines: [
+      // Left sign-off stack (DRAWN / CHECKED / QA / MFG / APPROVED)
+      { x0Mm: 68, y0Mm: 0, x1Mm: 68, y1Mm: 64, lineweightMm: 0.35 },
+      { x0Mm: 46, y0Mm: 0, x1Mm: 46, y1Mm: 64, lineweightMm: 0.18 },
+      { x0Mm: 0, y0Mm: 51.2, x1Mm: 68, y1Mm: 51.2, lineweightMm: 0.18 },
+      { x0Mm: 0, y0Mm: 38.4, x1Mm: 68, y1Mm: 38.4, lineweightMm: 0.18 },
+      { x0Mm: 0, y0Mm: 25.6, x1Mm: 68, y1Mm: 25.6, lineweightMm: 0.18 },
+      { x0Mm: 0, y0Mm: 12.8, x1Mm: 68, y1Mm: 12.8, lineweightMm: 0.18 },
+      // Right title / metadata grid
+      { x0Mm: 68, y0Mm: 42, x1Mm: 200, y1Mm: 42, lineweightMm: 0.35 },
+      { x0Mm: 68, y0Mm: 20, x1Mm: 200, y1Mm: 20, lineweightMm: 0.35 },
+      { x0Mm: 68, y0Mm: 8, x1Mm: 200, y1Mm: 8, lineweightMm: 0.18 },
+      { x0Mm: 100, y0Mm: 8, x1Mm: 100, y1Mm: 20, lineweightMm: 0.18 },
+      { x0Mm: 174, y0Mm: 8, x1Mm: 174, y1Mm: 20, lineweightMm: 0.18 },
+      { x0Mm: 124, y0Mm: 0, x1Mm: 124, y1Mm: 8, lineweightMm: 0.18 },
+    ],
+    fields: [
+      { key: "drawn", label: "DRAWN", templateText: "{{author}}", xMm: 2.5, yMm: 53.5, fontSizeMm: 2.6 },
+      { key: "drawn_date", templateText: "{{date}}", xMm: 48, yMm: 53.5, fontSizeMm: 2.4 },
+      { key: "checked", label: "CHECKED", templateText: "{{checkedBy}}", xMm: 2.5, yMm: 40.7, fontSizeMm: 2.5 },
+      { key: "qa", label: "QA", templateText: "", xMm: 2.5, yMm: 27.9, fontSizeMm: 2.5 },
+      { key: "mfg", label: "MFG", templateText: "", xMm: 2.5, yMm: 15.1, fontSizeMm: 2.5 },
+      { key: "approved", label: "APPROVED", templateText: "{{approvedBy}}", xMm: 2.5, yMm: 2.5, fontSizeMm: 2.5 },
+      { key: "project", label: "TITLE", templateText: "{{project.name}}", xMm: 71, yMm: 46, fontSizeMm: 4.5, bold: true },
+      { key: "sheet_name", templateText: "{{sheet.name}}", xMm: 71, yMm: 27, fontSizeMm: 3.1 },
+      { key: "size", label: "SIZE", templateText: "{{paper.size}}", xMm: 71, yMm: 10.5, fontSizeMm: 3.0, bold: true },
+      { key: "drawing_no", label: "DWG NO", templateText: "{{drawing.number}}", xMm: 103, yMm: 10.5, fontSizeMm: 3.3, bold: true },
+      { key: "revision", label: "REV", templateText: "{{revision}}", xMm: 178, yMm: 10.5, fontSizeMm: 3.3, bold: true },
+      { key: "scale", label: "SCALE", templateText: "{{scale}}", xMm: 71, yMm: 2.2, fontSizeMm: 2.8, bold: true },
+      { key: "sheet_of", label: "SHEET", templateText: "SHEET {{sheet.number}} OF {{sheet.total}}", xMm: 127, yMm: 2.2, fontSizeMm: 2.7, bold: true },
+    ],
+  };
+}
+
 export const BUILTIN_TITLE_BLOCK_PRESETS: TitleBlockTemplate[] = [
   createIso7200TitleBlock(),
   createAnsiY141TitleBlock(),

@@ -10,6 +10,9 @@ export interface ModelBrowserProps {
   onSelectView: (viewId: number) => void;
   onOpenTitleBlockDesigner: (initialTab?: "design" | "import" | "page") => void;
   onOpenDerivedViewDialog: () => void;
+  onEditView?: (viewId: number) => void;
+  onEditTable?: (tableId: string) => void;
+  onNewExcelTable?: () => void;
 }
 
 type BrowserTab = "browser" | "layers" | "bom";
@@ -18,6 +21,9 @@ export function ModelBrowser({
   onSelectView,
   onOpenTitleBlockDesigner,
   onOpenDerivedViewDialog,
+  onEditView,
+  onEditTable,
+  onNewExcelTable,
 }: ModelBrowserProps) {
   const [tab, setTab] = useState<BrowserTab>("browser");
   const [sheetOpen, setSheetOpen] = useState(true);
@@ -110,6 +116,8 @@ export function ModelBrowser({
                     key={v.id}
                     className={`browser-item ${v.id === doc.activeViewId ? "active" : ""}`}
                     onClick={() => onSelectView(v.id)}
+                    onDoubleClick={() => onEditView?.(v.id)}
+                    title="Click to select, double-click to edit view properties"
                   >
                     <span className="browser-item-name">
                       {v.parentViewId !== undefined && (
@@ -152,7 +160,9 @@ export function ModelBrowser({
       )}
 
       {tab === "layers" && <LayerManagerPanel />}
-      {tab === "bom" && <BomTablePanel />}
+      {tab === "bom" && (
+        <BomTablePanel onEditTable={onEditTable} onNewExcelTable={onNewExcelTable} />
+      )}
     </aside>
   );
 }

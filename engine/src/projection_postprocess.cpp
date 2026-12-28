@@ -1,7 +1,9 @@
 #include "projection_postprocess.hpp"
 
+#include <BRepBndLib.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRep_Tool.hxx>
+#include <Bnd_Box.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Standard_Failure.hxx>
 #include <TopAbs_ShapeEnum.hxx>
@@ -471,9 +473,29 @@ void ensurePrototypeMeshed(const TopoDS_Shape& shape,
     }
   }
   if (!needs_mesh) return;
+  double eff_lin = lin_def;
+  if (eff_lin <= 0.0) {
+    double diag = 500.0;
+    try {
+      Bnd_Box box;
+      BRepBndLib::Add(shape, box, Standard_False);
+      if (!box.IsVoid()) {
+        Standard_Real xmin, ymin, zmin, xmax, ymax, zmax;
+        box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+        const double d = std::sqrt((xmax - xmin) * (xmax - xmin) +
+                                   (ymax - ymin) * (ymax - ymin) +
+                                   (zmax - zmin) * (zmax - zmin));
+        if (d > 1e-3) diag = d;
+      }
+    } catch (const Standard_Failure&) {
+      // Fallback to default diag
+    }
+    eff_lin = std::clamp(diag * 0.004, 0.25, 25.0);
+  }
+  const double eff_ang = std::max(0.1, ang_def > 0.0 ? ang_def : 0.35);
   try {
-    BRepMesh_IncrementalMesh mesher(shape, std::max(0.05, lin_def),
-                                    Standard_False, std::max(0.05, ang_def),
+    BRepMesh_IncrementalMesh mesher(shape, std::max(0.05, eff_lin),
+                                    Standard_False, eff_ang,
                                     Standard_True);
     (void)mesher;
   } catch (const Standard_Failure&) {
@@ -977,6 +999,17 @@ void dedupAndWriteEd2d(uint32_t view_id,
     deduped.push_back(s);
   }
 
+  // Draw order: hidden edges first, visible edges next, section-cut edges on top so solid lines always paint cleanly over coincident dashes
+  std::stable_sort(deduped.begin(), deduped.end(),
+                   [](const format::Segment2DRecord& a, const format::Segment2DRecord& b) {
+                     const bool ah = (a.style_flags & format::kStyleFlagHidden) != 0;
+                     const bool bh = (b.style_flags & format::kStyleFlagHidden) != 0;
+                     if (ah != bh) return ah;
+                     const bool as = (a.style_flags & format::kStyleFlagSectionCut) != 0;
+                     const bool bs = (b.style_flags & format::kStyleFlagSectionCut) != 0;
+                     return !as && bs;
+                   });
+
   if (deduped.empty()) {
     min_x = min_y = max_x = max_y = 0.0;
   }
@@ -1045,28 +1078,134 @@ struct ShadeHeader {
 };
 static_assert(sizeof(ShadeHeader) == 32, "ShadeHeader must be 32 bytes");
 
-struct ShadeTriRecord {
-  float x0, y0;
-  float x1, y1;
-  float x2, y2;
+struct ShadeTriRecordV2 {
+  float x0, y0, z0;
+  float x1, y1, z1;
+  float x2, y2, z2;
   uint32_t rgba;
   uint32_t entity_id;
   uint32_t layer_id;
 };
-static_assert(sizeof(ShadeTriRecord) == 36, "ShadeTriRecord must be 36 bytes");
+static_assert(sizeof(ShadeTriRecordV2) == 48, "ShadeTriRecordV2 must be 48 bytes");
 #pragma pack(pop)
 
-void writeShadedMeshCompanion(const ProjectionOptions& options,
-                              const std::unordered_set<uint32_t>& hidden_set,
-                              const std::filesystem::path& output_ed2d_path,
-                              const std::atomic<bool>& cancel_flag) {
+namespace {
+
+// Sutherland-Hodgman clip a 3D polygon against signed half-space dot(p - origin, normal) >= bound (or <= bound)
+void clipPoly3DHalfSpace(std::vector<Vec3>& poly,
+                         const Vec3& origin,
+                         const Vec3& normal,
+                         double bound,
+                         bool keep_greater) {
+  if (poly.empty()) return;
+  std::vector<Vec3> out;
+  out.reserve(poly.size() + 2);
+  const auto eval = [&](const Vec3& p) -> double {
+    const double d = dot3(sub3(p, origin), normal) - bound;
+    return keep_greater ? d : -d;
+  };
+  constexpr double kEps = 1e-8;
+  Vec3 prev = poly.back();
+  double prev_d = eval(prev);
+  bool prev_in = prev_d >= -kEps;
+  for (const auto& cur : poly) {
+    const double cur_d = eval(cur);
+    const bool cur_in = cur_d >= -kEps;
+    if (cur_in != prev_in) {
+      const double denom = prev_d - cur_d;
+      const double t = std::abs(denom) > 1e-12 ? std::clamp(prev_d / denom, 0.0, 1.0) : 0.0;
+      out.push_back(add3(prev, scale3(sub3(cur, prev), t)));
+    }
+    if (cur_in) out.push_back(cur);
+    prev = cur;
+    prev_d = cur_d;
+    prev_in = cur_in;
+  }
+  poly.swap(out);
+}
+
+// Sutherland-Hodgman clip a 2D+Z triangle against a regular 24-gon circumscribed around (cx, cy) with radius R
+void clipPoly2DCircleApprox(std::vector<Vec3>& poly, double cx, double cy, double r) {
+  constexpr int kSides = 24;
+  constexpr double kPi = 3.14159265358979323846;
+  const double apothem = r;
+  for (int i = 0; i < kSides && poly.size() >= 3; ++i) {
+    const double ang = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(kSides);
+    const double nx = -std::cos(ang);
+    const double ny = -std::sin(ang);
+    const double px = cx + apothem * std::cos(ang);
+    const double py = cy + apothem * std::sin(ang);
+
+    std::vector<Vec3> out;
+    out.reserve(poly.size() + 2);
+    Vec3 prev = poly.back();
+    double prev_d = (prev[0] - px) * nx + (prev[1] - py) * ny;
+    bool prev_in = prev_d >= -1e-7;
+    for (const auto& cur : poly) {
+      const double cur_d = (cur[0] - px) * nx + (cur[1] - py) * ny;
+      const bool cur_in = cur_d >= -1e-7;
+      if (cur_in != prev_in) {
+        const double denom = prev_d - cur_d;
+        const double t = std::abs(denom) > 1e-12 ? std::clamp(prev_d / denom, 0.0, 1.0) : 0.0;
+        out.push_back({
+            prev[0] + t * (cur[0] - prev[0]),
+            prev[1] + t * (cur[1] - prev[1]),
+            prev[2] + t * (cur[2] - prev[2]),
+        });
+      }
+      if (cur_in) out.push_back(cur);
+      prev = cur;
+      prev_d = cur_d;
+      prev_in = cur_in;
+    }
+    poly.swap(out);
+  }
+}
+
+uint32_t applyMatteLighting(uint32_t base_rgba, const Vec3& v0, const Vec3& v1, const Vec3& v2) {
+  const double base_r = static_cast<double>(base_rgba & 0xFFu);
+  const double base_g = static_cast<double>((base_rgba >> 8u) & 0xFFu);
+  const double base_b = static_cast<double>((base_rgba >> 16u) & 0xFFu);
+  const uint32_t base_a = (base_rgba >> 24u) & 0xFFu;
+
+  // Soft 3-point matte CAD studio lighting matching Autodesk Inventor
+  static const Vec3 kKey = normalize3({0.35, 0.45, 0.82}, {0.0, 0.0, 1.0});
+  static const Vec3 kFill = normalize3({-0.40, -0.20, 0.90}, {0.0, 0.0, 1.0});
+
+  const Vec3 e1 = sub3(v1, v0);
+  const Vec3 e2 = sub3(v2, v0);
+  const Vec3 n = cross3(e1, e2);
+  const double nlen = norm3(n);
+  double diffuse = 0.88;
+  if (nlen > 1e-12) {
+    const Vec3 un = scale3(n, 1.0 / nlen);
+    const double key_ndl = std::abs(dot3(un, kKey));
+    const double fill_ndl = std::abs(dot3(un, kFill));
+    diffuse = std::clamp(0.62 + 0.30 * key_ndl + 0.08 * fill_ndl, 0.62, 1.0);
+  }
+
+  const uint32_t r = static_cast<uint32_t>(std::clamp(std::lround(base_r * diffuse), 0L, 255L));
+  const uint32_t g = static_cast<uint32_t>(std::clamp(std::lround(base_g * diffuse), 0L, 255L));
+  const uint32_t b = static_cast<uint32_t>(std::clamp(std::lround(base_b * diffuse), 0L, 255L));
+  const uint32_t a = base_a > 0 ? base_a : 255u;
+  return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+}  // namespace
+
+void buildShadedTriangles(const ProjectionOptions& options,
+                          const std::unordered_set<uint32_t>& hidden_set,
+                          const std::atomic<bool>& cancel_flag,
+                          std::vector<RawShadeTri>& out_tris,
+                          bool /*for_zbuffer_only*/) {
+  out_tris.clear();
   if (!options.live_scene) return;
   if (cancel_flag.load(std::memory_order_relaxed)) return;
 
   const auto& scene = *options.live_scene;
   if (scene.instances.empty() || scene.protos.empty()) return;
 
-  // Ensure every referenced visible prototype has a cached Poly_Triangulation
+  // Ensure every referenced visible prototype has an adaptively meshed Poly_Triangulation
   std::unordered_set<uint32_t> needed_protos;
   for (const auto& inst : scene.instances) {
     if (hidden_set.count(inst.node_id) > 0) continue;
@@ -1074,23 +1213,10 @@ void writeShadedMeshCompanion(const ProjectionOptions& options,
   }
   for (uint32_t pid : needed_protos) {
     if (cancel_flag.load(std::memory_order_relaxed)) return;
-    ensurePrototypeMeshed(scene.protos[pid].shape, 0.8, 0.45);
+    ensurePrototypeMeshed(scene.protos[pid].shape, 0.0, 0.35);
   }
 
-  struct RawTri {
-    double x0, y0, x1, y1, x2, y2;
-    double z_avg;
-    uint32_t rgba;
-    uint32_t entity_id;
-    uint32_t layer_id;
-  };
-
   const double* vm = options.view_matrix.data();
-  // Studio headlight direction normalized: (0.32, 0.42, 0.85)
-  const double lx_raw = 0.32, ly_raw = 0.42, lz_raw = 0.85;
-  const double l_len = std::sqrt(lx_raw * lx_raw + ly_raw * ly_raw + lz_raw * lz_raw);
-  const double lx = lx_raw / l_len, ly = ly_raw / l_len, lz = lz_raw / l_len;
-
   auto xform = [](const double m[16], double x, double y, double z) -> Vec3 {
     return {
         m[0] * x + m[1] * y + m[2] * z + m[3],
@@ -1099,35 +1225,132 @@ void writeShadedMeshCompanion(const ProjectionOptions& options,
     };
   };
 
-  constexpr size_t kMaxTris = 200000;
-  // Count total raw triangles to compute uniform stride if assembly is massive
-  size_t total_est = 0;
-  for (const auto& inst : scene.instances) {
-    if (hidden_set.count(inst.node_id) > 0 || inst.proto_id >= scene.protos.size()) continue;
-    const auto& proto = scene.protos[inst.proto_id];
-    total_est += proto.triangle_count;
+  // Optional true 3D section cutting planes (matching runSectionProjection)
+  struct ShadeSectionPlane {
+    Vec3 origin;
+    Vec3 tangent_u;
+    Vec3 normal;
+    Vec3 up_v;
+    double length;
+    double u_offset;
+  };
+  const auto& sec = options.section;
+  const bool use_section = (sec.kind != SectionKind::None && sec.cutting_polyline.size() >= 2);
+  const bool sec_has_depth = sec.depth_mm > 1e-6;
+  const double sec_x_sign = sec.flip ? -1.0 : 1.0;
+  std::vector<ShadeSectionPlane> sec_planes;
+  if (use_section) {
+    const Mat3Basis parent = orthonormalizeMatrixRows(sec.parent_view_matrix);
+    const double ptx = sec.parent_view_matrix[3];
+    const double pty = sec.parent_view_matrix[7];
+    const double ptz = sec.parent_view_matrix[11];
+    auto parentToWorld = [&](double px, double py) -> Vec3 {
+      return add3(add3(scale3(parent.u, px - ptx), scale3(parent.v, py - pty)),
+                  scale3(parent.w, -ptz));
+    };
+    double u_cursor = 0.0;
+    for (size_t i = 0; i + 1 < sec.cutting_polyline.size(); ++i) {
+      const auto& p0 = sec.cutting_polyline[i];
+      const auto& p1 = sec.cutting_polyline[i + 1];
+      const double dx = p1[0] - p0[0];
+      const double dy = p1[1] - p0[1];
+      const double len = std::hypot(dx, dy);
+      if (len < 1e-6) continue;
+      Vec3 o = parentToWorld(p0[0], p0[1]);
+      Vec3 tw = normalize3(add3(scale3(parent.u, dx), scale3(parent.v, dy)), parent.u);
+      Vec3 nw = normalize3(cross3(tw, parent.w), parent.v);
+      if (sec.flip) nw = scale3(nw, -1.0);
+      sec_planes.push_back({o, tw, nw, parent.w, len, u_cursor});
+      u_cursor += len;
+    }
   }
-  const size_t stride = total_est > kMaxTris ? (total_est + kMaxTris - 1) / kMaxTris : 1;
+  const bool is_multi_seg = sec_planes.size() > 1;
 
-  std::vector<RawTri> tris;
-  tris.reserve(std::min<size_t>(kMaxTris, total_est > 0 ? total_est / stride + 16 : 1024));
+  const bool use_detail = options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6;
+  const double det_cx = options.detail_clip.center_x_mm;
+  const double det_cy = options.detail_clip.center_y_mm;
+  const double det_r = options.detail_clip.radius_mm;
+  const double det_r2 = det_r * det_r;
 
-  size_t seen_idx = 0;
-  double min_x = std::numeric_limits<double>::infinity();
-  double min_y = std::numeric_limits<double>::infinity();
-  double max_x = -std::numeric_limits<double>::infinity();
-  double max_y = -std::numeric_limits<double>::infinity();
+  const bool use_break = options.break_view.axis != BreakAxis::None &&
+                         !options.break_view.intervals.empty();
+  auto shiftBreakCoord = [&](double coord) -> double {
+    double shift = 0.0;
+    for (const auto& iv : options.break_view.intervals) {
+      const double lo = std::min(iv.start_mm, iv.end_mm);
+      const double hi = std::max(iv.start_mm, iv.end_mm);
+      const double span = hi - lo;
+      if (span > options.break_view.gap_mm && coord > hi) {
+        shift += (span - options.break_view.gap_mm);
+      }
+    }
+    return coord - shift;
+  };
+
+  constexpr size_t kMaxTris = 600000;
+  constexpr size_t kCollectCap = 1200000;
+
+  std::vector<RawShadeTri> tris;
+  tris.reserve(8192);
+
+  auto emitProjectedTri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2,
+                              uint32_t base_rgba, uint32_t node_id, uint32_t layer_id) {
+    if (tris.size() >= kCollectCap) return;
+
+    Vec3 v0 = p0, v1 = p1, v2 = p2;
+    if (use_break) {
+      if (options.break_view.axis == BreakAxis::X) {
+        v0[0] = shiftBreakCoord(v0[0]);
+        v1[0] = shiftBreakCoord(v1[0]);
+        v2[0] = shiftBreakCoord(v2[0]);
+      } else {
+        v0[1] = shiftBreakCoord(v0[1]);
+        v1[1] = shiftBreakCoord(v1[1]);
+        v2[1] = shiftBreakCoord(v2[1]);
+      }
+    }
+
+    if (use_detail) {
+      const double tminx = std::min({v0[0], v1[0], v2[0]});
+      const double tmaxx = std::max({v0[0], v1[0], v2[0]});
+      const double tminy = std::min({v0[1], v1[1], v2[1]});
+      const double tmaxy = std::max({v0[1], v1[1], v2[1]});
+      if (tmaxx < det_cx - det_r || tminx > det_cx + det_r ||
+          tmaxy < det_cy - det_r || tminy > det_cy + det_r) {
+        return;
+      }
+      const double d0 = (v0[0] - det_cx) * (v0[0] - det_cx) + (v0[1] - det_cy) * (v0[1] - det_cy);
+      const double d1 = (v1[0] - det_cx) * (v1[0] - det_cx) + (v1[1] - det_cy) * (v1[1] - det_cy);
+      const double d2 = (v2[0] - det_cx) * (v2[0] - det_cx) + (v2[1] - det_cy) * (v2[1] - det_cy);
+      if (d0 > det_r2 || d1 > det_r2 || d2 > det_r2) {
+        const uint32_t lit_rgba = applyMatteLighting(base_rgba, v0, v1, v2);
+        std::vector<Vec3> poly{v0, v1, v2};
+        clipPoly2DCircleApprox(poly, det_cx, det_cy, det_r);
+        for (size_t k = 1; k + 1 < poly.size() && tris.size() < kCollectCap; ++k) {
+          const auto& a = poly[0];
+          const auto& b = poly[k];
+          const auto& c = poly[k + 1];
+          const double area2 = std::abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]));
+          if (area2 < 1e-4) continue;
+          tris.push_back({a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2],
+                          (a[2] + b[2] + c[2]) / 3.0, area2, lit_rgba, node_id, layer_id});
+        }
+        return;
+      }
+    }
+
+    const double area2 = std::abs((v1[0] - v0[0]) * (v2[1] - v0[1]) - (v2[0] - v0[0]) * (v1[1] - v0[1]));
+    if (area2 < 1e-4) return;
+    const uint32_t lit_rgba = applyMatteLighting(base_rgba, v0, v1, v2);
+    tris.push_back({v0[0], v0[1], v0[2], v1[0], v1[1], v1[2], v2[0], v2[1], v2[2],
+                    (v0[2] + v1[2] + v2[2]) / 3.0, area2, lit_rgba, node_id, layer_id});
+  };
 
   for (const auto& inst : scene.instances) {
     if (cancel_flag.load(std::memory_order_relaxed)) return;
     if (hidden_set.count(inst.node_id) > 0 || inst.proto_id >= scene.protos.size()) continue;
     const auto& proto = scene.protos[inst.proto_id];
     if (proto.shape.IsNull()) continue;
-
-    const double base_r = static_cast<double>(inst.rgba & 0xFFu);
-    const double base_g = static_cast<double>((inst.rgba >> 8u) & 0xFFu);
-    const double base_b = static_cast<double>((inst.rgba >> 16u) & 0xFFu);
-    const uint32_t base_a = (inst.rgba >> 24u) & 0xFFu;
 
     for (TopExp_Explorer exp(proto.shape, TopAbs_FACE); exp.More(); exp.Next()) {
       TopLoc_Location face_loc;
@@ -1137,9 +1360,7 @@ void writeShadedMeshCompanion(const ProjectionOptions& options,
       const Standard_Integer n_tri = tri->NbTriangles();
 
       for (Standard_Integer t = 1; t <= n_tri; ++t) {
-        if (stride > 1 && (seen_idx++ % stride) != 0) continue;
-        if (tris.size() >= kMaxTris) break;
-
+        if (tris.size() >= kCollectCap) break;
         Standard_Integer n1 = 0, n2 = 0, n3 = 0;
         tri->Triangle(t).Get(n1, n2, n3);
         const gp_Pnt lp0 = tri->Node(n1).Transformed(face_trsf);
@@ -1156,101 +1377,273 @@ void writeShadedMeshCompanion(const ProjectionOptions& options,
           if (wz_max < options.z_cut.z_min_mm || wz_min > options.z_cut.z_max_mm) continue;
         }
 
-        const Vec3 v0 = xform(vm, w0[0], w0[1], w0[2]);
-        const Vec3 v1 = xform(vm, w1[0], w1[1], w1[2]);
-        const Vec3 v2 = xform(vm, w2[0], w2[1], w2[2]);
-
-        double tx0 = v0[0], ty0 = v0[1];
-        double tx1 = v1[0], ty1 = v1[1];
-        double tx2 = v2[0], ty2 = v2[1];
-
-        if (options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6) {
-          const double cx = (tx0 + tx1 + tx2) / 3.0 - options.detail_clip.center_x_mm;
-          const double cy = (ty0 + ty1 + ty2) / 3.0 - options.detail_clip.center_y_mm;
-          const double r_pad = options.detail_clip.radius_mm * 1.1;
-          if (cx * cx + cy * cy > r_pad * r_pad) continue;
-        }
-
-        if (options.break_view.axis != BreakAxis::None &&
-            !options.break_view.intervals.empty()) {
-          auto shiftCoord = [&](double coord) -> double {
-            double shift = 0.0;
-            for (const auto& iv : options.break_view.intervals) {
-              const double lo = std::min(iv.start_mm, iv.end_mm);
-              const double hi = std::max(iv.start_mm, iv.end_mm);
-              const double span = hi - lo;
-              if (span > options.break_view.gap_mm && coord > hi) {
-                shift += (span - options.break_view.gap_mm);
-              }
+        if (use_section && !sec_planes.empty()) {
+          for (const auto& pl : sec_planes) {
+            std::vector<Vec3> poly{w0, w1, w2};
+            clipPoly3DHalfSpace(poly, pl.origin, pl.normal, 0.0, true);
+            if (sec_has_depth) {
+              clipPoly3DHalfSpace(poly, pl.origin, pl.normal, sec.depth_mm, false);
             }
-            return coord - shift;
-          };
-          if (options.break_view.axis == BreakAxis::X) {
-            tx0 = shiftCoord(tx0); tx1 = shiftCoord(tx1); tx2 = shiftCoord(tx2);
-          } else {
-            ty0 = shiftCoord(ty0); ty1 = shiftCoord(ty1); ty2 = shiftCoord(ty2);
+            if (is_multi_seg) {
+              clipPoly3DHalfSpace(poly, pl.origin, pl.tangent_u, 0.0, true);
+              clipPoly3DHalfSpace(poly, pl.origin, pl.tangent_u, pl.length, false);
+            }
+            if (poly.size() < 3) continue;
+            auto toSecView = [&](const Vec3& wp) -> Vec3 {
+              const Vec3 rel = sub3(wp, pl.origin);
+              const double u = (dot3(rel, pl.tangent_u) + pl.u_offset) * sec_x_sign;
+              const double v = dot3(rel, pl.up_v);
+              const double d = dot3(rel, pl.normal);
+              return {u, v, -d};  // Larger z = closer to cut plane (viewer)
+            };
+            const Vec3 p0 = toSecView(poly[0]);
+            for (size_t k = 1; k + 1 < poly.size(); ++k) {
+              emitProjectedTri(p0, toSecView(poly[k]), toSecView(poly[k + 1]),
+                               inst.rgba, inst.node_id, inst.layer_id);
+            }
           }
+        } else {
+          const Vec3 v0 = xform(vm, w0[0], w0[1], w0[2]);
+          const Vec3 v1 = xform(vm, w1[0], w1[1], w1[2]);
+          const Vec3 v2 = xform(vm, w2[0], w2[1], w2[2]);
+          emitProjectedTri(v0, v1, v2, inst.rgba, inst.node_id, inst.layer_id);
         }
-
-        // Skip degenerate slivers in view XY plane
-        const double area2 =
-            std::abs((tx1 - tx0) * (ty2 - ty0) - (tx2 - tx0) * (ty1 - ty0));
-        if (area2 < 1e-4) continue;
-
-        const Vec3 e1 = sub3(v1, v0);
-        const Vec3 e2 = sub3(v2, v0);
-        Vec3 n = cross3(e1, e2);
-        const double nlen = std::sqrt(dot3(n, n));
-        double diffuse = 0.8;
-        if (nlen > 1e-12) {
-          const double ndl = std::abs((n[0] * lx + n[1] * ly + n[2] * lz) / nlen);
-          diffuse = 0.42 + 0.58 * ndl;
-        }
-
-        const uint32_t r = static_cast<uint32_t>(std::clamp(std::lround(base_r * diffuse), 0L, 255L));
-        const uint32_t g = static_cast<uint32_t>(std::clamp(std::lround(base_g * diffuse), 0L, 255L));
-        const uint32_t b = static_cast<uint32_t>(std::clamp(std::lround(base_b * diffuse), 0L, 255L));
-        const uint32_t a = base_a > 0 ? base_a : 255u;
-        const uint32_t lit_rgba = r | (g << 8u) | (b << 16u) | (a << 24u);
-
-        min_x = std::min({min_x, tx0, tx1, tx2});
-        min_y = std::min({min_y, ty0, ty1, ty2});
-        max_x = std::max({max_x, tx0, tx1, tx2});
-        max_y = std::max({max_y, ty0, ty1, ty2});
-
-        tris.push_back({tx0, ty0, tx1, ty1, tx2, ty2,
-                        (v0[2] + v1[2] + v2[2]) / 3.0, lit_rgba,
-                        inst.node_id, inst.layer_id});
       }
-      if (tris.size() >= kMaxTris) break;
+      if (tris.size() >= kCollectCap) break;
     }
-    if (tris.size() >= kMaxTris) break;
+    if (tris.size() >= kCollectCap) break;
   }
 
+  // Area-prioritized budget: NEVER drop random triangles via stride; keep largest faces!
+  if (tris.size() > kMaxTris) {
+    std::nth_element(tris.begin(), tris.begin() + static_cast<ptrdiff_t>(kMaxTris), tris.end(),
+                     [](const RawShadeTri& a, const RawShadeTri& b) { return a.area2 > b.area2; });
+    tris.resize(kMaxTris);
+  }
+
+  out_tris = std::move(tris);
+}
+
+void classifyHiddenSegmentsWithZBuffer(
+    std::vector<SegmentWithZ>& segs_with_z,
+    const std::vector<RawShadeTri>& tris,
+    std::vector<format::Segment2DRecord>& out_segments) {
+  out_segments.clear();
+  if (segs_with_z.empty()) return;
+  if (tris.empty()) {
+    out_segments.reserve(segs_with_z.size());
+    for (const auto& s : segs_with_z) out_segments.push_back(s.seg);
+    return;
+  }
+
+  double min_x = std::numeric_limits<double>::infinity();
+  double min_y = std::numeric_limits<double>::infinity();
+  double max_x = -std::numeric_limits<double>::infinity();
+  double max_y = -std::numeric_limits<double>::infinity();
+  double min_z = std::numeric_limits<double>::infinity();
+  double max_z = -std::numeric_limits<double>::infinity();
+
+  for (const auto& t : tris) {
+    min_x = std::min({min_x, t.x0, t.x1, t.x2});
+    min_y = std::min({min_y, t.y0, t.y1, t.y2});
+    max_x = std::max({max_x, t.x0, t.x1, t.x2});
+    max_y = std::max({max_y, t.y0, t.y1, t.y2});
+    min_z = std::min({min_z, t.z0, t.z1, t.z2});
+    max_z = std::max({max_z, t.z0, t.z1, t.z2});
+  }
+  for (const auto& s : segs_with_z) {
+    min_x = std::min({min_x, s.seg.x0, s.seg.x1});
+    min_y = std::min({min_y, s.seg.y0, s.seg.y1});
+    max_x = std::max({max_x, s.seg.x0, s.seg.x1});
+    max_y = std::max({max_y, s.seg.y0, s.seg.y1});
+    min_z = std::min({min_z, s.z0, s.z1});
+    max_z = std::max({max_z, s.z0, s.z1});
+  }
+
+  const double raw_w = std::max(max_x - min_x, 1e-3);
+  const double raw_h = std::max(max_y - min_y, 1e-3);
+  const double pad_x = raw_w * 0.02;
+  const double pad_y = raw_h * 0.02;
+  min_x -= pad_x; max_x += pad_x;
+  min_y -= pad_y; max_y += pad_y;
+  const double span_x = max_x - min_x;
+  const double span_y = max_y - min_y;
+  const double z_span = std::max(max_z - min_z, 1.0);
+
+  constexpr int kRes = 1536;
+  const double scale = static_cast<double>(kRes - 1) / std::max(span_x, span_y);
+  const int W = std::clamp(static_cast<int>(std::ceil(span_x * scale)) + 1, 16, kRes);
+  const int H = std::clamp(static_cast<int>(std::ceil(span_y * scale)) + 1, 16, kRes);
+
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  std::vector<float> zbuf(static_cast<size_t>(W) * static_cast<size_t>(H), neg_inf);
+  std::vector<uint32_t> ebuf(static_cast<size_t>(W) * static_cast<size_t>(H), 0u);
+
+  for (const auto& t : tris) {
+    const double sx0 = (t.x0 - min_x) * scale;
+    const double sy0 = (t.y0 - min_y) * scale;
+    const double sx1 = (t.x1 - min_x) * scale;
+    const double sy1 = (t.y1 - min_y) * scale;
+    const double sx2 = (t.x2 - min_x) * scale;
+    const double sy2 = (t.y2 - min_y) * scale;
+
+    const double denom = (sy1 - sy2) * (sx0 - sx2) + (sx2 - sx1) * (sy0 - sy2);
+    if (std::abs(denom) < 1e-4) continue;
+    const double inv_d = 1.0 / denom;
+
+    const int ix0 = std::clamp(static_cast<int>(std::floor(std::min({sx0, sx1, sx2}))), 0, W - 1);
+    const int ix1 = std::clamp(static_cast<int>(std::ceil(std::max({sx0, sx1, sx2}))), 0, W - 1);
+    const int iy0 = std::clamp(static_cast<int>(std::floor(std::min({sy0, sy1, sy2}))), 0, H - 1);
+    const int iy1 = std::clamp(static_cast<int>(std::ceil(std::max({sy0, sy1, sy2}))), 0, H - 1);
+    if (static_cast<int64_t>(ix1 - ix0 + 1) * static_cast<int64_t>(iy1 - iy0 + 1) >
+        static_cast<int64_t>(kRes) * static_cast<int64_t>(kRes)) {
+      continue;
+    }
+
+    for (int py = iy0; py <= iy1; ++py) {
+      const double y = static_cast<double>(py) + 0.5;
+      const size_t row_off = static_cast<size_t>(py) * static_cast<size_t>(W);
+      for (int px = ix0; px <= ix1; ++px) {
+        const double x = static_cast<double>(px) + 0.5;
+        const double w0 = ((sy1 - sy2) * (x - sx2) + (sx2 - sx1) * (y - sy2)) * inv_d;
+        if (w0 < -1e-4) continue;
+        const double w1 = ((sy2 - sy0) * (x - sx2) + (sx0 - sx2) * (y - sy2)) * inv_d;
+        if (w1 < -1e-4) continue;
+        const double w2 = 1.0 - w0 - w1;
+        if (w2 < -1e-4) continue;
+
+        const float z = static_cast<float>(w0 * t.z0 + w1 * t.z1 + w2 * t.z2);
+        const size_t idx = row_off + static_cast<size_t>(px);
+        if (z > zbuf[idx]) {
+          zbuf[idx] = z;
+          ebuf[idx] = t.entity_id;
+        }
+      }
+    }
+  }
+
+  const double base_bias = std::max(1.0, z_span * 0.003);
+  out_segments.reserve(segs_with_z.size() + segs_with_z.size() / 4);
+
+  auto isSampleHidden = [&](double wx, double wy, double wz, uint32_t entity_id) -> bool {
+    const int cx = std::clamp(static_cast<int>(std::floor((wx - min_x) * scale)), 0, W - 1);
+    const int cy = std::clamp(static_cast<int>(std::floor((wy - min_y) * scale)), 0, H - 1);
+    // If ANY pixel in the 3x3 neighborhood shows this edge unoccluded, keep sample visible (prevents edge acne)
+    for (int dy = -1; dy <= 1; ++dy) {
+      const int py = cy + dy;
+      if (py < 0 || py >= H) continue;
+      const size_t row_off = static_cast<size_t>(py) * static_cast<size_t>(W);
+      for (int dx = -1; dx <= 1; ++dx) {
+        const int px = cx + dx;
+        if (px < 0 || px >= W) continue;
+        const size_t idx = row_off + static_cast<size_t>(px);
+        const float dz = zbuf[idx];
+        if (dz == neg_inf) return false;
+        const double bias = (ebuf[idx] == entity_id) ? (base_bias * 2.5) : base_bias;
+        if (wz + bias >= static_cast<double>(dz)) return false;
+      }
+    }
+    return true;
+  };
+
+  for (const auto& swz : segs_with_z) {
+    const auto& s = swz.seg;
+    if ((s.style_flags & format::kStyleFlagSectionCut) != 0) {
+      out_segments.push_back(s);
+      continue;
+    }
+    const double len_px = std::hypot((s.x1 - s.x0) * scale, (s.y1 - s.y0) * scale);
+    const int samples = std::clamp(static_cast<int>(std::ceil(len_px / 6.0)), 3, 12);
+
+    bool run_hidden = isSampleHidden(
+        s.x0 + 0.5 / static_cast<double>(samples) * (s.x1 - s.x0),
+        s.y0 + 0.5 / static_cast<double>(samples) * (s.y1 - s.y0),
+        swz.z0 + 0.5 / static_cast<double>(samples) * (swz.z1 - swz.z0),
+        s.entity_id);
+    int run_start = 0;
+
+    for (int i = 1; i < samples; ++i) {
+      const double tm = (static_cast<double>(i) + 0.5) / static_cast<double>(samples);
+      const bool h = isSampleHidden(
+          s.x0 + tm * (s.x1 - s.x0),
+          s.y0 + tm * (s.y1 - s.y0),
+          swz.z0 + tm * (swz.z1 - swz.z0),
+          s.entity_id);
+      if (h != run_hidden) {
+        const double t0 = static_cast<double>(run_start) / static_cast<double>(samples);
+        const double t1 = static_cast<double>(i) / static_cast<double>(samples);
+        format::Segment2DRecord piece = s;
+        piece.x0 = s.x0 + t0 * (s.x1 - s.x0);
+        piece.y0 = s.y0 + t0 * (s.y1 - s.y0);
+        piece.x1 = s.x0 + t1 * (s.x1 - s.x0);
+        piece.y1 = s.y0 + t1 * (s.y1 - s.y0);
+        if (run_hidden) piece.style_flags |= format::kStyleFlagHidden;
+        else piece.style_flags &= ~format::kStyleFlagHidden;
+        out_segments.push_back(piece);
+        run_start = i;
+        run_hidden = h;
+      }
+    }
+
+    const double t0 = static_cast<double>(run_start) / static_cast<double>(samples);
+    format::Segment2DRecord piece = s;
+    piece.x0 = s.x0 + t0 * (s.x1 - s.x0);
+    piece.y0 = s.y0 + t0 * (s.y1 - s.y0);
+    piece.x1 = s.x1;
+    piece.y1 = s.y1;
+    if (run_hidden) piece.style_flags |= format::kStyleFlagHidden;
+    else piece.style_flags &= ~format::kStyleFlagHidden;
+    out_segments.push_back(piece);
+  }
+}
+
+void writeShadedMeshFromTriangles(uint32_t view_id,
+                                  std::vector<RawShadeTri>& tris,
+                                  const std::filesystem::path& output_ed2d_path) {
   if (tris.empty()) return;
 
-  // Painter's order: farthest (smallest view Z) first -> nearest last
+  double min_x = std::numeric_limits<double>::infinity();
+  double min_y = std::numeric_limits<double>::infinity();
+  double max_x = -std::numeric_limits<double>::infinity();
+  double max_y = -std::numeric_limits<double>::infinity();
+  double min_z = std::numeric_limits<double>::infinity();
+  double max_z = -std::numeric_limits<double>::infinity();
+  for (const auto& t : tris) {
+    min_x = std::min({min_x, t.x0, t.x1, t.x2});
+    min_y = std::min({min_y, t.y0, t.y1, t.y2});
+    max_x = std::max({max_x, t.x0, t.x1, t.x2});
+    max_y = std::max({max_y, t.y0, t.y1, t.y2});
+    min_z = std::min({min_z, t.z0, t.z1, t.z2});
+    max_z = std::max({max_z, t.z0, t.z1, t.z2});
+  }
+
+  // Painter's order: farthest (smallest view Z) first -> nearest last (for clean translucent blending)
   std::sort(tris.begin(), tris.end(),
-            [](const RawTri& a, const RawTri& b) { return a.z_avg < b.z_avg; });
+            [](const RawShadeTri& a, const RawShadeTri& b) { return a.z_avg < b.z_avg; });
 
   const double ox = 0.5 * (min_x + max_x);
   const double oy = 0.5 * (min_y + max_y);
+  const double z_span = std::max(max_z - min_z, 1e-6);
+  auto normZ = [&](double z) -> float {
+    // 0.0 = nearest (max_z), 1.0 = farthest (min_z)
+    return static_cast<float>(std::clamp((max_z - z) / z_span, 0.0, 1.0));
+  };
 
   ShadeHeader hdr{};
   std::memcpy(hdr.magic, "EDSH", 4);
-  hdr.version = 1;
-  hdr.view_id = options.view_id;
+  hdr.version = 2;
+  hdr.view_id = view_id;
   hdr.triangle_count = static_cast<uint32_t>(tris.size());
   hdr.origin_x_mm = ox;
   hdr.origin_y_mm = oy;
 
-  std::vector<ShadeTriRecord> packed;
+  std::vector<ShadeTriRecordV2> packed;
   packed.reserve(tris.size());
   for (const auto& t : tris) {
     packed.push_back({
-        static_cast<float>(t.x0 - ox), static_cast<float>(t.y0 - oy),
-        static_cast<float>(t.x1 - ox), static_cast<float>(t.y1 - oy),
-        static_cast<float>(t.x2 - ox), static_cast<float>(t.y2 - oy),
+        static_cast<float>(t.x0 - ox), static_cast<float>(t.y0 - oy), normZ(t.z0),
+        static_cast<float>(t.x1 - ox), static_cast<float>(t.y1 - oy), normZ(t.z1),
+        static_cast<float>(t.x2 - ox), static_cast<float>(t.y2 - oy), normZ(t.z2),
         t.rgba, t.entity_id, t.layer_id,
     });
   }
@@ -1262,12 +1655,22 @@ void writeShadedMeshCompanion(const ProjectionOptions& options,
     if (!ofs.is_open()) return;
     ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
     ofs.write(reinterpret_cast<const char*>(packed.data()),
-              static_cast<std::streamsize>(packed.size() * sizeof(ShadeTriRecord)));
+              static_cast<std::streamsize>(packed.size() * sizeof(ShadeTriRecordV2)));
     ofs.flush();
     if (!ofs.good()) return;
   }
   std::error_code ec;
   std::filesystem::rename(tmp_path, shade_path, ec);
+}
+
+void writeShadedMeshCompanion(const ProjectionOptions& options,
+                              const std::unordered_set<uint32_t>& hidden_set,
+                              const std::filesystem::path& output_ed2d_path,
+                              const std::atomic<bool>& cancel_flag) {
+  std::vector<RawShadeTri> tris;
+  buildShadedTriangles(options, hidden_set, cancel_flag, tris);
+  if (cancel_flag.load(std::memory_order_relaxed) || tris.empty()) return;
+  writeShadedMeshFromTriangles(options.view_id, tris, output_ed2d_path);
 }
 
 }  // namespace drawtool::detail

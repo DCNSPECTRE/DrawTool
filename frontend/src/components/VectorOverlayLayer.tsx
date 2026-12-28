@@ -28,11 +28,13 @@ import {
   computeSheetLayout,
   computeSheetViewportTransform,
   computeViewSheetRects,
+  getSheetZoneRef,
   type SheetRectMm,
   type SheetViewportTransformResult,
 } from "@/engine/sheetLayout";
+import { computeWrappedCustomTableLayout } from "@/engine/tableClipboard";
 import { computeAlignedViewPosition } from "@/engine/viewAlignment";
-import { formatScaleRatio, VIEW_DISPLAY_STYLES } from "@/engine/viewPresets";
+import { formatScaleRatio } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import type { DrawingView, LinetypeId, Point2DMm } from "@/types/cad";
@@ -44,6 +46,8 @@ export interface VectorOverlayLayerProps {
   previewAnnotations: ToolPreviewAnnotation[];
   modelBbox2d?: [number, number, number, number];
   onDoubleClickTitleBlock?: () => void;
+  onEditView?: (viewId: number) => void;
+  onEditTable?: (tableId: string) => void;
 }
 
 type DragTarget =
@@ -132,11 +136,6 @@ function buildSplineSvgPath(
   return d;
 }
 
-function getStyleShortLabel(style?: DrawingView["displayStyle"]): string {
-  if (!style || style === "wireframe_color") return "";
-  return VIEW_DISPLAY_STYLES.find((s) => s.id === style)?.shortLabel ?? "";
-}
-
 function clampViewDeltaForLock(
   view: DrawingView | undefined,
   dx: number,
@@ -189,6 +188,8 @@ export function VectorOverlayLayer({
   previewAnnotations,
   modelBbox2d,
   onDoubleClickTitleBlock,
+  onEditView,
+  onEditTable,
 }: VectorOverlayLayerProps) {
   const doc = useDocumentStore((s) => s.doc);
   const setActiveView = useDocumentStore((s) => s.setActiveView);
@@ -221,6 +222,7 @@ export function VectorOverlayLayer({
   const activeTool = useViewportStore((s) => s.activeTool);
   const selection = useViewportStore((s) => s.selection);
   const setSelection = useViewportStore((s) => s.setSelection);
+  const hoveredViewId = useViewportStore((s) => s.hoveredViewId);
 
   const [geoRev, setGeoRev] = useState(0);
   useEffect(() => geometryStore.subscribe(() => setGeoRev((r) => r + 1)), []);
@@ -910,7 +912,12 @@ export function VectorOverlayLayer({
     </g>
   );
 
-  const renderViewContent = (view: DrawingView | undefined) => {
+  const renderViewContent = (
+    view: DrawingView | undefined,
+    layerMode: "both" | "clipped" | "unclipped" = "both"
+  ) => {
+    const showClipped = layerMode !== "unclipped";
+    const showUnclipped = layerMode !== "clipped";
     const vid = view?.id;
     const isPrimary = !view || view.id === activeView?.id;
     const { mx, my, mPx, mPts, scale } = getCoordHelpers(vid);
@@ -921,7 +928,7 @@ export function VectorOverlayLayer({
       entityViewId === undefined ? isPrimary : entityViewId === vid;
 
     const cutLoopHatches =
-      view?.cutLoops && view.cutLoops.length > 0
+      showClipped && view?.cutLoops && view.cutLoops.length > 0
         ? view.cutLoops.map((loop) => {
             const pat =
               view.zCut.cutFillHatchPattern === "CROSS" ? "ANSI32" : view.zCut.cutFillHatchPattern;
@@ -939,8 +946,8 @@ export function VectorOverlayLayer({
 
     return (
       <>
-        {/* Section Cut-Fill Loops */}
-        {cutLoopHatches.map((cl, i) => (
+        {/* Clipped: Section Cut-Fill Loops */}
+        {showClipped && cutLoopHatches.map((cl, i) => (
           <g key={`cut-${vid}-${i}`} pointerEvents="none">
             <polygon
               points={mPts(cl.boundary)}
@@ -963,7 +970,7 @@ export function VectorOverlayLayer({
         ))}
 
         {/* User 2D Hatch Regions */}
-        {doc.hatches
+        {showClipped && doc.hatches
           .filter((h) => belongsHere(h.viewId))
           .map((h) => {
             const layer = doc.layers[h.layerId];
@@ -1003,7 +1010,7 @@ export function VectorOverlayLayer({
           })}
 
         {/* 2D Sketch Entities */}
-        {doc.sketchEntities
+        {showClipped && doc.sketchEntities
           .filter((sk) => belongsHere(sk.viewId))
           .map((sk) => {
             const layer = doc.layers[sk.layerId];
@@ -1126,7 +1133,7 @@ export function VectorOverlayLayer({
           })}
 
         {/* Center Marks & Centerlines */}
-        {(doc.centerMarks ?? [])
+        {showUnclipped && (doc.centerMarks ?? [])
           .filter((cm) => belongsHere(cm.viewId))
           .map((cm) => {
             const d = getModelDragDelta("center_mark", cm.id, scale);
@@ -1147,7 +1154,7 @@ export function VectorOverlayLayer({
               }
             );
           })}
-        {(doc.centerlines ?? [])
+        {showUnclipped && (doc.centerlines ?? [])
           .filter((cl) => belongsHere(cl.viewId))
           .map((cl) => {
             const isSel = selection?.kind === "centerline" && selection.id === cl.id;
@@ -1168,8 +1175,8 @@ export function VectorOverlayLayer({
             );
           })}
 
-        {/* Dimensions (formatted in active displayUnits, text drag supported) */}
-        {doc.dimensions
+        {/* Dimensions (crisp black ink with white text halo on sheet) */}
+        {showUnclipped && doc.dimensions
           .filter((dim) => belongsHere(dim.viewId))
           .map((dim) => {
             const layer = doc.layers[dim.layerId];
@@ -1188,7 +1195,7 @@ export function VectorOverlayLayer({
             const prim = buildDimensionGeometry(effectiveDim, view);
             const label = formatDimensionLabel(effectiveDim, displayUnits);
             const isSel = selection?.kind === "dimension" && selection.id === dim.id;
-            const color = isSel ? accentStroke : isSheet ? "#0369a1" : "#38bdf8";
+            const color = isSel ? accentStroke : isSheet ? "#0f172a" : "#38bdf8";
             return (
               <g
                 key={dim.id}
@@ -1212,7 +1219,7 @@ export function VectorOverlayLayer({
                     x2={mx(l.p1.x)}
                     y2={my(l.p1.y)}
                     stroke={color}
-                    strokeWidth={isSel ? 1.8 : 1.1}
+                    strokeWidth={isSel ? 1.8 : 1.05}
                     strokeDasharray={l.dashed ? "5,3" : undefined}
                   />
                 ))}
@@ -1231,7 +1238,7 @@ export function VectorOverlayLayer({
                       d={`M ${sx} ${sy} A ${rPx} ${rPx} 0 ${Math.abs(delta) > 180 ? 1 : 0} ${delta >= 0 ? 0 : 1} ${ex} ${ey}`}
                       fill="none"
                       stroke={color}
-                      strokeWidth={isSel ? 1.8 : 1.1}
+                      strokeWidth={isSel ? 1.8 : 1.05}
                     />
                   );
                 })}
@@ -1242,7 +1249,12 @@ export function VectorOverlayLayer({
                   x={mx(prim.text.x)}
                   y={my(prim.text.y)}
                   fill={color}
-                  fontSize={Math.max(9, Math.min(18, prim.text.heightMm * mPx))}
+                  stroke={isSheet ? "#ffffff" : undefined}
+                  strokeWidth={isSheet ? 3 : undefined}
+                  paintOrder={isSheet ? "stroke" : undefined}
+                  strokeLinejoin="round"
+                  fontSize={Math.max(8.5, Math.min(18, prim.text.heightMm * mPx))}
+                  fontWeight={isSheet ? 600 : 500}
                   textAnchor={
                     prim.text.align === "center"
                       ? "middle"
@@ -1250,7 +1262,7 @@ export function VectorOverlayLayer({
                       ? "end"
                       : "start"
                   }
-                  fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                  fontFamily="Inter, ui-monospace, SFMono-Regular, Menlo, sans-serif"
                   transform={
                     Math.abs(prim.text.rotationDeg) > 0.1
                       ? `rotate(${-prim.text.rotationDeg} ${mx(prim.text.x)} ${my(prim.text.y)})`
@@ -1263,8 +1275,8 @@ export function VectorOverlayLayer({
             );
           })}
 
-        {/* Balloons (draggable with magnetic snap preview) */}
-        {doc.balloons
+        {/* Balloons (sheet-mm scaled, filled arrowheads, double-click edits custom label) */}
+        {showUnclipped && doc.balloons
           .filter((b) => belongsHere(b.viewId))
           .map((b) => {
             const d = getModelDragDelta("balloon", b.id, scale);
@@ -1280,9 +1292,23 @@ export function VectorOverlayLayer({
             }
             const isSel = selection?.kind === "balloon" && selection.id === b.id;
             const color = isSel ? accentStroke : isSheet ? "#0f172a" : "#facc15";
+            const lx = mx(b.leaderTargetMm.x);
+            const ly = my(b.leaderTargetMm.y);
             const bx = mx(cxMm);
             const by = my(cyMm);
-            const r = 11;
+            const r = isSheet ? Math.max(8, Math.min(22, 4.2 * pxPerMm)) : 11;
+            const dx = bx - lx;
+            const dy = by - ly;
+            const dist = Math.hypot(dx, dy);
+            const ux = dist > 1e-3 ? dx / dist : 1;
+            const uy = dist > 1e-3 ? dy / dist : 0;
+            const ex = dist > r ? bx - ux * r : bx;
+            const ey = dist > r ? by - uy * r : by;
+            const ah = Math.max(6, Math.min(11, r * 0.72));
+            const aw = ah * 0.36;
+            const nx = -uy;
+            const ny = ux;
+            const displayLabel = b.customLabel ?? String(b.itemNumber);
             return (
               <g
                 key={b.id}
@@ -1297,22 +1323,34 @@ export function VectorOverlayLayer({
                     basePos: b.bubbleCenterMm,
                   });
                 }}
+                onDoubleClick={(e) => {
+                  if (!canSelectSvg) return;
+                  e.stopPropagation();
+                  const next = window.prompt("Balloon label:", displayLabel);
+                  if (next !== null && next.trim() !== "") {
+                    const clean = next.trim();
+                    updateBalloon(b.id, {
+                      customLabel: clean,
+                      ...(/^\d+$/.test(clean) ? { itemNumber: Number.parseInt(clean, 10) } : {}),
+                    });
+                  }
+                }}
               >
-                <line
-                  x1={mx(b.leaderTargetMm.x)}
-                  y1={my(b.leaderTargetMm.y)}
-                  x2={bx}
-                  y2={by}
-                  stroke={color}
-                  strokeWidth={1.3}
-                />
-                <circle cx={mx(b.leaderTargetMm.x)} cy={my(b.leaderTargetMm.y)} r={3} fill={color} />
+                <line x1={lx} y1={ly} x2={ex} y2={ey} stroke={color} strokeWidth={isSel ? 1.8 : 1.2} />
+                {b.leaderStyle === "dot" ? (
+                  <circle cx={lx} cy={ly} r={Math.max(2.5, r * 0.22)} fill={color} />
+                ) : b.leaderStyle !== "none" && dist > 1 ? (
+                  <polygon
+                    points={`${lx.toFixed(1)},${ly.toFixed(1)} ${(lx + ux * ah + nx * aw).toFixed(1)},${(ly + uy * ah + ny * aw).toFixed(1)} ${(lx + ux * ah - nx * aw).toFixed(1)},${(ly + uy * ah - ny * aw).toFixed(1)}`}
+                    fill={color}
+                  />
+                ) : null}
                 {b.shape === "triangle" ? (
                   <polygon
                     points={`${bx},${by - r * 1.2} ${bx - r * 1.1},${by + r * 0.85} ${bx + r * 1.1},${by + r * 0.85}`}
                     fill={isSheet ? "#ffffff" : "#0f172a"}
                     stroke={color}
-                    strokeWidth={1.6}
+                    strokeWidth={1.5}
                   />
                 ) : b.shape === "hexagon" ? (
                   <polygon
@@ -1322,7 +1360,7 @@ export function VectorOverlayLayer({
                     }).join(" ")}
                     fill={isSheet ? "#ffffff" : "#0f172a"}
                     stroke={color}
-                    strokeWidth={1.6}
+                    strokeWidth={1.5}
                   />
                 ) : (
                   <circle
@@ -1331,33 +1369,33 @@ export function VectorOverlayLayer({
                     r={r}
                     fill={isSheet ? "#ffffff" : "#0f172a"}
                     stroke={color}
-                    strokeWidth={1.6}
+                    strokeWidth={1.5}
                   />
                 )}
                 {b.shape === "split_circle" && (
-                  <line x1={bx - r} y1={by} x2={bx + r} y2={by} stroke={color} strokeWidth={1.1} />
+                  <line x1={bx - r} y1={by} x2={bx + r} y2={by} stroke={color} strokeWidth={1.0} />
                 )}
                 <text
                   x={bx}
-                  y={b.shape === "split_circle" ? by - 4 : by}
+                  y={b.shape === "split_circle" ? by - r * 0.35 : by}
                   fill={color}
-                  fontSize={9.5}
+                  fontSize={Math.max(8, Math.min(13, r * 0.88))}
                   fontWeight={700}
                   textAnchor="middle"
                   dominantBaseline="central"
-                  fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                  fontFamily="Inter, ui-monospace, SFMono-Regular, sans-serif"
                 >
-                  {b.customLabel ?? b.itemNumber}
+                  {displayLabel}
                 </text>
                 {b.shape === "split_circle" && (
                   <text
                     x={bx}
-                    y={by + 5}
+                    y={by + r * 0.42}
                     fill={color}
-                    fontSize={8}
+                    fontSize={Math.max(7, r * 0.65)}
                     textAnchor="middle"
                     dominantBaseline="central"
-                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    fontFamily="Inter, ui-monospace, SFMono-Regular, sans-serif"
                   >
                     {b.quantity ?? 1}
                   </text>
@@ -1366,11 +1404,28 @@ export function VectorOverlayLayer({
             );
           })}
 
-        {/* Derived View Callouts on Parent View */}
-        {vid !== undefined &&
+        {/* Derived View Callouts on Parent View (black technical ink + zone refs on sheet) */}
+        {showUnclipped && vid !== undefined &&
           doc.views
-            .filter((v) => v.parentViewId === vid)
+            .filter((v) => v.parentViewId === vid && !v.suppressed)
             .map((cv) => {
+              const calloutCol = isSheet ? "#0f172a" : "#f97316";
+              const detailCol = isSheet ? "#0f172a" : "#a855f7";
+              let childZone = "";
+              if (isSheet && sheetLayout && activeSheet && cv.showZoneRef !== false) {
+                const cRect = previewRects.get(cv.id);
+                if (cRect) {
+                  const tb = activeSheet.titleBlock;
+                  childZone = getSheetZoneRef(
+                    sheetLayout,
+                    { x: cRect.x + cRect.width * 0.5, y: cRect.y + cRect.height * 0.5 },
+                    tb.zoneColumns,
+                    tb.zoneRows,
+                    tb.reverseZoneColumns,
+                    tb.bottomToTopZoneRows
+                  );
+                }
+              }
               if (cv.cuttingPlanePolyline && cv.cuttingPlanePolyline.length >= 2) {
                 const g = buildSectionCalloutGeometry(
                   cv.cuttingPlanePolyline,
@@ -1386,25 +1441,29 @@ export function VectorOverlayLayer({
                         y1={my(l.p0.y)}
                         x2={mx(l.p1.x)}
                         y2={my(l.p1.y)}
-                        stroke="#f97316"
-                        strokeWidth={l.thick ? 3 : 1.4}
+                        stroke={calloutCol}
+                        strokeWidth={l.thick ? 3 : 1.25}
                         strokeDasharray={l.dashed ? "10,5,3,5" : undefined}
                       />
                     ))}
                     {g.arrows.map((pg, i) => (
-                      <polygon key={i} points={mPts(pg)} fill="#f97316" />
+                      <polygon key={i} points={mPts(pg)} fill={calloutCol} />
                     ))}
                     {g.labels.map((lb, i) => (
                       <text
                         key={i}
                         x={mx(lb.x)}
                         y={my(lb.y)}
-                        fill="#f97316"
-                        fontSize={12}
+                        fill={calloutCol}
+                        stroke={isSheet ? "#ffffff" : undefined}
+                        strokeWidth={isSheet ? 2.5 : undefined}
+                        paintOrder={isSheet ? "stroke" : undefined}
+                        fontSize={11}
                         fontWeight={700}
                         textAnchor="middle"
+                        fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
                       >
-                        {lb.text}
+                        {childZone ? `${lb.text} / ${childZone}` : lb.text}
                       </text>
                     ))}
                   </g>
@@ -1416,6 +1475,9 @@ export function VectorOverlayLayer({
                   cv.detailRadiusMm,
                   cv.label ?? "B"
                 );
+                const detLabel = isSheet
+                  ? (childZone ? `${cv.label ?? "B"} / ${childZone}` : (cv.label ?? "B"))
+                  : d.label.text;
                 return (
                   <g key={`det-call-${cv.id}`} pointerEvents="none">
                     <circle
@@ -1423,26 +1485,30 @@ export function VectorOverlayLayer({
                       cy={my(d.center.y)}
                       r={Math.max(4, d.radiusMm * mPx)}
                       fill="none"
-                      stroke="#a855f7"
-                      strokeWidth={1.6}
-                      strokeDasharray="6,4"
+                      stroke={detailCol}
+                      strokeWidth={1.4}
+                      strokeDasharray={isSheet ? "5,3" : "6,4"}
                     />
                     <line
                       x1={mx(d.leaderLine.p0.x)}
                       y1={my(d.leaderLine.p0.y)}
                       x2={mx(d.leaderLine.p1.x)}
                       y2={my(d.leaderLine.p1.y)}
-                      stroke="#a855f7"
-                      strokeWidth={1.3}
+                      stroke={detailCol}
+                      strokeWidth={1.2}
                     />
                     <text
                       x={mx(d.label.x)}
                       y={my(d.label.y)}
-                      fill="#a855f7"
-                      fontSize={11}
+                      fill={detailCol}
+                      stroke={isSheet ? "#ffffff" : undefined}
+                      strokeWidth={isSheet ? 2.5 : undefined}
+                      paintOrder={isSheet ? "stroke" : undefined}
+                      fontSize={10.5}
                       fontWeight={700}
+                      fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
                     >
-                      {d.label.text}
+                      {detLabel}
                     </text>
                   </g>
                 );
@@ -1450,8 +1516,8 @@ export function VectorOverlayLayer({
               return null;
             })}
 
-        {/* Break View zigzag lines */}
-        {view?.breakAxis && view.breakIntervals && view.breakIntervals.length > 0 && bbox && (
+        {/* Clipped: Break View zigzag lines */}
+        {showClipped && view?.breakAxis && view.breakIntervals && view.breakIntervals.length > 0 && bbox && (
           <g pointerEvents="none">
             {buildBreakLinesGeometry(
               bbox,
@@ -1470,8 +1536,8 @@ export function VectorOverlayLayer({
           </g>
         )}
 
-        {/* GD&T, Datum Tags, Surface Finish & Weld Symbols */}
-        {(doc.gdtFrames ?? [])
+        {/* Unclipped: GD&T, Datum Tags, Surface Finish & Weld Symbols */}
+        {showUnclipped && (doc.gdtFrames ?? [])
           .filter((f) => belongsHere(f.viewId))
           .map((frame) => {
             const d = getModelDragDelta("gdt", frame.id, scale);
@@ -1495,7 +1561,7 @@ export function VectorOverlayLayer({
               }
             );
           })}
-        {(doc.datumTags ?? [])
+        {showUnclipped && (doc.datumTags ?? [])
           .filter((t) => belongsHere(t.viewId))
           .map((tag) => {
             const d = getModelDragDelta("datum", tag.id, scale);
@@ -1519,7 +1585,7 @@ export function VectorOverlayLayer({
               }
             );
           })}
-        {(doc.surfaceFinishes ?? [])
+        {showUnclipped && (doc.surfaceFinishes ?? [])
           .filter((sf) => belongsHere(sf.viewId))
           .map((sf) => {
             const d = getModelDragDelta("surface_finish", sf.id, scale);
@@ -1548,7 +1614,7 @@ export function VectorOverlayLayer({
               }
             );
           })}
-        {(doc.weldSymbols ?? [])
+        {showUnclipped && (doc.weldSymbols ?? [])
           .filter((ws) => belongsHere(ws.viewId))
           .map((ws) => {
             const d = getModelDragDelta("weld", ws.id, scale);
@@ -1573,9 +1639,12 @@ export function VectorOverlayLayer({
             );
           })}
 
-        {/* Active Tool Live Preview Annotations */}
-        {isPrimary &&
-          previewAnnotations.map((pa, i) => {
+        {/* Active Tool Live Preview Annotations (Model Space) */}
+        {showUnclipped &&
+          isPrimary &&
+          previewAnnotations
+            .filter((pa) => pa.space !== "sheet")
+            .map((pa, i) => {
             const stroke = rgbaToCss(pa.rgba);
             if (pa.kind === "circle") {
               return (
@@ -1658,6 +1727,17 @@ export function VectorOverlayLayer({
           {sheetViews.map((sv) => {
             const vr = previewRects.get(sv.id) ?? sheetLayout?.viewportRect;
             if (!vr) return null;
+            const isCircularDetail = sv.kind === "detail" && sv.detailBoundaryStyle !== "rectangle";
+            if (isCircularDetail) {
+              const cx = vr.x + vr.width * 0.5;
+              const cy = vr.y + vr.height * 0.5;
+              const rad = Math.min(vr.width, vr.height) * 0.5;
+              return (
+                <clipPath key={`clip-${sv.id}`} id={`vp-clip-${sv.id}`}>
+                  <circle cx={toSx(cx)} cy={toSy(cy)} r={Math.max(1, rad * pxPerMm)} />
+                </clipPath>
+              );
+            }
             return (
               <clipPath key={`clip-${sv.id}`} id={`vp-clip-${sv.id}`}>
                 <rect
@@ -1846,15 +1926,18 @@ export function VectorOverlayLayer({
         </g>
       )}
 
-      {/* Per-View Clipped Model-Space Content */}
+      {/* Per-View Clipped Geometry + Unclipped Annotations (annotations stay crisp outside view frames) */}
       {isSheet ? (
         sheetViews.map((sv) => (
-          <g key={`vp-content-${sv.id}`} clipPath={`url(#vp-clip-${sv.id})`}>
-            {renderViewContent(sv)}
+          <g key={`vp-layer-${sv.id}`}>
+            <g clipPath={`url(#vp-clip-${sv.id})`}>
+              {renderViewContent(sv, "clipped")}
+            </g>
+            <g>{renderViewContent(sv, "unclipped")}</g>
           </g>
         ))
       ) : (
-        <g>{renderViewContent(activeView)}</g>
+        <g>{renderViewContent(activeView, "both")}</g>
       )}
 
       {/* Dashed Alignment Guide Lines While Dragging Views */}
@@ -1873,21 +1956,126 @@ export function VectorOverlayLayer({
           />
         ))}
 
-      {/* Sheet-Mode Interactive View Frames, Drag Bars, Alignment Lock Pills & Resize Handles */}
+      {/* Sheet-Space Tool Preview Annotations (Section / Detail / Projected placement ghosts) */}
+      {previewAnnotations
+        .filter((pa) => pa.space === "sheet")
+        .map((pa, i) => {
+          const stroke = rgbaToCss(pa.rgba);
+          if (pa.kind === "circle") {
+            return (
+              <circle
+                key={`spa-${i}`}
+                cx={toSx(pa.center.x)}
+                cy={toSy(pa.center.y)}
+                r={Math.max(2, pa.radiusMm * pxPerMm)}
+                fill="rgba(15,23,42,0.06)"
+                stroke={stroke}
+                strokeWidth={1.5}
+                strokeDasharray={pa.dashed ? "6,4" : undefined}
+                pointerEvents="none"
+              />
+            );
+          }
+          if (pa.kind === "polyline") {
+            const Tag = pa.closed ? "polygon" : "polyline";
+            return (
+              <Tag
+                key={`spa-${i}`}
+                points={pa.points.map((p) => `${toSx(p.x).toFixed(1)},${toSy(p.y).toFixed(1)}`).join(" ")}
+                fill={pa.fillRgba ? rgbaToCss(pa.fillRgba) : "none"}
+                stroke={stroke}
+                strokeWidth={1.5}
+                strokeDasharray={pa.dashed ? "6,4" : undefined}
+                pointerEvents="none"
+              />
+            );
+          }
+          if (pa.kind === "text") {
+            return (
+              <text
+                key={`spa-${i}`}
+                x={toSx(pa.positionMm.x)}
+                y={toSy(pa.positionMm.y)}
+                fill={stroke}
+                fontSize={Math.max(9, (pa.fontSizeMm ?? 3.5) * pxPerMm)}
+                fontWeight={700}
+                textAnchor="middle"
+                dominantBaseline="central"
+                fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                pointerEvents="none"
+              >
+                {pa.text}
+              </text>
+            );
+          }
+          return null;
+        })}
+
+      {/* Sheet-Mode Circular Detail Borders, Hover-Only View Frames, 2-Line Captions & Handles */}
       {isSheet &&
         sheetLayout &&
         sheetViews.map((sv) => {
           const vr = previewRects.get(sv.id) ?? sheetLayout.viewportRect;
           const isAct = sv.id === activeView?.id;
           const isSel = selection?.kind === "view" && selection.id === sv.id;
-          const showBorder = sv.showBorder !== false || isAct || isSel;
+          const isHov = sv.id === hoveredViewId;
+          const isCircularDetail = sv.kind === "detail" && sv.detailBoundaryStyle !== "rectangle";
+          const showChrome = isHov || isAct || isSel;
+          const showBorder = sv.showBorder === true || showChrome;
           const showLabel = sv.showLabel !== false;
-          const styleShort = getStyleShortLabel(sv.displayStyle);
           const sx = toSx(vr.x);
           const syTop = toSy(vr.y + vr.height);
           const wPx = vr.width * pxPerMm;
           const hPx = vr.height * pxPerMm;
+          const cxSheet = vr.x + vr.width * 0.5;
+          const cySheet = vr.y + vr.height * 0.5;
+          const rSheet = Math.min(vr.width, vr.height) * 0.5;
           const isDraggingThis = dragState?.target.kind === "view" && dragState.target.viewId === sv.id;
+
+          const captionLine1 =
+            sv.kind === "detail"
+              ? `DETAIL ${sv.label ?? ""}`.trim()
+              : sv.kind.startsWith("section")
+              ? `SECTION ${sv.label ?? "A"}-${sv.label ?? "A"}`
+              : (sv.name || sv.label || "VIEW").toUpperCase();
+          let zoneSuffix = "";
+          if (sv.showZoneRef !== false && sv.parentViewId !== undefined && activeSheet) {
+            const pRect = previewRects.get(sv.parentViewId);
+            if (pRect) {
+              const tb = activeSheet.titleBlock;
+              const pView = doc.views.find((v) => v.id === sv.parentViewId);
+              const pSnap = pView ? geometryStore.getViewSnapshot(pView.id) : undefined;
+              let refPt = { x: pRect.x + pRect.width * 0.5, y: pRect.y + pRect.height * 0.5 };
+              if (pView && pSnap) {
+                const pVt = computeSheetViewportTransform(sheetLayout, pView, pSnap.bbox2d, pRect);
+                if (sv.kind === "detail" && sv.detailCenterMm) {
+                  refPt = {
+                    x: pVt.originMm.x + sv.detailCenterMm.x * pVt.scale,
+                    y: pVt.originMm.y + sv.detailCenterMm.y * pVt.scale,
+                  };
+                } else if (sv.cuttingPlanePolyline && sv.cuttingPlanePolyline.length >= 2) {
+                  const p0 = sv.cuttingPlanePolyline[0];
+                  const p1 = sv.cuttingPlanePolyline[sv.cuttingPlanePolyline.length - 1];
+                  refPt = {
+                    x: pVt.originMm.x + 0.5 * (p0.x + p1.x) * pVt.scale,
+                    y: pVt.originMm.y + 0.5 * (p0.y + p1.y) * pVt.scale,
+                  };
+                }
+              }
+              const zr = getSheetZoneRef(
+                sheetLayout,
+                refPt,
+                tb.zoneColumns,
+                tb.zoneRows,
+                tb.reverseZoneColumns,
+                tb.bottomToTopZoneRows
+              );
+              if (zr) zoneSuffix = ` / ${zr}`;
+            }
+          }
+          const captionLine2 = `SCALE ${formatScaleRatio(sv.scale).replace(":", "/")}${zoneSuffix}`;
+          const capX = toSx(cxSheet);
+          const capY = isCircularDetail ? toSy(cySheet - rSheet - 5.0) : toSy(vr.y - 5.0);
 
           const startViewDrag = (e: React.PointerEvent) => {
             if (!canSelectSvg || e.button !== 0) return;
@@ -1905,7 +2093,25 @@ export function VectorOverlayLayer({
 
           return (
             <g key={`vframe-${sv.id}`} className="view-frame-group">
-              {showBorder && (
+              {/* Crisp solid circular boundary for Detail views */}
+              {isCircularDetail && (
+                <circle
+                  cx={toSx(cxSheet)}
+                  cy={toSy(cySheet)}
+                  r={Math.max(4, rSheet * pxPerMm)}
+                  fill="none"
+                  stroke="#0f172a"
+                  strokeWidth={1.6}
+                  pointerEvents={canSelectSvg ? "stroke" : "none"}
+                  style={{ cursor: isDraggingThis ? "grabbing" : "grab" }}
+                  onPointerDown={startViewDrag}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onEditView?.(sv.id);
+                  }}
+                />
+              )}
+              {showBorder && (!isCircularDetail || isAct || isSel) && (
                 <rect
                   x={sx}
                   y={syTop}
@@ -1914,11 +2120,11 @@ export function VectorOverlayLayer({
                   fill="none"
                   stroke={isAct || isSel ? "#0284c7" : "#94a3b8"}
                   strokeDasharray={isAct || isSel ? "7,4" : "4,4"}
-                  strokeWidth={isAct || isSel ? 1.4 : 0.9}
+                  strokeWidth={isAct || isSel ? 1.3 : 0.85}
                   pointerEvents="none"
                 />
               )}
-              {/* Invisible border stroke hit-target for dragging view anywhere on sheet */}
+              {/* Invisible border stroke hit-target for dragging & double-clicking view */}
               {canSelectSvg && (
                 <rect
                   x={sx}
@@ -1931,28 +2137,48 @@ export function VectorOverlayLayer({
                   style={{ cursor: isDraggingThis ? "grabbing" : "grab" }}
                   pointerEvents="stroke"
                   onPointerDown={startViewDrag}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onEditView?.(sv.id);
+                  }}
                 />
               )}
-              {/* Draggable Caption + Lock Pill */}
+              {/* 2-Line Centered Inventor View Caption */}
               {showLabel && (
                 <g
                   pointerEvents={canSelectSvg ? "auto" : "none"}
                   style={{ cursor: isDraggingThis ? "grabbing" : canSelectSvg ? "grab" : "default" }}
                   onPointerDown={startViewDrag}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onEditView?.(sv.id);
+                  }}
                 >
                   <text
-                    x={sx + 4}
-                    y={syTop + hPx + 12}
-                    fill={isAct ? "#0369a1" : "#475569"}
-                    fontSize={Math.max(8, Math.min(12, 3.0 * pxPerMm))}
-                    fontWeight={600}
+                    x={capX}
+                    y={capY}
+                    fill="#0f172a"
+                    fontSize={Math.max(9, Math.min(13, 3.2 * pxPerMm))}
+                    fontWeight={700}
+                    textAnchor="middle"
                     fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
                   >
-                    {`${sv.name.toUpperCase()} — SCALE ${formatScaleRatio(sv.scale)}${styleShort ? ` · ${styleShort}` : ""}`}
+                    {captionLine1}
+                  </text>
+                  <text
+                    x={capX}
+                    y={capY + Math.max(8, 3.8 * pxPerMm)}
+                    fill="#334155"
+                    fontSize={Math.max(7.5, Math.min(11, 2.4 * pxPerMm))}
+                    fontWeight={500}
+                    textAnchor="middle"
+                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                  >
+                    {captionLine2}
                   </text>
                 </g>
               )}
-              {sv.parentViewId !== undefined && (
+              {showChrome && sv.parentViewId !== undefined && (
                 <g
                   className="view-lock-badge"
                   pointerEvents={canSelectSvg ? "auto" : "none"}
@@ -2394,26 +2620,23 @@ export function VectorOverlayLayer({
             );
           })}
 
-      {/* Draggable On-Sheet Custom Tables */}
+      {/* Draggable On-Sheet Custom Tables (wrapped multi-line + merged title banner) */}
       {isSheet &&
         doc.customTables
           .filter((t) => t.sheetId === activeSheet?.id)
           .map((table) => {
             const d = getSheetDragDelta("custom_table", table.id);
-            const rowHeight = table.rowHeightMm ?? 6.5;
-            const colWidths = table.columns.map((c) => c.widthMm);
-            const totalW = colWidths.reduce((a, b) => a + b, 0);
-            const titleH = table.title ? rowHeight : 0;
-            const gridH = (table.rows.length + 1) * rowHeight;
-            const x0 = table.originMm.x + d.x;
-            const yBottom = table.originMm.y + d.y;
-            const yTop = yBottom + gridH + titleH;
+            const lay = computeWrappedCustomTableLayout(table);
+            const x0 = lay.x0Mm + d.x;
+            const yBottom = lay.yBottomMm + d.y;
+            const yTop = lay.yTopMm + d.y;
+            const headerYTop = lay.headerYTopMm + d.y;
             const isSel = selection?.kind === "custom_table" && selection.id === table.id;
             const stroke = isSel ? accentStroke : "#0f172a";
-            const rowPx = Math.max(1, rowHeight * pxPerMm);
-            const titleFs = Math.min(Math.max(3, 2.7 * pxPerMm), rowPx * 0.68);
-            const hdrFs = Math.min(Math.max(2.6, 2.3 * pxPerMm), rowPx * 0.62);
-            const cellFs = Math.min(Math.max(2.5, 2.15 * pxPerMm), rowPx * 0.6);
+            const gridStroke = "#334155";
+            const titleFs = Math.max(2.6, lay.fontSizeMm * 1.18 * pxPerMm);
+            const cellFs = Math.max(2.2, lay.fontSizeMm * pxPerMm);
+            const padV = Math.max(1.1, lay.fontSizeMm * 0.55);
             return (
               <g
                 key={`ct-${table.id}`}
@@ -2423,121 +2646,163 @@ export function VectorOverlayLayer({
                   setSelection({ kind: "custom_table", id: table.id });
                   startDrag(e, { kind: "custom_table", id: table.id, basePos: table.originMm });
                 }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  onEditTable?.(table.id);
+                }}
               >
                 <defs>
-                  {(() => {
-                    let clipX = x0;
-                    return table.columns.map((col, ci) => {
-                      const cx = clipX;
-                      clipX += col.widthMm;
-                      return (
-                        <clipPath key={`cp-${col.id}-${ci}`} id={`ct-col-${table.id}-${ci}`}>
-                          <rect
-                            x={toSx(cx)}
-                            y={toSy(yTop)}
-                            width={Math.max(1, col.widthMm * pxPerMm - 2)}
-                            height={Math.max(1, (gridH + titleH) * pxPerMm)}
-                          />
-                        </clipPath>
-                      );
-                    });
-                  })()}
+                  {lay.colWidthsMm.map((cw, ci) => (
+                    <clipPath key={`cp-${table.id}-${ci}`} id={`ct-col-${table.id}-${ci}`}>
+                      <rect
+                        x={toSx(lay.colXsMm[ci] + d.x)}
+                        y={toSy(headerYTop)}
+                        width={Math.max(1, cw * pxPerMm)}
+                        height={Math.max(1, (headerYTop - yBottom) * pxPerMm)}
+                      />
+                    </clipPath>
+                  ))}
                 </defs>
+                {/* White opaque sheet backing + outer frame */}
                 <rect
                   x={toSx(x0)}
                   y={toSy(yTop)}
-                  width={Math.max(1, totalW * pxPerMm)}
-                  height={Math.max(1, (gridH + titleH) * pxPerMm)}
-                  fill="rgba(255,255,255,0.96)"
+                  width={Math.max(1, lay.totalWidthMm * pxPerMm)}
+                  height={Math.max(1, lay.totalHeightMm * pxPerMm)}
+                  fill="rgba(255,255,255,0.98)"
                   stroke={stroke}
-                  strokeWidth={isSel ? 2.0 : 1.2}
+                  strokeWidth={isSel ? 2.0 : 1.25}
                 />
-                {table.title && (
+                {/* Optional merged title banner */}
+                {lay.showTitle && (
                   <>
+                    <rect
+                      x={toSx(x0)}
+                      y={toSy(yTop)}
+                      width={Math.max(1, lay.totalWidthMm * pxPerMm)}
+                      height={Math.max(1, lay.titleHeightMm * pxPerMm)}
+                      fill="#f1f5f9"
+                      stroke="none"
+                    />
                     <line
                       x1={toSx(x0)}
-                      y1={toSy(yTop - titleH)}
-                      x2={toSx(x0 + totalW)}
-                      y2={toSy(yTop - titleH)}
+                      y1={toSy(headerYTop)}
+                      x2={toSx(x0 + lay.totalWidthMm)}
+                      y2={toSy(headerYTop)}
                       stroke={stroke}
                       strokeWidth={1.0}
                     />
                     <text
-                      x={toSx(x0 + totalW * 0.5)}
-                      y={toSy(yTop - titleH * 0.65)}
+                      x={toSx(x0 + lay.totalWidthMm * 0.5)}
+                      y={toSy(yTop - lay.titleHeightMm * 0.5)}
                       fill={stroke}
                       fontSize={titleFs}
                       fontWeight={700}
                       textAnchor="middle"
+                      dominantBaseline="central"
                       fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
                     >
                       {table.title}
                     </text>
                   </>
                 )}
-                {Array.from({ length: table.rows.length }, (_, i) => {
-                  const y = yTop - titleH - (i + 1) * rowHeight;
+                {/* Header background + bottom rule */}
+                <rect
+                  x={toSx(x0)}
+                  y={toSy(headerYTop)}
+                  width={Math.max(1, lay.totalWidthMm * pxPerMm)}
+                  height={Math.max(1, lay.headerHeightMm * pxPerMm)}
+                  fill="#f8fafc"
+                  stroke="none"
+                />
+                <line
+                  x1={toSx(x0)}
+                  y1={toSy(headerYTop - lay.headerHeightMm)}
+                  x2={toSx(x0 + lay.totalWidthMm)}
+                  y2={toSy(headerYTop - lay.headerHeightMm)}
+                  stroke={stroke}
+                  strokeWidth={0.9}
+                />
+                {/* Horizontal row dividers */}
+                {lay.rowYTopsMm.map((ryTop, ri) => {
+                  const yDiv = ryTop + d.y - lay.rowHeightsMm[ri];
+                  if (ri === lay.rowYTopsMm.length - 1) return null;
                   return (
                     <line
-                      key={`hr-${i}`}
+                      key={`hr-${ri}`}
                       x1={toSx(x0)}
-                      y1={toSy(y)}
-                      x2={toSx(x0 + totalW)}
-                      y2={toSy(y)}
-                      stroke="#475569"
+                      y1={toSy(yDiv)}
+                      x2={toSx(x0 + lay.totalWidthMm)}
+                      y2={toSy(yDiv)}
+                      stroke={gridStroke}
                       strokeWidth={0.6}
                     />
                   );
                 })}
-                {(() => {
-                  let cx = x0;
-                  return table.columns.map((col, ci) => {
-                    const colX = cx;
-                    cx += col.widthMm;
-                    return (
-                      <g key={`cc-${col.id}`}>
-                        {ci > 0 && (
-                          <line
-                            x1={toSx(colX)}
-                            y1={toSy(yTop - titleH)}
-                            x2={toSx(colX)}
-                            y2={toSy(yBottom)}
-                            stroke="#475569"
-                            strokeWidth={0.6}
-                          />
-                        )}
-                        <text
-                          x={toSx(colX + 1.5)}
-                          y={toSy(yTop - titleH - rowHeight * 0.65)}
-                          fill="#0f172a"
-                          fontSize={hdrFs}
-                          fontWeight={700}
-                          clipPath={`url(#ct-col-${table.id}-${ci})`}
-                          fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
-                        >
-                          {col.header}
-                        </text>
-                      </g>
-                    );
-                  });
-                })()}
-                {table.rows.map((row, ri) => {
-                  const y = yTop - titleH - (ri + 1.65) * rowHeight;
-                  let cx = x0;
-                  return table.columns.map((col, ci) => {
-                    const colX = cx;
-                    cx += col.widthMm;
+                {/* Vertical column dividers + wrapped headers */}
+                {lay.colXsMm.map((colXBase, ci) => {
+                  const colX = colXBase + d.x;
+                  const lines = lay.wrappedHeaders[ci] ?? [""];
+                  const firstLineY = headerYTop - padV - lay.fontSizeMm * 0.85;
+                  return (
+                    <g key={`cc-${table.columns[ci]?.id ?? ci}`}>
+                      {ci > 0 && (
+                        <line
+                          x1={toSx(colX)}
+                          y1={toSy(headerYTop)}
+                          x2={toSx(colX)}
+                          y2={toSy(yBottom)}
+                          stroke={gridStroke}
+                          strokeWidth={0.6}
+                        />
+                      )}
+                      <text
+                        x={toSx(colX + 1.2)}
+                        y={toSy(firstLineY)}
+                        fill="#0f172a"
+                        fontSize={cellFs}
+                        fontWeight={700}
+                        clipPath={`url(#ct-col-${table.id}-${ci})`}
+                        fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                      >
+                        {lines.map((lineStr, li) => (
+                          <tspan
+                            key={li}
+                            x={toSx(colX + 1.2)}
+                            dy={li === 0 ? 0 : lay.lineHeightMm * pxPerMm}
+                          >
+                            {lineStr}
+                          </tspan>
+                        ))}
+                      </text>
+                    </g>
+                  );
+                })}
+                {/* Wrapped multi-line cell rows */}
+                {lay.wrappedRows.map((cells, ri) => {
+                  const ryTop = lay.rowYTopsMm[ri] + d.y;
+                  const firstLineY = ryTop - padV - lay.fontSizeMm * 0.85;
+                  return cells.map((lines, ci) => {
+                    const colX = lay.colXsMm[ci] + d.x;
                     return (
                       <text
                         key={`cell-${ri}-${ci}`}
-                        x={toSx(colX + 1.5)}
-                        y={toSy(y)}
+                        x={toSx(colX + 1.2)}
+                        y={toSy(firstLineY)}
                         fill="#1e293b"
                         fontSize={cellFs}
                         clipPath={`url(#ct-col-${table.id}-${ci})`}
                         fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
                       >
-                        {row[ci] ?? ""}
+                        {lines.map((lineStr, li) => (
+                          <tspan
+                            key={li}
+                            x={toSx(colX + 1.2)}
+                            dy={li === 0 ? 0 : lay.lineHeightMm * pxPerMm}
+                          >
+                            {lineStr}
+                          </tspan>
+                        ))}
                       </text>
                     );
                   });

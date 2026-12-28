@@ -116,7 +116,7 @@ export function computeSheetLayout(
     }
     for (let c = 0; c < cols; c++) {
       const cx = borderX + (c + 0.5) * colW;
-      const num = String(c + 1);
+      const num = String(tb.reverseZoneColumns ? cols - c : c + 1);
       zoneLabels.push(
         { x: cx, y: Math.max(2.5, borderY - 4.5), text: num, heightMm: 3, align: "center" },
         { x: cx, y: Math.min(H - 2.5, borderY + borderH + 2.5), text: num, heightMm: 3, align: "center" }
@@ -130,7 +130,9 @@ export function computeSheetLayout(
       );
     }
     for (let r = 0; r < rows; r++) {
-      const cy = borderY + borderH - (r + 0.5) * rowH - 1;
+      const cy = tb.bottomToTopZoneRows
+        ? borderY + (r + 0.5) * rowH - 1
+        : borderY + borderH - (r + 0.5) * rowH - 1;
       const letter = String.fromCharCode(65 + (r % 26));
       zoneLabels.push(
         { x: Math.max(3.5, borderX - 4), text: letter, y: cy, heightMm: 3, align: "center" },
@@ -381,3 +383,27 @@ export function computeViewSheetRects(
   });
   return map;
 }
+
+/**
+ * Computes an Inventor/ASME sheet zone cross-reference (e.g., ".E5", ".G10", ".B8") for a sheet point.
+ */
+export function getSheetZoneRef(
+  layout: SheetLayoutGeometry,
+  ptMm: Point2DMm,
+  zoneCols = 8,
+  zoneRows = 6,
+  reverseCols = false,
+  bottomToTopRows = false
+): string {
+  if (zoneCols <= 0 || zoneRows <= 0) return "";
+  const b = layout.borderRect;
+  const rx = Math.max(0, Math.min(0.9999, (ptMm.x - b.x) / Math.max(b.width, 1e-3)));
+  const ry = Math.max(0, Math.min(0.9999, (ptMm.y - b.y) / Math.max(b.height, 1e-3)));
+  const colIdx = Math.floor(rx * zoneCols);
+  const colNum = reverseCols ? zoneCols - colIdx : colIdx + 1;
+  const rowIdxFromBottom = Math.floor(ry * zoneRows);
+  const rowIdx = bottomToTopRows ? rowIdxFromBottom : zoneRows - 1 - rowIdxFromBottom;
+  const rowLetter = String.fromCharCode(65 + (rowIdx % 26));
+  return `.${rowLetter}${colNum}`;
+}
+
