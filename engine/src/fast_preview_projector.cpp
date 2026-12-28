@@ -113,6 +113,9 @@ class FastPreviewProjector final : public IProjector {
     const auto hidden_set = detail::buildHiddenNodeSet(scene, options.hidden_node_ids);
 
     std::vector<format::Segment2DRecord> all_segments;
+    std::vector<detail::RawShadeTri> shaded_tris;
+    bool built_shade = false;
+
     if (options.section.kind != SectionKind::None &&
         options.section.cutting_polyline.size() >= 2) {
       bool cancelled = false;
@@ -126,7 +129,9 @@ class FastPreviewProjector final : public IProjector {
       }
     } else {
       const size_t n_inst = scene.instances.size();
-      std::vector<std::vector<format::Segment2DRecord>> per_instance(n_inst);
+      const bool use_zbuf = (options.live_scene != nullptr);
+      std::vector<std::vector<format::Segment2DRecord>> per_instance(use_zbuf ? 0 : n_inst);
+      std::vector<std::vector<detail::SegmentWithZ>> per_instance_z(use_zbuf ? n_inst : 0);
       const double* view_mat = options.view_matrix.data();
 
       tbb::parallel_for(tbb::blocked_range<size_t>(0, n_inst),
@@ -138,12 +143,15 @@ class FastPreviewProjector final : public IProjector {
                             if (inst.proto_id >= scene.protos.size()) continue;
                             const auto& proto = scene.protos[inst.proto_id];
 
-                            auto& out = per_instance[idx];
-                            out.reserve(proto.edge_count);
-
                             double combined[16]{};
                             if (!options.z_cut.enabled) {
                               multiplyMatrix4x4(view_mat, inst.matrix, combined);
+                            }
+
+                            if (use_zbuf) {
+                              per_instance_z[idx].reserve(proto.edge_count);
+                            } else {
+                              per_instance[idx].reserve(proto.edge_count);
                             }
 
                             const uint32_t end_edge = proto.edge_start + proto.edge_count;
@@ -188,7 +196,11 @@ class FastPreviewProjector final : public IProjector {
                               seg.style_flags =
                                   (3u << format::kStyleLineweightShift) |
                                   (cut_clipped ? format::kStyleFlagSectionCut : 0u);
-                              out.push_back(seg);
+                              if (use_zbuf) {
+                                per_instance_z[idx].push_back({seg, v0.z, v1.z, 0.0, 0.0});
+                              } else {
+                                per_instance[idx].push_back(seg);
+                              }
                             }
                           }
                         });
@@ -199,11 +211,29 @@ class FastPreviewProjector final : public IProjector {
         return result;
       }
 
-      size_t total_segments = 0;
-      for (const auto& chunk : per_instance) total_segments += chunk.size();
-      all_segments.reserve(total_segments);
-      for (auto& chunk : per_instance) {
-        all_segments.insert(all_segments.end(), chunk.begin(), chunk.end());
+      if (use_zbuf) {
+        size_t total_segments = 0;
+        for (const auto& chunk : per_instance_z) total_segments += chunk.size();
+        std::vector<detail::SegmentWithZ> segs_z;
+        segs_z.reserve(total_segments);
+        for (auto& chunk : per_instance_z) {
+          segs_z.insert(segs_z.end(), chunk.begin(), chunk.end());
+        }
+        detail::buildShadedTriangles(options, hidden_set, cancel_flag, shaded_tris);
+        built_shade = true;
+        if (!cancel_flag.load(std::memory_order_relaxed) && !shaded_tris.empty()) {
+          detail::classifyHiddenSegmentsWithZBuffer(segs_z, shaded_tris, all_segments);
+        } else {
+          all_segments.reserve(segs_z.size());
+          for (const auto& s : segs_z) all_segments.push_back(s.seg);
+        }
+      } else {
+        size_t total_segments = 0;
+        for (const auto& chunk : per_instance) total_segments += chunk.size();
+        all_segments.reserve(total_segments);
+        for (auto& chunk : per_instance) {
+          all_segments.insert(all_segments.end(), chunk.begin(), chunk.end());
+        }
       }
     }
 
@@ -216,8 +246,12 @@ class FastPreviewProjector final : public IProjector {
     detail::dedupAndWriteEd2d(options.view_id, all_segments, output_ed2d_path,
                               result, elapsed_ms);
     if (result.ok && !result.cancelled && options.live_scene != nullptr) {
-      detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
-                                       cancel_flag);
+      if (built_shade) {
+        detail::writeShadedMeshFromTriangles(options.view_id, shaded_tris, output_ed2d_path);
+      } else {
+        detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
+                                         cancel_flag);
+      }
     }
     return result;
   }

@@ -20,9 +20,11 @@ import {
   type GeneralTableEntity,
   type HatchRegion,
   type HoleTable,
+  type IsoLineweightMm,
   type LayerEntry,
   type LayerTable,
   type LeaderNoteEntity,
+  type LinetypeId,
   type PaperStandard,
   type Point2DMm,
   type ProjectionAngleStandard,
@@ -130,6 +132,9 @@ export interface CadDocumentData {
   hiddenNodeIds: number[];
   nodeLayerOverrides: Record<number, number>;
   nodeColorOverrides: Record<number, number>;
+  nodeOpacityOverrides: Record<number, number>;
+  nodeLineweightOverrides: Record<number, IsoLineweightMm>;
+  nodeLinetypeOverrides: Record<number, LinetypeId>;
   dimensions: DimensionEntity[];
   balloons: BalloonCallout[];
   bomTables: BomTable[];
@@ -243,6 +248,7 @@ function createInitialDocument(): CadDocumentData {
         kind: "orthographic",
         orientation: "top",
         projectionTier: "FastPreview",
+        displayStyle: "wireframe_no_hidden_bw",
         scale: 0.01,
         originMm: { x: 0, y: 0 },
         viewMatrix: [
@@ -296,6 +302,9 @@ function createInitialDocument(): CadDocumentData {
     hiddenNodeIds: [],
     nodeLayerOverrides: {},
     nodeColorOverrides: {},
+    nodeOpacityOverrides: {},
+    nodeLineweightOverrides: {},
+    nodeLinetypeOverrides: {},
     dimensions: [],
     balloons: [],
     bomTables: [],
@@ -375,12 +384,24 @@ export interface DocumentStoreState {
     nodeLayerMap: Map<number, number>,
     nodeColorMap?: Map<number, number>
   ) => void;
-  assignNodesToLayer: (nodeIds: number[], layerId: number | null) => void;
-  setNodesColorOverride: (nodeIds: number[], rgba: number | null) => void;
+  assignNodesToLayer: (nodeIds: number[], layerId: number | null, viewId?: number) => void;
+  setNodesColorOverride: (nodeIds: number[], rgba: number | null, viewId?: number) => void;
+  setNodesOpacityOverride: (nodeIds: number[], opacity: number | null, viewId?: number) => void;
+  setNodesLineweightOverride: (
+    nodeIds: number[],
+    lineweightMm: IsoLineweightMm | null,
+    viewId?: number
+  ) => void;
+  setNodesLinetypeOverride: (
+    nodeIds: number[],
+    linetype: LinetypeId | null,
+    viewId?: number
+  ) => void;
+  resetNodesOverrides: (nodeIds: number[], viewId?: number) => void;
 
   // Assembly node visibility
   setHiddenNodeIds: (nodeIds: number[]) => void;
-  toggleNodesVisibility: (nodeIds: number[], hidden?: boolean) => void;
+  toggleNodesVisibility: (nodeIds: number[], hidden?: boolean, viewId?: number) => void;
   isolateNodes: (visibleNodeIds: number[]) => void;
   showAllNodes: () => void;
 
@@ -633,6 +654,24 @@ export const useDocumentStore = create<DocumentStoreState>()(
             !Array.isArray(raw.nodeColorOverrides)
               ? deepClone(raw.nodeColorOverrides)
               : {},
+          nodeOpacityOverrides:
+            raw.nodeOpacityOverrides &&
+            typeof raw.nodeOpacityOverrides === "object" &&
+            !Array.isArray(raw.nodeOpacityOverrides)
+              ? deepClone(raw.nodeOpacityOverrides)
+              : {},
+          nodeLineweightOverrides:
+            raw.nodeLineweightOverrides &&
+            typeof raw.nodeLineweightOverrides === "object" &&
+            !Array.isArray(raw.nodeLineweightOverrides)
+              ? deepClone(raw.nodeLineweightOverrides)
+              : {},
+          nodeLinetypeOverrides:
+            raw.nodeLinetypeOverrides &&
+            typeof raw.nodeLinetypeOverrides === "object" &&
+            !Array.isArray(raw.nodeLinetypeOverrides)
+              ? deepClone(raw.nodeLinetypeOverrides)
+              : {},
           dimensions: Array.isArray(raw.dimensions) ? deepClone(raw.dimensions) : [],
           balloons: Array.isArray(raw.balloons) ? deepClone(raw.balloons) : [],
           bomTables: Array.isArray(raw.bomTables) ? deepClone(raw.bomTables) : [],
@@ -863,11 +902,13 @@ export const useDocumentStore = create<DocumentStoreState>()(
         state.redoStack = [];
       }),
 
-    assignNodesToLayer: (nodeIds, layerId) =>
+    assignNodesToLayer: (nodeIds, layerId, viewId) =>
       set((state) => {
         const unique = normalizeNodeIds(nodeIds);
         if (unique.length === 0) return;
-        const prev = deepClone(state.doc.nodeLayerOverrides);
+        const targetView = viewId !== undefined ? state.doc.views.find((v) => v.id === viewId) : undefined;
+        if (viewId !== undefined && !targetView) return;
+        const prev = deepClone(targetView ? targetView.nodeLayerOverrides ?? {} : state.doc.nodeLayerOverrides);
         const next = deepClone(prev);
         for (const id of unique) {
           if (layerId === null) delete next[id];
@@ -877,10 +918,20 @@ export const useDocumentStore = create<DocumentStoreState>()(
         const cmd: DocumentCommand = {
           label: layerId === null ? "Clear node layer assignment" : `Assign nodes to layer ${layerId}`,
           apply: (d) => {
-            d.nodeLayerOverrides = deepClone(next);
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeLayerOverrides = deepClone(next);
+            } else {
+              d.nodeLayerOverrides = deepClone(next);
+            }
           },
           revert: (d) => {
-            d.nodeLayerOverrides = deepClone(prev);
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeLayerOverrides = deepClone(prev);
+            } else {
+              d.nodeLayerOverrides = deepClone(prev);
+            }
           },
         };
         cmd.apply(state.doc);
@@ -888,11 +939,13 @@ export const useDocumentStore = create<DocumentStoreState>()(
         state.redoStack = [];
       }),
 
-    setNodesColorOverride: (nodeIds, rgba) =>
+    setNodesColorOverride: (nodeIds, rgba, viewId) =>
       set((state) => {
         const unique = normalizeNodeIds(nodeIds);
         if (unique.length === 0) return;
-        const prev = deepClone(state.doc.nodeColorOverrides);
+        const targetView = viewId !== undefined ? state.doc.views.find((v) => v.id === viewId) : undefined;
+        if (viewId !== undefined && !targetView) return;
+        const prev = deepClone(targetView ? targetView.nodeColorOverrides ?? {} : state.doc.nodeColorOverrides);
         const next = deepClone(prev);
         for (const id of unique) {
           if (rgba === null) delete next[id];
@@ -902,11 +955,181 @@ export const useDocumentStore = create<DocumentStoreState>()(
         const cmd: DocumentCommand = {
           label: rgba === null ? "Reset node color override" : "Set custom node color",
           apply: (d) => {
-            d.nodeColorOverrides = deepClone(next);
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeColorOverrides = deepClone(next);
+            } else {
+              d.nodeColorOverrides = deepClone(next);
+            }
           },
           revert: (d) => {
-            d.nodeColorOverrides = deepClone(prev);
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeColorOverrides = deepClone(prev);
+            } else {
+              d.nodeColorOverrides = deepClone(prev);
+            }
           },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    setNodesOpacityOverride: (nodeIds, opacity, viewId) =>
+      set((state) => {
+        const unique = normalizeNodeIds(nodeIds);
+        if (unique.length === 0) return;
+        const targetView = viewId !== undefined ? state.doc.views.find((v) => v.id === viewId) : undefined;
+        if (viewId !== undefined && !targetView) return;
+        const prev = deepClone(targetView ? targetView.nodeOpacityOverrides ?? {} : state.doc.nodeOpacityOverrides);
+        const next = deepClone(prev);
+        const clamped = opacity === null ? null : Math.max(0.05, Math.min(1, Number(opacity.toFixed(2))));
+        for (const id of unique) {
+          if (clamped === null || clamped >= 0.995) delete next[id];
+          else next[id] = clamped;
+        }
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: clamped === null ? "Reset node opacity" : `Set node opacity ${Math.round(clamped * 100)}%`,
+          apply: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeOpacityOverrides = deepClone(next);
+            } else {
+              d.nodeOpacityOverrides = deepClone(next);
+            }
+          },
+          revert: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeOpacityOverrides = deepClone(prev);
+            } else {
+              d.nodeOpacityOverrides = deepClone(prev);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    setNodesLineweightOverride: (nodeIds, lineweightMm, viewId) =>
+      set((state) => {
+        const unique = normalizeNodeIds(nodeIds);
+        if (unique.length === 0) return;
+        const targetView = viewId !== undefined ? state.doc.views.find((v) => v.id === viewId) : undefined;
+        if (viewId !== undefined && !targetView) return;
+        const prev = deepClone(targetView ? targetView.nodeLineweightOverrides ?? {} : state.doc.nodeLineweightOverrides);
+        const next = deepClone(prev);
+        for (const id of unique) {
+          if (lineweightMm === null) delete next[id];
+          else next[id] = lineweightMm;
+        }
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: lineweightMm === null ? "Reset node lineweight" : `Set node lineweight ${lineweightMm}mm`,
+          apply: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeLineweightOverrides = deepClone(next);
+            } else {
+              d.nodeLineweightOverrides = deepClone(next);
+            }
+          },
+          revert: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeLineweightOverrides = deepClone(prev);
+            } else {
+              d.nodeLineweightOverrides = deepClone(prev);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    setNodesLinetypeOverride: (nodeIds, linetype, viewId) =>
+      set((state) => {
+        const unique = normalizeNodeIds(nodeIds);
+        if (unique.length === 0) return;
+        const targetView = viewId !== undefined ? state.doc.views.find((v) => v.id === viewId) : undefined;
+        if (viewId !== undefined && !targetView) return;
+        const prev = deepClone(targetView ? targetView.nodeLinetypeOverrides ?? {} : state.doc.nodeLinetypeOverrides);
+        const next = deepClone(prev);
+        for (const id of unique) {
+          if (linetype === null) delete next[id];
+          else next[id] = linetype;
+        }
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: linetype === null ? "Reset node linetype" : `Set node linetype ${linetype}`,
+          apply: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeLinetypeOverrides = deepClone(next);
+            } else {
+              d.nodeLinetypeOverrides = deepClone(next);
+            }
+          },
+          revert: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeLinetypeOverrides = deepClone(prev);
+            } else {
+              d.nodeLinetypeOverrides = deepClone(prev);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    resetNodesOverrides: (nodeIds, viewId) =>
+      set((state) => {
+        const unique = normalizeNodeIds(nodeIds);
+        if (unique.length === 0) return;
+        const targetView = viewId !== undefined ? state.doc.views.find((v) => v.id === viewId) : undefined;
+        if (viewId !== undefined && !targetView) return;
+        const src = targetView ?? state.doc;
+        const prev = {
+          layer: deepClone(src.nodeLayerOverrides ?? {}),
+          color: deepClone(src.nodeColorOverrides ?? {}),
+          opacity: deepClone(src.nodeOpacityOverrides ?? {}),
+          lw: deepClone(src.nodeLineweightOverrides ?? {}),
+          lt: deepClone(src.nodeLinetypeOverrides ?? {}),
+        };
+        const next = {
+          layer: deepClone(prev.layer),
+          color: deepClone(prev.color),
+          opacity: deepClone(prev.opacity),
+          lw: deepClone(prev.lw),
+          lt: deepClone(prev.lt),
+        };
+        for (const id of unique) {
+          delete next.layer[id];
+          delete next.color[id];
+          delete next.opacity[id];
+          delete next.lw[id];
+          delete next.lt[id];
+        }
+        if (deepEqual(prev, next)) return;
+        const writeAll = (d: CadDocumentData, vals: typeof prev) => {
+          const dst = viewId !== undefined ? d.views.find((vw) => vw.id === viewId) : d;
+          if (!dst) return;
+          dst.nodeLayerOverrides = deepClone(vals.layer);
+          dst.nodeColorOverrides = deepClone(vals.color);
+          dst.nodeOpacityOverrides = deepClone(vals.opacity);
+          dst.nodeLineweightOverrides = deepClone(vals.lw);
+          dst.nodeLinetypeOverrides = deepClone(vals.lt);
+        };
+        const cmd: DocumentCommand = {
+          label: "Reset node appearance overrides",
+          apply: (d) => writeAll(d, next),
+          revert: (d) => writeAll(d, prev),
         };
         cmd.apply(state.doc);
         state.undoStack.push(cmd);
@@ -932,11 +1155,13 @@ export const useDocumentStore = create<DocumentStoreState>()(
         state.redoStack = [];
       }),
 
-    toggleNodesVisibility: (nodeIds, hidden) =>
+    toggleNodesVisibility: (nodeIds, hidden, viewId) =>
       set((state) => {
         const uniqueTargets = normalizeNodeIds(nodeIds);
         if (uniqueTargets.length === 0) return;
-        const prev = deepClone(state.doc.hiddenNodeIds);
+        const targetView = viewId !== undefined ? state.doc.views.find((v) => v.id === viewId) : undefined;
+        if (viewId !== undefined && !targetView) return;
+        const prev = deepClone(targetView ? targetView.hiddenNodeIds ?? [] : state.doc.hiddenNodeIds);
         const hiddenSet = new Set(prev);
         const shouldHide =
           typeof hidden === "boolean"
@@ -952,10 +1177,20 @@ export const useDocumentStore = create<DocumentStoreState>()(
         const cmd: DocumentCommand = {
           label: shouldHide ? "Hide assembly nodes" : "Show assembly nodes",
           apply: (d) => {
-            d.hiddenNodeIds = deepClone(next);
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.hiddenNodeIds = deepClone(next);
+            } else {
+              d.hiddenNodeIds = deepClone(next);
+            }
           },
           revert: (d) => {
-            d.hiddenNodeIds = deepClone(prev);
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.hiddenNodeIds = deepClone(prev);
+            } else {
+              d.hiddenNodeIds = deepClone(prev);
+            }
           },
         };
         cmd.apply(state.doc);

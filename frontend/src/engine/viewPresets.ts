@@ -102,17 +102,19 @@ export const VIEW_DISPLAY_STYLES: ReadonlyArray<{
   shortLabel: string;
 }> = [
   { id: "wireframe_color", label: "Wireframe (Color)", shortLabel: "Wire Color" },
-  { id: "wireframe_bw", label: "Wireframe (B/W)", shortLabel: "Wire B/W" },
-  { id: "wireframe_no_hidden_bw", label: "Wireframe — No Hidden (B/W)", shortLabel: "No Hidden B/W" },
-  { id: "shaded_color", label: "Shaded (Color)", shortLabel: "Shaded Color" },
-  { id: "shaded_bw", label: "Shaded (B/W)", shortLabel: "Shaded B/W" },
+  { id: "wireframe_bw", label: "Hidden Lines Visible (B/W)", shortLabel: "HLV B/W" },
+  { id: "wireframe_no_hidden_bw", label: "Hidden Lines Removed (B/W)", shortLabel: "HLR B/W" },
+  { id: "shaded_color", label: "Shaded with Edges (Color)", shortLabel: "Shaded Color" },
+  { id: "shaded_bw", label: "Shaded with Edges (B/W)", shortLabel: "Shaded B/W" },
 ];
 
 export const CAD_SCALE_PRESETS: ReadonlyArray<{ label: string; value: number }> = [
   { label: "1:500", value: 1 / 500 },
   { label: "1:250", value: 1 / 250 },
   { label: "1:200", value: 1 / 200 },
+  { label: "1:150", value: 1 / 150 },
   { label: "1:100", value: 1 / 100 },
+  { label: "1:75", value: 1 / 75 },
   { label: "1:50", value: 1 / 50 },
   { label: "1:25", value: 1 / 25 },
   { label: "1:20", value: 1 / 20 },

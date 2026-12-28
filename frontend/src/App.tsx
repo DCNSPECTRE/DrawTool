@@ -29,7 +29,9 @@ import { ModelBrowser } from "@/components/ModelBrowser";
 import { PropertyInspector } from "@/components/PropertyInspector";
 import { RibbonBar } from "@/components/RibbonBar";
 import { SheetBar } from "@/components/SheetBar";
+import { TableEditorModal } from "@/components/TableEditorModal";
 import { TitleBlockDesignerModal } from "@/components/TitleBlockDesignerModal";
+import { ViewPropertiesDialog } from "@/components/ViewPropertiesDialog";
 import { ViewportHud } from "@/components/ViewportHud";
 import { buildExportOverlayPayload } from "@/engine/exportPayloadBuilder";
 import { geometryStore } from "@/engine/geometryStore";
@@ -38,7 +40,12 @@ import {
   deriveDefaultProjectFilename,
 } from "@/engine/projectSerializer";
 import { decodeShadeBuffer } from "@/engine/shadeDecoder";
-import { computeProjectedViewSpec, getViewPresetMatrix } from "@/engine/viewPresets";
+import { computeSheetLayout } from "@/engine/sheetLayout";
+import {
+  CAD_SCALE_PRESETS,
+  computeProjectedViewSpec,
+  getViewPresetMatrix,
+} from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import type {
@@ -136,6 +143,11 @@ export function App() {
   const [titleBlockOpen, setTitleBlockOpen] = useState(false);
   const [tbInitialTab, setTbInitialTab] = useState<TitleBlockTab>("design");
   const [derivedDialogOpen, setDerivedDialogOpen] = useState(false);
+  const [viewDialog, setViewDialog] = useState<{ mode: "create_base" | "edit"; viewId?: number } | null>(null);
+  const [tableEditor, setTableEditor] = useState<{ open: boolean; tableId: string | null }>({
+    open: false,
+    tableId: null,
+  });
 
   const openTbDesigner = useCallback((initialTab: TitleBlockTab = "design") => {
     setTbInitialTab(initialTab);
@@ -178,7 +190,10 @@ export function App() {
           view.parentViewId !== undefined
             ? doc.views.find((v) => v.id === view.parentViewId)
             : undefined;
-        const hiddenIds = expandHiddenNodeIds(doc.xcafNodes, doc.hiddenNodeIds);
+        const hiddenIds = expandHiddenNodeIds(doc.xcafNodes, [
+          ...doc.hiddenNodeIds,
+          ...(view.hiddenNodeIds ?? []),
+        ]);
 
         const t0 = performance.now();
         const { meta, buffer } = await projectViewAndReadBuffer({
@@ -303,6 +318,30 @@ export function App() {
           cachePath: summary.cachePath,
           sourcePath: filePath,
         });
+        const nextDoc = useDocumentStore.getState().doc;
+        const activeSheet = nextDoc.sheets.find((s) => s.id === nextDoc.activeSheetId) ?? nextDoc.sheets[0];
+        const view = nextDoc.views.find((v) => v.id === activeViewId);
+        const snap = geometryStore.getViewSnapshot(activeViewId) ?? geometryStore.getSnapshot();
+        if (activeSheet && view && snap.segmentCount > 0) {
+          useViewportStore.getState().setWorkspaceMode("sheet", activeSheet.id);
+          const layout = computeSheetLayout(activeSheet, nextDoc, view);
+          const bw = Math.max(1e-3, snap.bbox2d[2] - snap.bbox2d[0]);
+          const bh = Math.max(1e-3, snap.bbox2d[3] - snap.bbox2d[1]);
+          const targetScale = Math.min(
+            (layout.viewportRect.width * 0.7) / bw,
+            (layout.viewportRect.height * 0.7) / bh
+          );
+          const sortedPresets = [...CAD_SCALE_PRESETS].sort((a, b) => a.value - b.value);
+          let chosenScale = sortedPresets[0].value;
+          for (const p of sortedPresets) {
+            if (p.value <= targetScale) chosenScale = p.value;
+          }
+          useDocumentStore.getState().updateView(activeViewId, {
+            displayStyle: "wireframe_no_hidden_bw",
+          });
+          useDocumentStore.getState().setViewScaleAndResize(activeViewId, chosenScale, snap.bbox2d);
+          setViewDialog({ mode: "edit", viewId: activeViewId });
+        }
       } catch (err) {
         useViewportStore
           .getState()
@@ -547,6 +586,29 @@ export function App() {
     [projectViewById]
   );
 
+  const handleReprojectView = useCallback(
+    async (viewId: number) => {
+      const doc = useDocumentStore.getState().doc;
+      const v = doc.views.find((vw) => vw.id === viewId);
+      if (!v) return;
+      if (isTauriRuntime() && doc.cachePath) {
+        setIsBusy(true);
+        try {
+          await projectViewById(viewId);
+        } finally {
+          setIsBusy(false);
+        }
+      } else {
+        geometryStore.loadDemoProjectionForOrientation(
+          viewId,
+          v.orientation ?? "top",
+          v.viewMatrix
+        );
+      }
+    },
+    [projectViewById]
+  );
+
   const handleCreateThreeViewLayout = useCallback(async () => {
     const docStore = useDocumentStore.getState();
     const doc = docStore.doc;
@@ -560,9 +622,9 @@ export function App() {
     const mB = sheet.titleBlock.marginBottomMm ?? 10;
     const tbH = sheet.titleBlock.heightMm ?? 52;
     const areaX = mL + 10;
-    const areaY = mB + tbH + 16;
+    const areaY = mB + tbH + 24;
     const areaW = Math.max(120, sheet.widthMm - mL - mR - 20);
-    const areaH = Math.max(100, sheet.heightMm - mT - mB - tbH - 26);
+    const areaH = Math.max(100, sheet.heightMm - mT - mB - tbH - 34);
 
     const gap = 14;
     const colW = (areaW - gap) * 0.56;
@@ -601,7 +663,7 @@ export function App() {
       kind: "orthographic",
       orientation: "front",
       projectionTier: "FastPreview",
-      displayStyle: "wireframe_color",
+      displayStyle: "wireframe_no_hidden_bw",
       alignmentLocked: false,
       scale,
       originMm: { x: 0, y: 0 },
@@ -623,7 +685,7 @@ export function App() {
       kind: "orthographic",
       orientation: topSpec.orientation,
       projectionTier: "FastPreview",
-      displayStyle: "wireframe_color",
+      displayStyle: "wireframe_no_hidden_bw",
       projectionDirection: topDir,
       alignmentLocked: true,
       scale,
@@ -926,6 +988,9 @@ export function App() {
         onCreateThreeViewLayout={() => void handleCreateThreeViewLayout()}
         onOpenTitleBlockDesigner={openTbDesigner}
         onSelectView={(id) => void handleSelectView(id)}
+        onOpenBaseViewDialog={() => setViewDialog({ mode: "create_base" })}
+        onEditView={(id) => setViewDialog({ mode: "edit", viewId: id })}
+        onPasteExcelTable={() => setTableEditor({ open: true, tableId: null })}
       />
       <main className="workspace">
         {leftBrowserOpen && (
@@ -933,6 +998,9 @@ export function App() {
             onSelectView={(id) => void handleSelectView(id)}
             onOpenTitleBlockDesigner={openTbDesigner}
             onOpenDerivedViewDialog={() => setDerivedDialogOpen(true)}
+            onEditView={(id) => setViewDialog({ mode: "edit", viewId: id })}
+            onEditTable={(id) => setTableEditor({ open: true, tableId: id })}
+            onNewExcelTable={() => setTableEditor({ open: true, tableId: null })}
           />
         )}
         <div className="viewport-host">
@@ -940,6 +1008,10 @@ export function App() {
             onCreateDerivedView={handleCreateDerivedView}
             onCancelProjection={() => void handleCancelProjection()}
             onOpenTitleBlockModal={() => openTbDesigner("design")}
+            onOpenBaseViewDialog={() => setViewDialog({ mode: "create_base" })}
+            onEditView={(id) => setViewDialog({ mode: "edit", viewId: id })}
+            onEditTable={(id) => setTableEditor({ open: true, tableId: id })}
+            onPasteExcelTable={() => setTableEditor({ open: true, tableId: null })}
             hud={
               <ViewportHud
                 onChangeOrientation={(o) => void handleChangeOrientation(o)}
@@ -966,6 +1038,21 @@ export function App() {
         onClose={() => setDerivedDialogOpen(false)}
         onCreateView={handleCreateDerivedView}
       />
+      {viewDialog && (
+        <ViewPropertiesDialog
+          mode={viewDialog.mode}
+          viewId={viewDialog.viewId}
+          onClose={() => setViewDialog(null)}
+          onReprojectView={(id) => void handleReprojectView(id)}
+          onCreateBaseView={handleCreateDerivedView}
+        />
+      )}
+      {tableEditor.open && (
+        <TableEditorModal
+          tableId={tableEditor.tableId}
+          onClose={() => setTableEditor({ open: false, tableId: null })}
+        />
+      )}
     </div>
   );
 }

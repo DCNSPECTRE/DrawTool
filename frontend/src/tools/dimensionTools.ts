@@ -112,11 +112,13 @@ export class BaselineDimensionTool implements ICadTool {
   readonly shortcut = "Shift+D";
   private origin: Point2DMm | null = null;
   private stackIdx = 0;
+  private axis: "x" | "y" | null = null;
   private current: Point2DMm | null = null;
 
   onActivate(ctx: ToolContext): void {
     this.origin = null;
     this.stackIdx = 0;
+    this.axis = null;
     this.current = null;
     ctx.setStatusMessage?.("Baseline Dim: click datum origin (Esc=Reset)");
   }
@@ -126,35 +128,46 @@ export class BaselineDimensionTool implements ICadTool {
     if (!this.origin) {
       this.origin = { ...ev.worldMm };
       this.stackIdx = 0;
-      ctx.setStatusMessage?.("Baseline Dim: click target points (Esc=Finish)");
+      this.axis = null;
+      ctx.setStatusMessage?.("Baseline Dim: click target points (orthogonal stacking, Esc=Finish)");
       return;
     }
     const target = { ...ev.worldMm };
-    const dist = Math.hypot(target.x - this.origin.x, target.y - this.origin.y);
-    const pxPerMm = Math.max(ctx.getPxPerMm?.() ?? 0.1, 1e-5);
-    const stepMm = 18 / pxPerMm;
     const dx = target.x - this.origin.x;
     const dy = target.y - this.origin.y;
-    const len = Math.max(dist, 1e-6);
-    const nx = -dy / len;
-    const ny = dx / len;
+    if (!this.axis) {
+      this.axis = Math.abs(dx) >= Math.abs(dy) ? "x" : "y";
+    }
+    const activeViewId = ctx.getActiveViewId?.() ?? 1;
+    const views = ctx.getViews?.() ?? [];
+    const viewScale = Math.max(views.find((v) => v.id === activeViewId)?.scale ?? 0.01, 1e-4);
+    const isSheet = ctx.getWorkspaceMode?.() === "sheet";
+    const stepMm = isSheet
+      ? 6.5 / viewScale
+      : 18 / Math.max(ctx.getPxPerMm?.() ?? 0.1, 1e-5);
     const offset = stepMm * (this.stackIdx + 1);
-    const textPos = {
-      x: 0.5 * (this.origin.x + target.x) + nx * offset,
-      y: 0.5 * (this.origin.y + target.y) + ny * offset,
-    };
+
+    const measured = this.axis === "x" ? Math.abs(dx) : Math.abs(dy);
+    const anchors: [Point2DMm, Point2DMm] =
+      this.axis === "x"
+        ? [this.origin, { x: target.x, y: this.origin.y }]
+        : [this.origin, { x: this.origin.x, y: target.y }];
+    const textPos: Point2DMm =
+      this.axis === "x"
+        ? { x: 0.5 * (this.origin.x + target.x), y: this.origin.y + offset }
+        : { x: this.origin.x - offset, y: 0.5 * (this.origin.y + target.y) };
 
     ctx.addDimension?.({
       id: makeDimId("dim-base"),
-      viewId: ctx.getActiveViewId?.() ?? 1,
+      viewId: activeViewId,
       sheetId: ctx.getActiveSheetId?.(),
       layerId: ctx.getActiveLayerId?.() ?? 0,
       kind: "baseline",
       baselineOriginMm: this.origin,
-      anchorsMm: [this.origin, target],
+      anchorsMm: anchors,
       textPositionMm: textPos,
-      measuredValueMm: dist,
-      precision: 1,
+      measuredValueMm: measured > 1e-4 ? measured : Math.hypot(dx, dy),
+      precision: 2,
     });
     this.stackIdx += 1;
     ctx.requestRender?.();
@@ -169,6 +182,7 @@ export class BaselineDimensionTool implements ICadTool {
     if (ev.key === "Escape" && this.origin) {
       this.origin = null;
       this.stackIdx = 0;
+      this.axis = null;
       this.current = null;
       return true;
     }
@@ -177,7 +191,7 @@ export class BaselineDimensionTool implements ICadTool {
 
   getOverlaySegments(): ToolOverlaySegment[] {
     if (!this.origin || !this.current) return [];
-    return [{ p0: this.origin, p1: this.current, rgba: 0xff22d3ee, dashed: true }];
+    return [{ p0: this.origin, p1: this.current, rgba: 0xff0f172a, dashed: true }];
   }
 }
 

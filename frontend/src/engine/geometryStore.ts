@@ -168,12 +168,32 @@ function projectDemo3DToSnapshot(
     layerId: number;
   }> = [];
 
-  // Normalized studio headlight
-  const lx = 0.32, ly = 0.42, lz = 0.85;
-  const lLen = Math.hypot(lx, ly, lz);
-  const nlx = lx / lLen, nly = ly / lLen, nlz = lz / lLen;
+  // Soft 3-point matte CAD studio lighting matching Autodesk Inventor
+  const k1x = 0.35, k1y = 0.45, k1z = 0.82;
+  const k1Len = Math.hypot(k1x, k1y, k1z);
+  const nk1x = k1x / k1Len, nk1y = k1y / k1Len, nk1z = k1z / k1Len;
+  const k2x = -0.4, k2y = -0.2, k2z = 0.9;
+  const k2Len = Math.hypot(k2x, k2y, k2z);
+  const nk2x = k2x / k2Len, nk2y = k2y / k2Len, nk2z = k2z / k2Len;
 
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+
+  // Store projected solid quads for fast demo edge-occlusion classification
+  const occQuads: Array<{
+    entityId: number;
+    minX: number; maxX: number; minY: number; maxY: number;
+    minZ: number; maxZ: number;
+    pts: Array<[number, number, number]>;
+  }> = [];
+
+  interface RawEdge {
+    x0: number; y0: number; z0: number;
+    x1: number; y1: number; z1: number;
+    rgba: number; layerId: number; entityId: number; lwIndex: number;
+    hidden: boolean; skipOcc: boolean;
+  }
+  const rawEdges: RawEdge[] = [];
 
   for (const b of boxes) {
     const corners: Array<[number, number, number]> = [
@@ -186,17 +206,23 @@ function projectDemo3DToSnapshot(
       xform(b.x0, b.y1, b.z1),
       xform(b.x1, b.y1, b.z1),
     ];
-    const flags = (b.lwIndex << STYLE_LINEWEIGHT_SHIFT) | (b.hidden ? STYLE_FLAG_HIDDEN : 0);
 
     for (const [i0, i1] of BOX_EDGES) {
       const a = corners[i0];
       const c = corners[i1];
       if (Math.hypot(c[0] - a[0], c[1] - a[1]) < 1e-2) continue;
-      segs.push([a[0], a[1], c[0], c[1], b.rgba, b.layerId, b.entityId, flags]);
+      rawEdges.push({
+        x0: a[0], y0: a[1], z0: a[2],
+        x1: c[0], y1: c[1], z1: c[2],
+        rgba: b.rgba, layerId: b.layerId, entityId: b.entityId, lwIndex: b.lwIndex,
+        hidden: Boolean(b.hidden), skipOcc: Boolean(b.skipShade),
+      });
       minX = Math.min(minX, a[0], c[0]);
       minY = Math.min(minY, a[1], c[1]);
       maxX = Math.max(maxX, a[0], c[0]);
       maxY = Math.max(maxY, a[1], c[1]);
+      minZ = Math.min(minZ, a[2], c[2]);
+      maxZ = Math.max(maxZ, a[2], c[2]);
     }
 
     if (!b.skipShade) {
@@ -214,16 +240,78 @@ function projectDemo3DToSnapshot(
         const area2 = Math.abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]));
         if (area2 < 1e-1) continue;
         const nLen = Math.hypot(nx, ny, nz) || 1;
-        const diffuse = 0.42 + 0.58 * Math.abs((nx * nlx + ny * nly + nz * nlz) / nLen);
+        const keyNdl = Math.abs((nx * nk1x + ny * nk1y + nz * nk1z) / nLen);
+        const fillNdl = Math.abs((nx * nk2x + ny * nk2y + nz * nk2z) / nLen);
+        const diffuse = Math.min(1, Math.max(0.62, 0.62 + 0.30 * keyNdl + 0.08 * fillNdl));
         const r = Math.min(255, Math.max(0, Math.round(br * diffuse)));
         const g = Math.min(255, Math.max(0, Math.round(bg * diffuse)));
         const bl = Math.min(255, Math.max(0, Math.round(bb * diffuse)));
         const litRgba = (r | (g << 8) | (bl << 16) | ((ba || 255) << 24)) >>> 0;
         rawTris.push({ p0, p1, p2, zAvg: (p0[2] + p1[2] + p2[2]) / 3, rgba: litRgba, entityId: b.entityId, layerId: b.layerId });
         rawTris.push({ p0, p1: p2, p2: p3, zAvg: (p0[2] + p2[2] + p3[2]) / 3, rgba: litRgba, entityId: b.entityId, layerId: b.layerId });
+
+        occQuads.push({
+          entityId: b.entityId,
+          minX: Math.min(p0[0], p1[0], p2[0], p3[0]),
+          maxX: Math.max(p0[0], p1[0], p2[0], p3[0]),
+          minY: Math.min(p0[1], p1[1], p2[1], p3[1]),
+          maxY: Math.max(p0[1], p1[1], p2[1], p3[1]),
+          minZ: Math.min(p0[2], p1[2], p2[2], p3[2]),
+          maxZ: Math.max(p0[2], p1[2], p2[2], p3[2]),
+          pts: [p0, p1, p2, p3],
+        });
       }
     }
   }
+
+  // Fast midpoint occlusion classification so browser demo matches C++ Z-buffer HLR
+  const pointInQuad2D = (px: number, py: number, pts: Array<[number, number, number]>): boolean => {
+    let pos = 0, neg = 0;
+    for (let i = 0; i < 4; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) & 3];
+      const cross = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+      if (cross > 1e-2) pos++;
+      else if (cross < -1e-2) neg++;
+      if (pos > 0 && neg > 0) return false;
+    }
+    return true;
+  };
+  const quadZAt = (px: number, py: number, pts: Array<[number, number, number]>): number => {
+    const p0 = pts[0], p1 = pts[1], p2 = pts[2];
+    const e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+    const e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+    if (Math.abs(nz) < 1e-5) return Math.max(p0[2], p1[2], p2[2]);
+    return p0[2] - (nx * (px - p0[0]) + ny * (py - p0[1])) / nz;
+  };
+
+  for (const e of rawEdges) {
+    let isHidden = e.hidden;
+    if (!isHidden && !e.skipOcc) {
+      const mx = 0.5 * (e.x0 + e.x1);
+      const my = 0.5 * (e.y0 + e.y1);
+      const mz = 0.5 * (e.z0 + e.z1);
+      for (const q of occQuads) {
+        if (q.maxZ <= mz + 1.5) continue;
+        if (mx < q.minX + 0.5 || mx > q.maxX - 0.5 || my < q.minY + 0.5 || my > q.maxY - 0.5) continue;
+        if (!pointInQuad2D(mx, my, q.pts)) continue;
+        const qz = quadZAt(mx, my, q.pts);
+        const bias = q.entityId === e.entityId ? 2.5 : 1.0;
+        if (qz > mz + bias) {
+          isHidden = true;
+          break;
+        }
+      }
+    }
+    const flags = (e.lwIndex << STYLE_LINEWEIGHT_SHIFT) | (isHidden ? STYLE_FLAG_HIDDEN : 0);
+    segs.push([e.x0, e.y0, e.x1, e.y1, e.rgba, e.layerId, e.entityId, flags]);
+  }
+
+  // Draw order: hidden first, visible on top
+  segs.sort((a, b) => (a[7] & STYLE_FLAG_HIDDEN) - (b[7] & STYLE_FLAG_HIDDEN));
 
   rawTris.sort((a, b) => a.zAvg - b.zAvg);
 
@@ -246,13 +334,16 @@ function projectDemo3DToSnapshot(
   }
 
   if (!Number.isFinite(minX)) {
-    minX = 0; minY = 0; maxX = 48000; maxY = 24000;
+    minX = 0; minY = 0; maxX = 48000; maxY = 24000; minZ = 0; maxZ = 9000;
   }
   const ox = 0.5 * (minX + maxX);
   const oy = 0.5 * (minY + maxY);
+  const zSpan = Math.max(maxZ - minZ, 1e-3);
+  const normZ = (z: number) => Math.max(0, Math.min(1, (maxZ - z) / zSpan));
 
   const nt = rawTris.length;
   const triCoords = new Float32Array(nt * 6);
+  const triZ = new Float32Array(nt * 3);
   const triRgba = new Uint32Array(nt);
   const triEnt = new Uint32Array(nt);
   const triLay = new Uint32Array(nt);
@@ -264,6 +355,9 @@ function projectDemo3DToSnapshot(
     triCoords[i * 6 + 3] = t.p1[1] - oy;
     triCoords[i * 6 + 4] = t.p2[0] - ox;
     triCoords[i * 6 + 5] = t.p2[1] - oy;
+    triZ[i * 3 + 0] = normZ(t.p0[2]);
+    triZ[i * 3 + 1] = normZ(t.p1[2]);
+    triZ[i * 3 + 2] = normZ(t.p2[2]);
     triRgba[i] = t.rgba;
     triEnt[i] = t.entityId;
     triLay[i] = t.layerId;
@@ -275,6 +369,7 @@ function projectDemo3DToSnapshot(
     originXMm: ox,
     originYMm: oy,
     coordsRelF32: triCoords,
+    zRelF32: triZ,
     rgba: triRgba,
     entityIds: triEnt,
     layerIds: triLay,

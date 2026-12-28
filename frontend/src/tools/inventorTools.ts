@@ -1,3 +1,4 @@
+import { computeViewFrameSizeForScale } from "@/engine/sheetLayout";
 import { computeAuxiliaryViewMatrix, computeProjectedViewSpec } from "@/engine/viewPresets";
 import type { Point2DMm, ProjectionDirection } from "@/types/cad";
 import type {
@@ -32,24 +33,48 @@ export class ProjectedViewTool implements ICadTool {
   readonly shortcut = "Shift+P";
   private hoverSheetPt: Point2DMm | null = null;
   private parentRect: { x: number; y: number; width: number; height: number } | null = null;
+  private fittedSize: { width: number; height: number } = { width: 120, height: 84 };
   private lastStd: "third_angle" | "first_angle" = "third_angle";
+
+  private updateGhostSize(ctx: ToolContext): void {
+    const views = ctx.getViews?.() ?? [];
+    const activeId = ctx.getActiveViewId?.() ?? 1;
+    const parent = views.find((v) => v.id === activeId) ?? views[0];
+    const bbox = ctx.getModelBbox2d?.(parent?.id);
+    if (bbox && parent) {
+      this.fittedSize = computeViewFrameSizeForScale(bbox, parent.scale, 40);
+    } else if (this.parentRect) {
+      this.fittedSize = {
+        width: Math.max(40, Math.min(this.parentRect.width, 180)),
+        height: Math.max(40, Math.min(this.parentRect.height, 130)),
+      };
+    }
+  }
 
   onActivate(ctx: ToolContext): void {
     this.hoverSheetPt = null;
     this.parentRect = ctx.getActiveViewRectMm?.() ?? null;
     this.lastStd = ctx.getProjectionStandard?.() ?? "third_angle";
+    this.updateGhostSize(ctx);
     ctx.setStatusMessage?.(
-      `Projected View (${this.lastStd === "third_angle" ? "3rd Angle" : "1st Angle"}): click side or diagonal around active view to place`
+      `Projected View (${this.lastStd === "third_angle" ? "3rd Angle" : "1st Angle"}): click around view to place (Esc/Enter/RMB=Done)`
     );
   }
 
   onPointerMove(ev: PointerEventMm, ctx: ToolContext): void {
     this.parentRect = ctx.getActiveViewRectMm?.() ?? null;
     this.lastStd = ctx.getProjectionStandard?.() ?? "third_angle";
+    this.updateGhostSize(ctx);
     this.hoverSheetPt = ev.sheetMm ?? ev.worldMm;
   }
 
   onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    if (ev.button === 2) {
+      this.hoverSheetPt = null;
+      ctx.setActiveTool?.("select");
+      ctx.setStatusMessage?.("Projected View finished");
+      return;
+    }
     if (ev.button !== 0) return;
     const views = ctx.getViews?.() ?? [];
     const activeId = ctx.getActiveViewId?.() ?? 1;
@@ -66,17 +91,17 @@ export class ProjectedViewTool implements ICadTool {
     const dir = classifyDirection(pt.x - pcx, pt.y - pcy);
     const std = ctx.getProjectionStandard?.() ?? "third_angle";
     const spec = computeProjectedViewSpec(parent.viewMatrix, dir, std);
+    this.updateGhostSize(ctx);
+    const { width: w, height: h } = this.fittedSize;
 
-    const w = Math.max(40, Math.min(pRect.width, 180));
-    const h = Math.max(40, Math.min(pRect.height, 130));
     ctx.createDerivedView?.({
       sheetId: ctx.getActiveSheetId?.() ?? parent.sheetId,
-      name: `${spec.label} (from ${parent.name})`,
+      name: spec.label,
       label: spec.label.toUpperCase(),
       kind: spec.kind,
       orientation: spec.orientation,
       projectionTier: parent.projectionTier,
-      displayStyle: parent.displayStyle ?? "wireframe_color",
+      displayStyle: parent.displayStyle ?? "wireframe_no_hidden_bw",
       scale: parent.scale,
       originMm: { x: 0, y: 0 },
       viewMatrix: spec.matrix,
@@ -85,7 +110,8 @@ export class ProjectedViewTool implements ICadTool {
       alignmentLocked: spec.alignmentLocked,
       projectionDirection: dir,
       showLabel: true,
-      showBorder: true,
+      showZoneRef: true,
+      showBorder: false,
       viewportRectMm: {
         x: Number((pt.x - w * 0.5).toFixed(2)),
         y: Number((pt.y - h * 0.5).toFixed(2)),
@@ -94,10 +120,19 @@ export class ProjectedViewTool implements ICadTool {
       },
     });
     ctx.setStatusMessage?.(
-      `Placed ${spec.label} view (${std === "third_angle" ? "3rd" : "1st"} angle${spec.alignmentLocked ? ", aligned" : ", free"})`
+      `Placed ${spec.label} view — click another direction or press Esc/Enter/RMB to finish`
     );
-    this.hoverSheetPt = null;
     ctx.requestRender?.();
+  }
+
+  onKeyDown(ev: KeyEventInfo, ctx: ToolContext): boolean {
+    if (ev.key === "Escape" || ev.key === "Enter") {
+      this.hoverSheetPt = null;
+      ctx.setActiveTool?.("select");
+      ctx.setStatusMessage?.("Projected View finished");
+      return true;
+    }
+    return false;
   }
 
   getPreviewAnnotations(): ToolPreviewAnnotation[] {
@@ -109,15 +144,17 @@ export class ProjectedViewTool implements ICadTool {
       this.lastStd === "third_angle"
         ? { above: "TOP", below: "BOTTOM", right: "RIGHT", left: "LEFT", iso_ne: "ISO NE", iso_nw: "ISO NW", iso_se: "ISO SE", iso_sw: "ISO SW" }
         : { above: "BOTTOM", below: "TOP", right: "LEFT", left: "RIGHT", iso_ne: "ISO NE", iso_nw: "ISO NW", iso_se: "ISO SE", iso_sw: "ISO SW" };
-    const hw = Math.min(60, this.parentRect.width * 0.42);
-    const hh = Math.min(42, this.parentRect.height * 0.42);
+    const hw = this.fittedSize.width * 0.5;
+    const hh = this.fittedSize.height * 0.5;
     const c = this.hoverSheetPt;
     return [
       {
         kind: "polyline",
+        space: "sheet",
         closed: true,
         dashed: true,
-        rgba: 0xffd79606,
+        rgba: 0xff0f172a,
+        fillRgba: 0x140f172a,
         points: [
           { x: c.x - hw, y: c.y - hh },
           { x: c.x + hw, y: c.y - hh },
@@ -127,10 +164,11 @@ export class ProjectedViewTool implements ICadTool {
       },
       {
         kind: "text",
+        space: "sheet",
         positionMm: { x: c.x, y: c.y },
         text: `${labelMap[dir]} (${this.lastStd === "third_angle" ? "3rd" : "1st"})`,
-        fontSizeMm: 4,
-        rgba: 0xff0369a1,
+        fontSizeMm: 3.5,
+        rgba: 0xff0f172a,
       },
     ];
   }

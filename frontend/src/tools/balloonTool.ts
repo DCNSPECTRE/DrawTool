@@ -1,6 +1,7 @@
 import { nextBalloonItemNumber, snapBalloonToMagneticLine } from "@/engine/balloonLayout";
 import { buildBomWithNodeIndex } from "@/engine/bomGenerator";
 import { useDocumentStore } from "@/store/documentStore";
+import { useViewportStore } from "@/store/viewportStore";
 import type { BalloonCallout, BalloonShape, Point2DMm } from "@/types/cad";
 import type {
   ICadTool,
@@ -30,6 +31,7 @@ export class BalloonTool implements ICadTool {
   private targetPt: Point2DMm | null = null;
   private targetNodeId: number | undefined;
   private resolvedItemNumber = 1;
+  private resolvedCustomLabel: string | undefined;
   private resolvedQuantity: number | undefined;
   private currentBubble: Point2DMm | null = null;
   private snappedLineId: string | undefined;
@@ -59,48 +61,68 @@ export class BalloonTool implements ICadTool {
   onActivate(ctx: ToolContext): void {
     this.targetPt = null;
     this.targetNodeId = undefined;
+    this.resolvedCustomLabel = undefined;
     this.currentBubble = null;
     this.snappedLineId = undefined;
-    ctx.setStatusMessage?.("Balloon: click part edge target (then bubble position, Esc=Cancel)");
+    const draft = useViewportStore.getState().balloonDraft;
+    ctx.setStatusMessage?.(
+      draft.mode === "custom"
+        ? `Balloon [${draft.nextLabel}]: click target edge, then bubble position (Esc=Cancel)`
+        : "Balloon (BOM): click part edge target, then bubble position (Esc=Cancel)"
+    );
   }
 
   onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
     if (ev.button !== 0) return;
 
+    const draft = useViewportStore.getState().balloonDraft;
     if (!this.targetPt) {
       this.targetPt = { ...ev.worldMm };
       this.currentBubble = { ...ev.worldMm };
       const hit = ctx.hitTestEntity(ev.worldMm);
       this.targetNodeId = hit !== null ? hit : undefined;
-
       const existing = this.getExistingBalloons();
-      if (this.targetNodeId !== undefined) {
-        const bomInfo = this.resolveNodeInfo(this.targetNodeId);
-        if (bomInfo) {
-          this.resolvedItemNumber = bomInfo.itemNumber;
-          this.resolvedQuantity = bomInfo.quantity;
+
+      if (draft.mode === "custom") {
+        const lbl = draft.nextLabel.trim() || String(nextBalloonItemNumber(existing));
+        this.resolvedCustomLabel = lbl;
+        this.resolvedItemNumber = /^\d+$/.test(lbl)
+          ? Number.parseInt(lbl, 10)
+          : nextBalloonItemNumber(existing);
+        this.resolvedQuantity = undefined;
+        ctx.setStatusMessage?.(`Balloon "${lbl}": click bubble center`);
+      } else {
+        this.resolvedCustomLabel = undefined;
+        if (this.targetNodeId !== undefined) {
+          const bomInfo = this.resolveNodeInfo(this.targetNodeId);
+          if (bomInfo) {
+            this.resolvedItemNumber = bomInfo.itemNumber;
+            this.resolvedQuantity = bomInfo.quantity;
+          } else {
+            this.resolvedItemNumber = nextBalloonItemNumber(existing);
+            this.resolvedQuantity = undefined;
+          }
         } else {
           this.resolvedItemNumber = nextBalloonItemNumber(existing);
           this.resolvedQuantity = undefined;
         }
-      } else {
-        this.resolvedItemNumber = nextBalloonItemNumber(existing);
-        this.resolvedQuantity = undefined;
+        ctx.setStatusMessage?.(`Balloon #${this.resolvedItemNumber}: click bubble center`);
       }
-
-      ctx.setStatusMessage?.(`Balloon #${this.resolvedItemNumber}: click bubble center`);
       return;
     }
 
     const tolMm = 14 / Math.max(ctx.getPxPerMm?.() ?? 0.05, 1e-6);
     const snapped = snapBalloonToMagneticLine(ev.worldMm, this.getExistingBalloons(), tolMm);
+    const effectiveShape = this.opts.shape ?? draft.shape ?? this.shape;
     const callout: BalloonCallout = {
       id: makeBalloonId(),
       viewId: ctx.getActiveViewId?.() ?? 1,
       sheetId: ctx.getActiveSheetId?.(),
       layerId: ctx.getActiveLayerId?.() ?? 0,
       itemNumber: this.resolvedItemNumber,
-      shape: this.shape,
+      ...(this.resolvedCustomLabel !== undefined ? { customLabel: this.resolvedCustomLabel } : {}),
+      shape: effectiveShape,
+      leaderStyle: draft.leaderStyle,
       leaderTargetMm: this.targetPt,
       bubbleCenterMm: snapped.pointMm,
       ...(this.targetNodeId !== undefined ? { xcafNodeId: this.targetNodeId } : {}),
@@ -108,8 +130,14 @@ export class BalloonTool implements ICadTool {
       ...(this.resolvedQuantity !== undefined ? { quantity: this.resolvedQuantity } : {}),
     };
     ctx.addBalloon?.(callout);
+    if (draft.mode === "custom" && draft.autoIncrement) {
+      useViewportStore.getState().advanceBalloonDraftLabel();
+      const next = useViewportStore.getState().balloonDraft.nextLabel;
+      ctx.setStatusMessage?.(`Placed balloon "${this.resolvedCustomLabel}" — next label: "${next}"`);
+    }
     this.targetPt = null;
     this.targetNodeId = undefined;
+    this.resolvedCustomLabel = undefined;
     this.currentBubble = null;
     this.snappedLineId = undefined;
     ctx.requestRender?.();

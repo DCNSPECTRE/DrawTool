@@ -20,7 +20,12 @@ const DEFAULT_BOM_COLUMNS: BomTableColumn[] = [
   { key: "massKg", header: "MASS", widthMm: 18 },
 ];
 
-export function BomTablePanel() {
+export interface BomTablePanelProps {
+  onEditTable?: (tableId: string) => void;
+  onNewExcelTable?: () => void;
+}
+
+export function BomTablePanel({ onEditTable, onNewExcelTable }: BomTablePanelProps = {}) {
   const doc = useDocumentStore((s) => s.doc);
   const setBomOverride = useDocumentStore((s) => s.setBomOverride);
   const upsertBomTable = useDocumentStore((s) => s.upsertBomTable);
@@ -432,11 +437,19 @@ export function BomTablePanel() {
               <button className="btn-mini" onClick={() => createPresetTable("equipment")}>
                 + Equipment
               </button>
+              <button
+                type="button"
+                className="btn-mini"
+                onClick={() => onNewExcelTable?.()}
+                title="Paste Excel / Google Sheets / CSV cells into a new table"
+              >
+                Paste Excel
+              </button>
             </div>
           </div>
 
           {doc.customTables.length === 0 ? (
-            <div className="empty-hint">Add a preset table to place and edit it on the sheet.</div>
+            <div className="empty-hint">Add a preset table or paste from Excel to place and edit it on the sheet.</div>
           ) : (
             <>
               <div className="panel-actions" style={{ flexWrap: "wrap", padding: "0 6px" }}>
@@ -462,6 +475,14 @@ export function BomTablePanel() {
                       onChange={(e) => updateCustomTable(activeTable.id, { title: e.target.value })}
                       placeholder="Table title"
                     />
+                    <button
+                      type="button"
+                      className="btn-mini"
+                      onClick={() => onEditTable?.(activeTable.id)}
+                      title="Open full Table Editor & Excel Paste modal"
+                    >
+                      Edit Grid…
+                    </button>
                     <button
                       type="button"
                       className="btn-mini"

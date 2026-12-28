@@ -197,6 +197,21 @@ export function LayerManagerPanel() {
                       </option>
                     ))}
                   </select>
+                  <select
+                    className="mini-select"
+                    value={String(Math.round((layer.opacity ?? 1) * 100))}
+                    onChange={(e) => {
+                      const pct = Number(e.target.value);
+                      updateLayer(layer.id, { opacity: pct >= 100 ? undefined : pct / 100 });
+                    }}
+                    title="Layer Opacity"
+                  >
+                    <option value="100">100%</option>
+                    <option value="75">75%</option>
+                    <option value="50">50%</option>
+                    <option value="30">30%</option>
+                    <option value="15">15%</option>
+                  </select>
                 </div>
               </li>
             );

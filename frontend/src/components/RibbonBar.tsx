@@ -38,6 +38,7 @@ import {
 import { alignBalloonsMagnetically, generateAutoBalloons } from "@/engine/balloonLayout";
 import { buildBomTable, buildBomWithNodeIndex } from "@/engine/bomGenerator";
 import { geometryStore } from "@/engine/geometryStore";
+import { createInventorIsoTitleBlock } from "@/engine/titleBlockEngine";
 import {
   CAD_SCALE_PRESETS,
   formatScaleRatio,
@@ -72,6 +73,9 @@ export interface RibbonBarProps {
   onCreateThreeViewLayout: () => void;
   onOpenTitleBlockDesigner: (initialTab?: "design" | "import" | "page") => void;
   onSelectView: (viewId: number) => void;
+  onOpenBaseViewDialog?: () => void;
+  onEditView?: (viewId: number) => void;
+  onPasteExcelTable?: () => void;
 }
 
 const TABS: Array<{ id: RibbonTab; label: string }> = [
@@ -109,6 +113,9 @@ export function RibbonBar({
   onCreateThreeViewLayout,
   onOpenTitleBlockDesigner,
   onSelectView,
+  onOpenBaseViewDialog,
+  onEditView,
+  onPasteExcelTable,
 }: RibbonBarProps) {
   const ribbonTab = useViewportStore((s) => s.ribbonTab);
   const setRibbonTab = useViewportStore((s) => s.setRibbonTab);
@@ -521,6 +528,15 @@ export function RibbonBar({
                   <span className="rib-icon"><IconCube /></span>
                   <span className="rib-label">{isTauriRuntime() ? "Base Model" : "Reload Demo"}</span>
                 </button>
+                <button
+                  type="button"
+                  className="rib-btn accent"
+                  onClick={() => onOpenBaseViewDialog?.()}
+                  title="Place a new Base View on the active sheet"
+                >
+                  <span className="rib-icon"><IconCube /></span>
+                  <span className="rib-label">Base View</span>
+                </button>
                 {toolBtn("projected_view", "Projected", <IconSheet />, "Place Projected Orthographic/Iso View (Shift+P)")}
                 <button
                   type="button"
@@ -536,6 +552,16 @@ export function RibbonBar({
                 {toolBtn("section_view", "Section", <IconSection />, "Section View (X)")}
                 {toolBtn("detail_view", "Detail", <IconDetail />, "Detail View (T)")}
                 {toolBtn("break_view", "Break", <IconBreak />, "Break View (J)")}
+                <button
+                  type="button"
+                  className="rib-btn"
+                  disabled={!activeView}
+                  onClick={() => activeView && onEditView?.(activeView.id)}
+                  title="Edit active view properties (scale, style, orientation, boundary)"
+                >
+                  <span className="rib-icon"><IconSheet /></span>
+                  <span className="rib-label">Edit View</span>
+                </button>
                 <button type="button" className="rib-btn" onClick={onOpenDerivedViewDialog}>
                   <span className="rib-icon"><IconSheet /></span>
                   <span className="rib-label">Derived…</span>
@@ -844,6 +870,15 @@ export function RibbonBar({
                   <span className="rib-icon"><IconTable /></span>
                   <span className="rib-label">+ Custom Table</span>
                 </button>
+                <button
+                  type="button"
+                  className="rib-btn accent"
+                  onClick={() => onPasteExcelTable?.()}
+                  title="Paste Excel / Google Sheets / CSV cells into a wrapped sheet table"
+                >
+                  <span className="rib-icon"><IconTable /></span>
+                  <span className="rib-label">Paste Excel Table</span>
+                </button>
               </div>
               <div className="rib-panel-title">Engineering Tables</div>
             </div>
@@ -857,6 +892,30 @@ export function RibbonBar({
                 <button type="button" className="rib-btn accent" onClick={() => onOpenTitleBlockDesigner("design")}>
                   <span className="rib-icon"><IconSheet /></span>
                   <span className="rib-label">Title Block Designer</span>
+                </button>
+                <button
+                  type="button"
+                  className="rib-btn accent"
+                  onClick={() => {
+                    updateSheet(activeSheet.id, {
+                      paperStandard: "ISO_A1",
+                      widthMm: 841,
+                      heightMm: 594,
+                    });
+                    updateTitleBlock(activeSheet.id, createInventorIsoTitleBlock());
+                    setWorkspaceMode("sheet", activeSheet.id);
+                    const canvas = document.querySelector<HTMLCanvasElement>(".cad-canvas");
+                    if (canvas && canvas.clientWidth > 0 && canvas.clientHeight > 0) {
+                      useViewportStore
+                        .getState()
+                        .fitBounds([0, 0, 841, 594], canvas.clientWidth, canvas.clientHeight);
+                    }
+                    setStatus("Applied Inventor A1 (12×8 zone grid) title block");
+                  }}
+                  title="Switch sheet to ISO A1 (841×594mm) with Inventor 12×8 zone grid title block"
+                >
+                  <span className="rib-icon"><IconSheet /></span>
+                  <span className="rib-label">Inventor A1 (12×8)</span>
                 </button>
                 <button type="button" className="rib-btn" onClick={() => onOpenTitleBlockDesigner("import")}>
                   <span className="rib-icon"><IconImport /></span>
