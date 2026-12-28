@@ -60,6 +60,15 @@ const TOOL_BUTTONS: Array<{ group: string; items: Array<{ id: ToolId; label: str
       { id: "break_view", label: "Break", title: "J" },
     ],
   },
+  {
+    group: "Annotate",
+    items: [
+      { id: "rev_cloud", label: "Cloud", title: "U — Revision Cloud (drag box or click vertices)" },
+      { id: "rev_cloud_reverse", label: "Rev Cloud", title: "Shift+U — Reverse Cloud (inward arcs)" },
+      { id: "leader_note", label: "Leader", title: "N — Leader Note" },
+      { id: "text_note", label: "Note", title: "Shift+N — Text Note" },
+    ],
+  },
 ];
 
 export function Toolbar({
@@ -88,7 +97,76 @@ export function Toolbar({
   const redoCount = useDocumentStore((s) => s.redoStack.length);
   const views = useDocumentStore((s) => s.doc.views);
   const activeViewId = useDocumentStore((s) => s.doc.activeViewId);
+  const activeSheetId = useDocumentStore((s) => s.doc.activeSheetId);
+  const sheets = useDocumentStore((s) => s.doc.sheets);
+  const addScaleBar = useDocumentStore((s) => s.addScaleBar);
+  const addCompass = useDocumentStore((s) => s.addCompass);
+  const upsertCustomTable = useDocumentStore((s) => s.upsertCustomTable);
+  const setWorkspaceMode = useViewportStore((s) => s.setWorkspaceMode);
+  const setSelection = useViewportStore((s) => s.setSelection);
+  const setStatusMessage = useViewportStore((s) => s.setStatusMessage);
   const activeView = views.find((v) => v.id === activeViewId) ?? views[0];
+  const activeSheet = sheets.find((s) => s.id === activeSheetId) ?? sheets[0];
+
+  const handleInsertScaleBar = () => {
+    if (!activeSheet) return;
+    setWorkspaceMode("sheet", activeSheet.id);
+    const id = `sb-${Date.now().toString(36)}`;
+    addScaleBar({
+      id,
+      sheetId: activeSheet.id,
+      viewId: activeView?.id,
+      originMm: { x: 40, y: 24 },
+      widthMm: 100,
+      heightMm: 4.5,
+      divisions: 4,
+      units: "m",
+      style: "alternating",
+    });
+    setSelection({ kind: "scale_bar", id });
+    setStatusMessage("Scale bar added — drag to reposition on sheet");
+  };
+
+  const handleInsertCompass = () => {
+    if (!activeSheet) return;
+    setWorkspaceMode("sheet", activeSheet.id);
+    const id = `cmp-${Date.now().toString(36)}`;
+    addCompass({
+      id,
+      sheetId: activeSheet.id,
+      originMm: { x: Math.max(60, activeSheet.widthMm - 60), y: Math.max(80, activeSheet.heightMm - 60) },
+      radiusMm: 16,
+      rotationDeg: 0,
+      style: "north_arrow",
+      label: "N",
+    });
+    setSelection({ kind: "compass", id });
+    setStatusMessage("Compass added — drag to reposition or rotate in Properties");
+  };
+
+  const handleInsertCustomTable = () => {
+    if (!activeSheet) return;
+    setWorkspaceMode("sheet", activeSheet.id);
+    const id = `tbl-${Date.now().toString(36)}`;
+    upsertCustomTable({
+      id,
+      sheetId: activeSheet.id,
+      title: "Custom Table",
+      originMm: { x: 40, y: Math.max(100, activeSheet.heightMm - 80) },
+      columns: [
+        { id: "c1", header: "Col A", widthMm: 30 },
+        { id: "c2", header: "Col B", widthMm: 45 },
+        { id: "c3", header: "Notes", widthMm: 40 },
+      ],
+      rows: [
+        ["1", "", ""],
+        ["2", "", ""],
+      ],
+      rowHeightMm: 6.5,
+    });
+    setSelection({ kind: "custom_table", id });
+    setStatusMessage("Custom table added — drag on sheet or edit in Tables / Properties");
+  };
 
   const [zMinDraft, setZMinDraft] = useState(String(activeView?.zCut.zMinMm ?? 1000));
   const [zMaxDraft, setZMaxDraft] = useState(String(activeView?.zCut.zMaxMm ?? 2500));
@@ -140,6 +218,9 @@ export function Toolbar({
           <span className="toolbar-sep" />
           <button className="btn" disabled={isBusy} onClick={() => onExportVector("dxf")}>
             DXF
+          </button>
+          <button className="btn" disabled={isBusy} onClick={() => onExportVector("dwg")} title="Export AutoCAD DWG (requires ODA File Converter or dxf2dwg)">
+            DWG
           </button>
           <button className="btn" disabled={isBusy} onClick={() => onExportVector("svg")}>
             SVG
@@ -249,6 +330,18 @@ export function Toolbar({
         <button className="btn btn-compact" onClick={onOpenDerivedViewDialog}>
           Derived View…
         </button>
+        <div className="toolbar-group">
+          <span className="group-label">Sheet</span>
+          <button className="btn btn-compact" onClick={handleInsertScaleBar} title="Add movable scale bar to sheet">
+            + Scale Bar
+          </button>
+          <button className="btn btn-compact" onClick={handleInsertCompass} title="Add movable north arrow / compass to sheet">
+            + Compass
+          </button>
+          <button className="btn btn-compact" onClick={handleInsertCustomTable} title="Add movable custom table to sheet">
+            + Table
+          </button>
+        </div>
 
         <div className="toolbar-group push-right">
           <button

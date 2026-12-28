@@ -157,17 +157,27 @@ export interface SheetViewportTransformResult {
   originMm: Point2DMm;
   scale: number;
   clipRectMm: [number, number, number, number];
+  /** Tight bounding box of the projected model on the sheet (mm), used for hover-only boundary */
+  viewBoxRectMm: SheetRectMm;
 }
 
 export function computeSheetViewportTransform(
   layout: SheetLayoutGeometry,
-  activeView?: Pick<DrawingView, "scale">,
+  activeView?: Pick<DrawingView, "scale" | "sheetOffsetMm">,
   modelBbox2d?: readonly [number, number, number, number]
 ): SheetViewportTransformResult {
   const vr = layout.viewportRect;
-  let originX = vr.x + vr.width * 0.5;
-  let originY = vr.y + vr.height * 0.5;
+  const offX = activeView?.sheetOffsetMm?.x ?? 0;
+  const offY = activeView?.sheetOffsetMm?.y ?? 0;
+  let originX = vr.x + vr.width * 0.5 + offX;
+  let originY = vr.y + vr.height * 0.5 + offY;
   let scale = activeView?.scale && activeView.scale > 0 ? activeView.scale : 0.01;
+  let viewBoxRectMm: SheetRectMm = {
+    x: vr.x + offX,
+    y: vr.y + offY,
+    width: vr.width,
+    height: vr.height,
+  };
 
   if (modelBbox2d && modelBbox2d[2] > modelBbox2d[0] && modelBbox2d[3] > modelBbox2d[1]) {
     const spanX = Math.max(modelBbox2d[2] - modelBbox2d[0], 1e-3);
@@ -179,13 +189,26 @@ export function computeSheetViewportTransform(
         : fitScale;
     const cx = 0.5 * (modelBbox2d[0] + modelBbox2d[2]);
     const cy = 0.5 * (modelBbox2d[1] + modelBbox2d[3]);
-    originX = vr.x + vr.width * 0.5 - cx * scale;
-    originY = vr.y + vr.height * 0.5 - cy * scale;
+    originX = vr.x + vr.width * 0.5 - cx * scale + offX;
+    originY = vr.y + vr.height * 0.5 - cy * scale + offY;
+
+    const padMm = 6;
+    const minSx = originX + modelBbox2d[0] * scale - padMm;
+    const minSy = originY + modelBbox2d[1] * scale - padMm;
+    const maxSx = originX + modelBbox2d[2] * scale + padMm;
+    const maxSy = originY + modelBbox2d[3] * scale + padMm;
+    viewBoxRectMm = {
+      x: minSx,
+      y: minSy,
+      width: Math.max(20, maxSx - minSx),
+      height: Math.max(20, maxSy - minSy),
+    };
   }
 
   return {
     originMm: { x: originX, y: originY },
     scale,
     clipRectMm: [vr.x, vr.y, vr.x + vr.width, vr.y + vr.height],
+    viewBoxRectMm,
   };
 }

@@ -29,18 +29,30 @@ export class SketchLineTool implements ICadTool {
   readonly label = "Line";
   readonly shortcut = "L";
   private start: Point2DMm | null = null;
+  private startScreen: { x: number; y: number } | null = null;
   private current: Point2DMm | null = null;
 
   onActivate(ctx: ToolContext): void {
     this.start = null;
+    this.startScreen = null;
     this.current = null;
-    ctx.setStatusMessage?.("Line: click start point (Shift=Ortho, Esc=Cancel)");
+    const hint = "Line: click or drag start → end (Shift=Ortho, Esc=Cancel)";
+    ctx.setStatusMessage?.(hint);
+    ctx.setActiveToolHint?.(hint);
+  }
+
+  onDeactivate(ctx: ToolContext): void {
+    this.start = null;
+    this.startScreen = null;
+    this.current = null;
+    ctx.setActiveToolHint?.(null);
   }
 
   onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
     if (ev.button !== 0) return;
     if (!this.start) {
       this.start = { ...ev.worldMm };
+      this.startScreen = { x: ev.screenX, y: ev.screenY };
       this.current = { ...ev.worldMm };
       ctx.setStatusMessage?.("Line: click end point");
       return;
@@ -58,6 +70,29 @@ export class SketchLineTool implements ICadTool {
       });
     }
     this.start = null;
+    this.startScreen = null;
+    this.current = null;
+    ctx.requestRender?.();
+  }
+
+  onPointerUp(ev: PointerEventMm, ctx: ToolContext): void {
+    if (!this.start || !this.startScreen) return;
+    const dragPx = Math.hypot(ev.screenX - this.startScreen.x, ev.screenY - this.startScreen.y);
+    if (dragPx <= 8) return;
+    const end = applyOrthoConstraint(this.start, ev.worldMm, ev.shiftKey);
+    if (Math.hypot(end.x - this.start.x, end.y - this.start.y) > 1e-4) {
+      ctx.addSketchEntity?.({
+        kind: "line",
+        id: makeId("line"),
+        layerId: ctx.getActiveLayerId?.() ?? 0,
+        viewId: ctx.getActiveViewId?.(),
+        sheetId: ctx.getActiveSheetId?.(),
+        p0: this.start,
+        p1: end,
+      });
+    }
+    this.start = null;
+    this.startScreen = null;
     this.current = null;
     ctx.requestRender?.();
   }
@@ -70,6 +105,7 @@ export class SketchLineTool implements ICadTool {
   onKeyDown(ev: KeyEventInfo): boolean {
     if (ev.key === "Escape" && this.start) {
       this.start = null;
+      this.startScreen = null;
       this.current = null;
       return true;
     }
@@ -79,6 +115,23 @@ export class SketchLineTool implements ICadTool {
   getOverlaySegments(): ToolOverlaySegment[] {
     if (!this.start || !this.current) return [];
     return [{ p0: this.start, p1: this.current, rgba: 0xff38bdf8, dashed: true }];
+  }
+
+  getPreviewAnnotations(): ToolPreviewAnnotation[] {
+    if (!this.start || !this.current) return [];
+    const len = Math.hypot(this.current.x - this.start.x, this.current.y - this.start.y);
+    if (len < 1e-3) return [];
+    return [
+      {
+        kind: "text",
+        positionMm: {
+          x: 0.5 * (this.start.x + this.current.x),
+          y: 0.5 * (this.start.y + this.current.y),
+        },
+        text: `L = ${len.toFixed(1)} mm`,
+        rgba: 0xff38bdf8,
+      },
+    ];
   }
 }
 
@@ -140,12 +193,22 @@ export class SketchPolylineTool implements ICadTool {
       this.commit(true, ctx);
       return true;
     }
+    if (ev.key === "Backspace") {
+      this.points.pop();
+      return true;
+    }
     if (ev.key === "Escape") {
       this.points = [];
       this.current = null;
       return true;
     }
     return false;
+  }
+
+  onDoubleClick(_ev: PointerEventMm, ctx: ToolContext): void {
+    if (this.points.length >= 2) {
+      this.commit(false, ctx);
+    }
   }
 
   getOverlaySegments(): ToolOverlaySegment[] {
@@ -170,18 +233,30 @@ export class SketchRectTool implements ICadTool {
   readonly label = "Rectangle";
   readonly shortcut = "R";
   private p0: Point2DMm | null = null;
+  private startScreen: { x: number; y: number } | null = null;
   private current: Point2DMm | null = null;
 
   onActivate(ctx: ToolContext): void {
     this.p0 = null;
+    this.startScreen = null;
     this.current = null;
-    ctx.setStatusMessage?.("Rectangle: click first corner");
+    const hint = "Rectangle: click or drag opposite corners (Esc=Cancel)";
+    ctx.setStatusMessage?.(hint);
+    ctx.setActiveToolHint?.(hint);
+  }
+
+  onDeactivate(ctx: ToolContext): void {
+    this.p0 = null;
+    this.startScreen = null;
+    this.current = null;
+    ctx.setActiveToolHint?.(null);
   }
 
   onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
     if (ev.button !== 0) return;
     if (!this.p0) {
       this.p0 = { ...ev.worldMm };
+      this.startScreen = { x: ev.screenX, y: ev.screenY };
       this.current = { ...ev.worldMm };
       ctx.setStatusMessage?.("Rectangle: click opposite corner");
       return;
@@ -198,6 +273,28 @@ export class SketchRectTool implements ICadTool {
       });
     }
     this.p0 = null;
+    this.startScreen = null;
+    this.current = null;
+    ctx.requestRender?.();
+  }
+
+  onPointerUp(ev: PointerEventMm, ctx: ToolContext): void {
+    if (!this.p0 || !this.startScreen) return;
+    const dragPx = Math.hypot(ev.screenX - this.startScreen.x, ev.screenY - this.startScreen.y);
+    if (dragPx <= 8) return;
+    if (Math.abs(ev.worldMm.x - this.p0.x) > 1e-4 && Math.abs(ev.worldMm.y - this.p0.y) > 1e-4) {
+      ctx.addSketchEntity?.({
+        kind: "rectangle",
+        id: makeId("rect"),
+        layerId: ctx.getActiveLayerId?.() ?? 0,
+        viewId: ctx.getActiveViewId?.(),
+        sheetId: ctx.getActiveSheetId?.(),
+        p0: this.p0,
+        p1: { ...ev.worldMm },
+      });
+    }
+    this.p0 = null;
+    this.startScreen = null;
     this.current = null;
     ctx.requestRender?.();
   }
@@ -210,6 +307,7 @@ export class SketchRectTool implements ICadTool {
   onKeyDown(ev: KeyEventInfo): boolean {
     if (ev.key === "Escape" && this.p0) {
       this.p0 = null;
+      this.startScreen = null;
       this.current = null;
       return true;
     }
@@ -227,6 +325,21 @@ export class SketchRectTool implements ICadTool {
       { p0: { x: x0, y: y1 }, p1: { x: x0, y: y0 }, rgba: 0xff38bdf8, dashed: true },
     ];
   }
+
+  getPreviewAnnotations(): ToolPreviewAnnotation[] {
+    if (!this.p0 || !this.current) return [];
+    const w = Math.abs(this.current.x - this.p0.x);
+    const h = Math.abs(this.current.y - this.p0.y);
+    if (w < 1e-3 && h < 1e-3) return [];
+    return [
+      {
+        kind: "text",
+        positionMm: { x: 0.5 * (this.p0.x + this.current.x), y: Math.max(this.p0.y, this.current.y) },
+        text: `${w.toFixed(1)} × ${h.toFixed(1)} mm`,
+        rgba: 0xff38bdf8,
+      },
+    ];
+  }
 }
 
 export class SketchCircleTool implements ICadTool {
@@ -234,18 +347,30 @@ export class SketchCircleTool implements ICadTool {
   readonly label = "Circle";
   readonly shortcut = "C";
   private center: Point2DMm | null = null;
+  private startScreen: { x: number; y: number } | null = null;
   private current: Point2DMm | null = null;
 
   onActivate(ctx: ToolContext): void {
     this.center = null;
+    this.startScreen = null;
     this.current = null;
-    ctx.setStatusMessage?.("Circle: click center point");
+    const hint = "Circle: click or drag center → radius (Esc=Cancel)";
+    ctx.setStatusMessage?.(hint);
+    ctx.setActiveToolHint?.(hint);
+  }
+
+  onDeactivate(ctx: ToolContext): void {
+    this.center = null;
+    this.startScreen = null;
+    this.current = null;
+    ctx.setActiveToolHint?.(null);
   }
 
   onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
     if (ev.button !== 0) return;
     if (!this.center) {
       this.center = { ...ev.worldMm };
+      this.startScreen = { x: ev.screenX, y: ev.screenY };
       this.current = { ...ev.worldMm };
       ctx.setStatusMessage?.("Circle: click radius point");
       return;
@@ -263,6 +388,29 @@ export class SketchCircleTool implements ICadTool {
       });
     }
     this.center = null;
+    this.startScreen = null;
+    this.current = null;
+    ctx.requestRender?.();
+  }
+
+  onPointerUp(ev: PointerEventMm, ctx: ToolContext): void {
+    if (!this.center || !this.startScreen) return;
+    const dragPx = Math.hypot(ev.screenX - this.startScreen.x, ev.screenY - this.startScreen.y);
+    if (dragPx <= 8) return;
+    const radiusMm = Math.hypot(ev.worldMm.x - this.center.x, ev.worldMm.y - this.center.y);
+    if (radiusMm > 1e-4) {
+      ctx.addSketchEntity?.({
+        kind: "circle",
+        id: makeId("circ"),
+        layerId: ctx.getActiveLayerId?.() ?? 0,
+        viewId: ctx.getActiveViewId?.(),
+        sheetId: ctx.getActiveSheetId?.(),
+        center: this.center,
+        radiusMm,
+      });
+    }
+    this.center = null;
+    this.startScreen = null;
     this.current = null;
     ctx.requestRender?.();
   }
@@ -275,6 +423,7 @@ export class SketchCircleTool implements ICadTool {
   onKeyDown(ev: KeyEventInfo): boolean {
     if (ev.key === "Escape" && this.center) {
       this.center = null;
+      this.startScreen = null;
       this.current = null;
       return true;
     }
@@ -290,7 +439,10 @@ export class SketchCircleTool implements ICadTool {
     if (!this.center || !this.current) return [];
     const r = Math.hypot(this.current.x - this.center.x, this.current.y - this.center.y);
     if (r <= 1e-4) return [];
-    return [{ kind: "circle", center: this.center, radiusMm: r, rgba: 0xff38bdf8, dashed: true }];
+    return [
+      { kind: "circle", center: this.center, radiusMm: r, rgba: 0xff38bdf8, dashed: true },
+      { kind: "text", positionMm: this.current, text: `R = ${r.toFixed(1)} mm`, rgba: 0xff38bdf8 },
+    ];
   }
 }
 
@@ -355,12 +507,22 @@ export class SketchHatchTool implements ICadTool {
       this.commit(ctx);
       return true;
     }
+    if (ev.key === "Backspace") {
+      this.boundary.pop();
+      return true;
+    }
     if (ev.key === "Escape") {
       this.boundary = [];
       this.current = null;
       return true;
     }
     return false;
+  }
+
+  onDoubleClick(_ev: PointerEventMm, ctx: ToolContext): void {
+    if (this.boundary.length >= 3) {
+      this.commit(ctx);
+    }
   }
 
   getPreviewAnnotations(): ToolPreviewAnnotation[] {

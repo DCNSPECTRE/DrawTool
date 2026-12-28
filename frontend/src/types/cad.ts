@@ -100,6 +100,8 @@ export interface DrawingView {
   projectionTier: ProjectionTier;
   scale: number;
   originMm: Point2DMm;
+  /** Offset of the view on its drawing sheet in sheet mm, independent of model space */
+  sheetOffsetMm?: Point2DMm;
   /** Row-major 4x4 transformation matrix (world mm -> view mm) */
   viewMatrix: number[];
   zCut: ZCutPlaneConfig;
@@ -238,13 +240,90 @@ export interface BomOverride {
   customProperties?: Record<string, string>;
 }
 
+export interface BomTableColumn {
+  key: string;
+  header: string;
+  widthMm: number;
+}
+
 export interface BomTable {
   id: string;
   sheetId: string;
   title?: string;
   columnWidthsMm?: number[];
+  columns?: BomTableColumn[];
+  isCustom?: boolean;
   originMm: Point2DMm;
   rows: BomRow[];
+}
+
+export interface CustomTableColumn {
+  id: string;
+  header: string;
+  widthMm: number;
+}
+
+export interface CustomTable {
+  id: string;
+  sheetId: string;
+  title: string;
+  originMm: Point2DMm;
+  columns: CustomTableColumn[];
+  rows: string[][];
+  rowHeightMm?: number;
+  layerId?: number;
+}
+
+export interface ScaleBarAnnotation {
+  id: string;
+  sheetId: string;
+  viewId?: number;
+  originMm: Point2DMm;
+  widthMm: number;
+  heightMm: number;
+  divisions: number;
+  units: "mm" | "m" | "ft";
+  label?: string;
+  style: "alternating" | "ticks";
+}
+
+export interface CompassAnnotation {
+  id: string;
+  sheetId: string;
+  originMm: Point2DMm;
+  radiusMm: number;
+  rotationDeg: number;
+  style: "north_arrow" | "compass_rose";
+  label?: string;
+}
+
+export interface RevisionCloudEntity {
+  id: string;
+  sheetId?: string;
+  viewId?: number;
+  layerId: number;
+  points: Point2DMm[];
+  closed: boolean;
+  arcChordMm: number;
+  /** false = standard outward cloud, true = reverse inward cloud */
+  inverted: boolean;
+  rgba?: number;
+}
+
+export interface LeaderNoteEntity {
+  id: string;
+  sheetId?: string;
+  viewId?: number;
+  layerId: number;
+  targetMm: Point2DMm;
+  elbowMm?: Point2DMm;
+  textPositionMm: Point2DMm;
+  text: string;
+  fontSizeMm: number;
+  arrowStyle: "closed_filled" | "open" | "dot" | "none";
+  /** false = standalone text note, true = leader note with arrow */
+  hasLeader: boolean;
+  rgba?: number;
 }
 
 export type BalloonShape = "circle" | "split_circle" | "triangle" | "hexagon";
@@ -573,6 +652,8 @@ export interface VectorExportOverlayPayload {
   viewTransform?: VectorExportViewTransform;
   layers: VectorExportLayerConfig[];
   hiddenNodeIds: number[];
+  nodeLayerOverrides?: Record<string, number>;
+  nodeColorOverrides?: Record<string, number>;
   lines: VectorExportLine[];
   polylines: VectorExportPolyline[];
   circles: VectorExportCircle[];

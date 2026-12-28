@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -159,6 +160,8 @@ struct OverlayData {
   OverlayViewTransform view_transform;
   std::unordered_map<uint32_t, OverlayLayer> layers;
   std::unordered_set<uint32_t> hidden_node_ids;
+  std::unordered_map<uint32_t, uint32_t> node_layer_overrides;
+  std::unordered_map<uint32_t, uint32_t> node_color_overrides;
   std::vector<OverlayLine> lines;
   std::vector<OverlayPolyline> polylines;
   std::vector<OverlayCircle> circles;
@@ -239,6 +242,26 @@ bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) 
     for (const auto& id : doc["hiddenNodeIds"]) {
       if (id.is_number_unsigned() || id.is_number_integer()) {
         out.hidden_node_ids.insert(id.get<uint32_t>());
+      }
+    }
+  }
+
+  if (doc.contains("nodeLayerOverrides") && doc["nodeLayerOverrides"].is_object()) {
+    for (const auto& [k, v] : doc["nodeLayerOverrides"].items()) {
+      if (v.is_number_unsigned() || v.is_number_integer()) {
+        try {
+          out.node_layer_overrides[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>();
+        } catch (...) {}
+      }
+    }
+  }
+
+  if (doc.contains("nodeColorOverrides") && doc["nodeColorOverrides"].is_object()) {
+    for (const auto& [k, v] : doc["nodeColorOverrides"].items()) {
+      if (v.is_number_unsigned() || v.is_number_integer()) {
+        try {
+          out.node_color_overrides[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>();
+        } catch (...) {}
       }
     }
   }
@@ -468,8 +491,9 @@ std::string xmlEscape(const std::string& s) {
 
 std::string pdfEscapeText(const std::string& s) {
   std::string out;
-  out.reserve(s.size() + 8);
-  for (unsigned char ch : s) {
+  out.reserve(s.size() + 12);
+  for (size_t i = 0; i < s.size(); ++i) {
+    const unsigned char ch = static_cast<unsigned char>(s[i]);
     if (ch == '\\' || ch == '(' || ch == ')') {
       out.push_back('\\');
       out.push_back(static_cast<char>(ch));
@@ -477,8 +501,32 @@ std::string pdfEscapeText(const std::string& s) {
       out.push_back(static_cast<char>(ch));
     } else if (ch == '\t' || ch == '\n') {
       out.push_back(' ');
-    } else {
-      out.push_back('?');
+    } else if (ch == 0xC2 && i + 1 < s.size()) {
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
+      ++i;
+      if (c2 == 0xB0) out += "\\260";       // degree °
+      else if (c2 == 0xB1) out += "\\261";  // plus-minus ±
+      else if (c2 == 0xB2) out += "\\262";  // ²
+      else if (c2 == 0xB3) out += "\\263";  // ³
+      else if (c2 == 0xB5) out += "\\265";  // µ
+      else out.push_back(' ');
+    } else if (ch == 0xC3 && i + 1 < s.size()) {
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
+      ++i;
+      if (c2 == 0x98) out += "\\330";       // Ø
+      else if (c2 == 0xB8) out += "\\370";  // ø
+      else if (c2 == 0x97) out += "\\327";  // ×
+      else out.push_back(' ');
+    } else if (ch == 0xE2 && i + 2 < s.size()) {
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c3 = static_cast<unsigned char>(s[i + 2]);
+      i += 2;
+      if (c2 == 0x80 && c3 == 0x94) out += "\\227";       // em dash —
+      else if (c2 == 0x80 && c3 == 0x93) out += "\\226";  // en dash –
+      else if (c2 == 0x80 && c3 == 0xA2) out += "\\225";  // bullet •
+      else out.push_back('-');
+    } else if (ch < 0x80) {
+      out.push_back(' ');
     }
   }
   return out;
@@ -512,16 +560,27 @@ std::vector<OverlayLine> buildResolvedModelLines(const LoadedEd2d& data,
   for (const auto& seg : data.segments) {
     if (overlay.hidden_node_ids.count(seg.entity_id) > 0) continue;
 
+    uint32_t layer_id = seg.layer_id;
+    if (auto lit = overlay.node_layer_overrides.find(seg.entity_id);
+        lit != overlay.node_layer_overrides.end()) {
+      layer_id = lit->second;
+    }
+
     uint32_t rgba = seg.rgba;
     double lw_mm = 0.25;
     std::string linetype = "Continuous";
 
-    if (auto it = overlay.layers.find(seg.layer_id); it != overlay.layers.end()) {
+    if (auto it = overlay.layers.find(layer_id); it != overlay.layers.end()) {
       const auto& l = it->second;
       if (!l.visible || l.frozen || !l.plottable) continue;
       if (l.has_color_override) rgba = l.color_override_rgba;
       lw_mm = l.lineweight_mm;
       linetype = l.linetype;
+    }
+
+    if (auto cit = overlay.node_color_overrides.find(seg.entity_id);
+        cit != overlay.node_color_overrides.end()) {
+      rgba = cit->second;
     }
 
     if ((seg.style_flags & format::kStyleFlagHidden) != 0) {
@@ -549,7 +608,7 @@ std::vector<OverlayLine> buildResolvedModelLines(const LoadedEd2d& data,
       }
     }
 
-    lines.push_back({x0, y0, x1, y1, rgba, seg.layer_id, lw_mm, std::move(linetype)});
+    lines.push_back({x0, y0, x1, y1, rgba, layer_id, lw_mm, std::move(linetype)});
   }
   return lines;
 }
@@ -650,29 +709,49 @@ ExportResult exportDxfR2010(const LoadedEd2d& data,
   };
 
   std::ostringstream dxf;
+  dxf.imbue(std::locale::classic());
   dxf << std::fixed << std::setprecision(4);
+
+  // Compute extents for AutoCAD / Fusion / Inventor / LibreCAD compatibility
+  double ext_min_x = 1e30, ext_min_y = 1e30, ext_max_x = -1e30, ext_max_y = -1e30;
+  auto growExt = [&](double x, double y) {
+    if (x < ext_min_x) ext_min_x = x;
+    if (y < ext_min_y) ext_min_y = y;
+    if (x > ext_max_x) ext_max_x = x;
+    if (y > ext_max_y) ext_max_y = y;
+  };
+  for (const auto& l : model_lines) { growExt(l.x0, l.y0); growExt(l.x1, l.y1); }
+  for (const auto& l : overlay.lines) { growExt(l.x0, l.y0); growExt(l.x1, l.y1); }
+  for (const auto& pl : overlay.polylines) for (const auto& p : pl.points) growExt(p[0], p[1]);
+  for (const auto& c : overlay.circles) { growExt(c.cx - c.radius, c.cy - c.radius); growExt(c.cx + c.radius, c.cy + c.radius); }
+  for (const auto& a : overlay.arcs) { growExt(a.cx - a.radius, a.cy - a.radius); growExt(a.cx + a.radius, a.cy + a.radius); }
+  for (const auto& pg : overlay.polygons) for (const auto& p : pg.points) growExt(p[0], p[1]);
+  if (ext_min_x > ext_max_x) { ext_min_x = 0.0; ext_min_y = 0.0; ext_max_x = 100.0; ext_max_y = 100.0; }
 
   // HEADER (AC1024 = AutoCAD 2010 R2010, supports 24-bit true color 420 & lineweights 370)
   dxf << "0\nSECTION\n2\nHEADER\n";
   dxf << "9\n$ACADVER\n1\nAC1024\n";
   dxf << "9\n$INSUNITS\n70\n4\n";
   dxf << "9\n$LTSCALE\n40\n1.0\n";
+  dxf << "9\n$EXTMIN\n10\n" << ext_min_x << "\n20\n" << ext_min_y << "\n30\n0.0\n";
+  dxf << "9\n$EXTMAX\n10\n" << ext_max_x << "\n20\n" << ext_max_y << "\n30\n0.0\n";
+  dxf << "9\n$HANDSEED\n5\nFFFF\n";
   dxf << "0\nENDSEC\n";
 
   // TABLES: LTYPE + LAYER
   dxf << "0\nSECTION\n2\nTABLES\n";
-  dxf << "0\nTABLE\n2\nLTYPE\n70\n5\n";
-  dxf << "0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0\n";
-  dxf << "0\nLTYPE\n2\nDASHED\n70\n0\n3\nHidden __ __ __\n72\n65\n73\n2\n40\n4.5\n49\n3.0\n49\n-1.5\n";
-  dxf << "0\nLTYPE\n2\nCENTER\n70\n0\n3\nCenter ____ _ ____\n72\n65\n73\n4\n40\n10.5\n49\n6.0\n49\n-1.5\n49\n1.5\n49\n-1.5\n";
-  dxf << "0\nLTYPE\n2\nPHANTOM\n70\n0\n3\nPhantom ____ _ _ ____\n72\n65\n73\n6\n40\n13.5\n49\n6.0\n49\n-1.5\n49\n1.5\n49\n-1.5\n49\n1.5\n49\n-1.5\n";
-  dxf << "0\nLTYPE\n2\nSECTION\n70\n0\n3\nSection ___ _ ___\n72\n65\n73\n2\n40\n10.0\n49\n8.0\n49\n-2.0\n";
+  dxf << "0\nTABLE\n2\nLTYPE\n100\nAcDbSymbolTable\n70\n5\n";
+  dxf << "0\nLTYPE\n100\nAcDbSymbolTableRecord\n100\nAcDbLinetypeTableRecord\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0\n";
+  dxf << "0\nLTYPE\n100\nAcDbSymbolTableRecord\n100\nAcDbLinetypeTableRecord\n2\nDASHED\n70\n0\n3\nHidden __ __ __\n72\n65\n73\n2\n40\n4.5\n49\n3.0\n49\n-1.5\n";
+  dxf << "0\nLTYPE\n100\nAcDbSymbolTableRecord\n100\nAcDbLinetypeTableRecord\n2\nCENTER\n70\n0\n3\nCenter ____ _ ____\n72\n65\n73\n4\n40\n10.5\n49\n6.0\n49\n-1.5\n49\n1.5\n49\n-1.5\n";
+  dxf << "0\nLTYPE\n100\nAcDbSymbolTableRecord\n100\nAcDbLinetypeTableRecord\n2\nPHANTOM\n70\n0\n3\nPhantom ____ _ _ ____\n72\n65\n73\n6\n40\n13.5\n49\n6.0\n49\n-1.5\n49\n1.5\n49\n-1.5\n49\n1.5\n49\n-1.5\n";
+  dxf << "0\nLTYPE\n100\nAcDbSymbolTableRecord\n100\nAcDbLinetypeTableRecord\n2\nSECTION\n70\n0\n3\nSection ___ _ ___\n72\n65\n73\n2\n40\n10.0\n49\n8.0\n49\n-2.0\n";
   dxf << "0\nENDTAB\n";
 
-  dxf << "0\nTABLE\n2\nLAYER\n70\n" << layer_defs.size() << "\n";
+  dxf << "0\nTABLE\n2\nLAYER\n100\nAcDbSymbolTable\n70\n" << layer_defs.size() << "\n";
   for (const auto& [lid, def] : layer_defs) {
     const uint32_t col = def.has_color_override ? def.color_override_rgba : 0xFFFFFFFFu;
-    dxf << "0\nLAYER\n"
+    dxf << "0\nLAYER\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n"
         << "2\n" << layer_names[lid] << "\n"
         << "70\n0\n"
         << "62\n7\n"
@@ -683,12 +762,21 @@ ExportResult exportDxfR2010(const LoadedEd2d& data,
   }
   dxf << "0\nENDTAB\n0\nENDSEC\n";
 
+  // BLOCKS section (*Model_Space & *Paper_Space required by AutoCAD/ODA)
+  dxf << "0\nSECTION\n2\nBLOCKS\n";
+  dxf << "0\nBLOCK\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockBegin\n2\n*Model_Space\n70\n0\n10\n0.0\n20\n0.0\n30\n0.0\n3\n*Model_Space\n1\n\n";
+  dxf << "0\nENDBLK\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockEnd\n";
+  dxf << "0\nBLOCK\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockBegin\n2\n*Paper_Space\n70\n0\n10\n0.0\n20\n0.0\n30\n0.0\n3\n*Paper_Space\n1\n\n";
+  dxf << "0\nENDBLK\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockEnd\n";
+  dxf << "0\nENDSEC\n";
+
   auto emitLine = [&](const OverlayLine& l) {
-    dxf << "0\nLINE\n"
+    dxf << "0\nLINE\n100\nAcDbEntity\n"
         << "8\n" << getLayerName(l.layer_id) << "\n"
         << "6\n" << dxfLinetypeName(l.linetype) << "\n"
         << "370\n" << dxfLineweight100(l.lineweight_mm) << "\n"
         << "420\n" << dxfTrueColor24(l.rgba) << "\n"
+        << "100\nAcDbLine\n"
         << "10\n" << l.x0 << "\n20\n" << l.y0 << "\n30\n0.0\n"
         << "11\n" << l.x1 << "\n21\n" << l.y1 << "\n31\n0.0\n";
   };
@@ -698,11 +786,12 @@ ExportResult exportDxfR2010(const LoadedEd2d& data,
   for (const auto& l : overlay.lines) emitLine(l);
 
   for (const auto& pl : overlay.polylines) {
-    dxf << "0\nLWPOLYLINE\n"
+    dxf << "0\nLWPOLYLINE\n100\nAcDbEntity\n"
         << "8\n" << getLayerName(pl.layer_id) << "\n"
         << "6\n" << dxfLinetypeName(pl.linetype) << "\n"
         << "370\n" << dxfLineweight100(pl.lineweight_mm) << "\n"
         << "420\n" << dxfTrueColor24(pl.rgba) << "\n"
+        << "100\nAcDbPolyline\n"
         << "90\n" << pl.points.size() << "\n"
         << "70\n" << (pl.closed ? 1 : 0) << "\n";
     for (const auto& pt : pl.points) {
@@ -711,32 +800,36 @@ ExportResult exportDxfR2010(const LoadedEd2d& data,
   }
 
   for (const auto& c : overlay.circles) {
-    dxf << "0\nCIRCLE\n"
+    dxf << "0\nCIRCLE\n100\nAcDbEntity\n"
         << "8\n" << getLayerName(c.layer_id) << "\n"
         << "6\n" << dxfLinetypeName(c.linetype) << "\n"
         << "370\n" << dxfLineweight100(c.lineweight_mm) << "\n"
         << "420\n" << dxfTrueColor24(c.rgba) << "\n"
+        << "100\nAcDbCircle\n"
         << "10\n" << c.cx << "\n20\n" << c.cy << "\n30\n0.0\n"
         << "40\n" << c.radius << "\n";
   }
 
   for (const auto& a : overlay.arcs) {
-    dxf << "0\nARC\n"
+    dxf << "0\nARC\n100\nAcDbEntity\n"
         << "8\n" << getLayerName(a.layer_id) << "\n"
         << "6\n" << dxfLinetypeName(a.linetype) << "\n"
         << "370\n" << dxfLineweight100(a.lineweight_mm) << "\n"
         << "420\n" << dxfTrueColor24(a.rgba) << "\n"
+        << "100\nAcDbCircle\n"
         << "10\n" << a.cx << "\n20\n" << a.cy << "\n30\n0.0\n"
         << "40\n" << a.radius << "\n"
+        << "100\nAcDbArc\n"
         << "50\n" << a.start_deg << "\n"
         << "51\n" << a.end_deg << "\n";
   }
 
   for (const auto& poly : overlay.polygons) {
     if (poly.has_fill) {
-      dxf << "0\nHATCH\n"
+      dxf << "0\nHATCH\n100\nAcDbEntity\n"
           << "8\n" << getLayerName(poly.layer_id) << "\n"
           << "420\n" << dxfTrueColor24(poly.fill_rgba) << "\n"
+          << "100\nAcDbHatch\n"
           << "10\n0.0\n20\n0.0\n30\n0.0\n"
           << "210\n0.0\n220\n0.0\n230\n1.0\n"
           << "2\nSOLID\n70\n1\n71\n0\n91\n1\n92\n2\n72\n0\n73\n1\n"
@@ -747,9 +840,10 @@ ExportResult exportDxfR2010(const LoadedEd2d& data,
       dxf << "97\n0\n75\n0\n76\n1\n98\n1\n10\n0.0\n20\n0.0\n";
     }
     if (poly.has_stroke) {
-      dxf << "0\nLWPOLYLINE\n"
+      dxf << "0\nLWPOLYLINE\n100\nAcDbEntity\n"
           << "8\n" << getLayerName(poly.layer_id) << "\n"
           << "420\n" << dxfTrueColor24(poly.stroke_rgba) << "\n"
+          << "100\nAcDbPolyline\n"
           << "90\n" << poly.points.size() << "\n70\n1\n";
       for (const auto& pt : poly.points) {
         dxf << "10\n" << pt[0] << "\n20\n" << pt[1] << "\n";
@@ -759,9 +853,10 @@ ExportResult exportDxfR2010(const LoadedEd2d& data,
 
   for (const auto& t : overlay.texts) {
     const int attach = (t.align == "center") ? 2 : (t.align == "right" ? 3 : 1);
-    dxf << "0\nMTEXT\n"
+    dxf << "0\nMTEXT\n100\nAcDbEntity\n"
         << "8\n" << getLayerName(t.layer_id) << "\n"
         << "420\n" << dxfTrueColor24(t.rgba) << "\n"
+        << "100\nAcDbMText\n"
         << "10\n" << t.x << "\n20\n" << t.y << "\n30\n0.0\n"
         << "40\n" << t.height_mm << "\n"
         << "71\n" << attach << "\n"
@@ -769,6 +864,11 @@ ExportResult exportDxfR2010(const LoadedEd2d& data,
         << "1\n" << dxfMtextEscape(t.text) << "\n";
   }
 
+  dxf << "0\nENDSEC\n";
+  // OBJECTS root dictionary (required for AutoCAD / DWG converters)
+  dxf << "0\nSECTION\n2\nOBJECTS\n";
+  dxf << "0\nDICTIONARY\n100\nAcDbDictionary\n281\n1\n3\nACAD_GROUP\n350\n100\n";
+  dxf << "0\nDICTIONARY\n100\nAcDbDictionary\n281\n1\n";
   dxf << "0\nENDSEC\n0\nEOF\n";
   return writeOutputFile(out_path, dxf.str(), "DXF");
 }
@@ -780,6 +880,7 @@ ExportResult exportSvg(const LoadedEd2d& data,
   const bool sheet_mode = (overlay.mode == "sheet" && overlay.sheet.present);
 
   std::ostringstream svg;
+  svg.imbue(std::locale::classic());
   svg << std::fixed << std::setprecision(3);
 
   double default_sw = 0.25;
@@ -972,10 +1073,28 @@ ExportResult exportPdf(const LoadedEd2d& data,
   const double page_w_pt = sheet_mode ? (overlay.sheet.width_mm * kMmToPt) : 841.89;
   const double page_h_pt = sheet_mode ? (overlay.sheet.height_mm * kMmToPt) : 595.28;
 
-  const double min_x = data.header.bbox_2d[0];
-  const double min_y = data.header.bbox_2d[1];
-  const double max_x = data.header.bbox_2d[2];
-  const double max_y = data.header.bbox_2d[3];
+  double min_x = data.header.bbox_2d[0];
+  double min_y = data.header.bbox_2d[1];
+  double max_x = data.header.bbox_2d[2];
+  double max_y = data.header.bbox_2d[3];
+  if (!sheet_mode) {
+    bool has_box = (max_x > min_x && max_y > min_y);
+    auto grow = [&](double x, double y) {
+      if (!has_box) { min_x = max_x = x; min_y = max_y = y; has_box = true; return; }
+      if (x < min_x) min_x = x;
+      if (y < min_y) min_y = y;
+      if (x > max_x) max_x = x;
+      if (y > max_y) max_y = y;
+    };
+    for (const auto& l : model_lines) { grow(l.x0, l.y0); grow(l.x1, l.y1); }
+    for (const auto& l : overlay.lines) { grow(l.x0, l.y0); grow(l.x1, l.y1); }
+    for (const auto& pl : overlay.polylines) for (const auto& p : pl.points) grow(p[0], p[1]);
+    for (const auto& c : overlay.circles) { grow(c.cx - c.radius, c.cy - c.radius); grow(c.cx + c.radius, c.cy + c.radius); }
+    for (const auto& a : overlay.arcs) { grow(a.cx - a.radius, a.cy - a.radius); grow(a.cx + a.radius, a.cy + a.radius); }
+    for (const auto& pg : overlay.polygons) for (const auto& p : pg.points) grow(p[0], p[1]);
+    for (const auto& t : overlay.texts) grow(t.x, t.y);
+    if (!has_box) { min_x = 0.0; min_y = 0.0; max_x = 100.0; max_y = 100.0; }
+  }
   const double span_x = std::max(max_x - min_x, 1.0);
   const double span_y = std::max(max_y - min_y, 1.0);
   constexpr double kMarginPt = 24.0;
@@ -992,18 +1111,32 @@ ExportResult exportPdf(const LoadedEd2d& data,
     return sheet_mode ? (r * kMmToPt) : (r * fit_scale);
   };
 
-  auto setStrokeColor = [](std::ostringstream& s, uint32_t rgba) {
-    s << (static_cast<double>(rgba & 0xFFu) / 255.0) << " "
-      << (static_cast<double>((rgba >> 8u) & 0xFFu) / 255.0) << " "
-      << (static_cast<double>((rgba >> 16u) & 0xFFu) / 255.0) << " RG ";
+  auto setStrokeColor = [&](std::ostringstream& s, uint32_t rgba) {
+    uint32_t r = rgba & 0xFFu;
+    uint32_t g = (rgba >> 8u) & 0xFFu;
+    uint32_t b = (rgba >> 16u) & 0xFFu;
+    // Ensure near-white lines remain visible on white PDF sheets
+    if (sheet_mode && r > 235 && g > 235 && b > 235) {
+      r = 30; g = 41; b = 59;
+    }
+    s << (static_cast<double>(r) / 255.0) << " "
+      << (static_cast<double>(g) / 255.0) << " "
+      << (static_cast<double>(b) / 255.0) << " RG ";
   };
-  auto setFillColor = [](std::ostringstream& s, uint32_t rgba) {
-    s << (static_cast<double>(rgba & 0xFFu) / 255.0) << " "
-      << (static_cast<double>((rgba >> 8u) & 0xFFu) / 255.0) << " "
-      << (static_cast<double>((rgba >> 16u) & 0xFFu) / 255.0) << " rg ";
+  auto setFillColor = [&](std::ostringstream& s, uint32_t rgba) {
+    uint32_t r = rgba & 0xFFu;
+    uint32_t g = (rgba >> 8u) & 0xFFu;
+    uint32_t b = (rgba >> 16u) & 0xFFu;
+    if (sheet_mode && r > 235 && g > 235 && b > 235) {
+      r = 30; g = 41; b = 59;
+    }
+    s << (static_cast<double>(r) / 255.0) << " "
+      << (static_cast<double>(g) / 255.0) << " "
+      << (static_cast<double>(b) / 255.0) << " rg ";
   };
 
   std::ostringstream stream;
+  stream.imbue(std::locale::classic());
   stream << std::fixed << std::setprecision(3);
 
   // Model lines with optional clip rect in sheet mode
@@ -1107,8 +1240,9 @@ ExportResult exportPdf(const LoadedEd2d& data,
   const std::string content_stream = stream.str();
 
   std::ostringstream pdf;
+  pdf.imbue(std::locale::classic());
   std::vector<size_t> offsets;
-  pdf << "%PDF-1.4\n";
+  pdf << "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
   offsets.push_back(pdf.str().size());
   pdf << "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n";
   offsets.push_back(pdf.str().size());
@@ -1122,7 +1256,7 @@ ExportResult exportPdf(const LoadedEd2d& data,
   pdf << "4 0 obj << /Length " << content_stream.size() << " >> stream\n"
       << content_stream << "endstream endobj\n";
   offsets.push_back(pdf.str().size());
-  pdf << "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n";
+  pdf << "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj\n";
 
   const size_t xref_offset = pdf.str().size();
   pdf << "xref\n0 " << (offsets.size() + 1) << "\n";
@@ -1143,10 +1277,20 @@ ExportResult exportEd2dToVector(const std::filesystem::path& ed2d_path,
                                 VectorFormat format,
                                 const std::filesystem::path& output_path,
                                 std::string_view overlay_json) {
-  const auto loaded = readEd2d(ed2d_path);
-  if (!loaded.ok) {
+  LoadedEd2d loaded;
+  if (!ed2d_path.empty() && std::filesystem::exists(ed2d_path)) {
+    loaded = readEd2d(ed2d_path);
+    if (!loaded.ok) {
+      ExportResult err;
+      err.error_message = loaded.error;
+      return err;
+    }
+  } else if (!overlay_json.empty()) {
+    // Allow exporting overlay-only sheets/sketches/annotations without an ED2D model buffer
+    loaded.ok = true;
+  } else {
     ExportResult err;
-    err.error_message = loaded.error;
+    err.error_message = "No projected model buffer or drawing overlay available to export";
     return err;
   }
 

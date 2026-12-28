@@ -3,7 +3,9 @@ import type {
   DimensionEntity,
   DrawingView,
   HatchRegion,
+  LeaderNoteEntity,
   Point2DMm,
+  RevisionCloudEntity,
   SketchEntity,
 } from "./cad";
 
@@ -25,7 +27,11 @@ export type ToolId =
   | "balloon"
   | "section_view"
   | "detail_view"
-  | "break_view";
+  | "break_view"
+  | "rev_cloud"
+  | "rev_cloud_reverse"
+  | "leader_note"
+  | "text_note";
 
 export interface PointerEventMm {
   worldMm: Point2DMm;
@@ -99,6 +105,11 @@ export interface ToolContext {
   addHatchRegion?: (hatch: HatchRegion) => void;
   addDimension?: (dimension: DimensionEntity) => void;
   addBalloon?: (balloon: BalloonCallout) => void;
+  addRevisionCloud?: (cloud: RevisionCloudEntity) => void;
+  addLeaderNote?: (note: LeaderNoteEntity) => void;
+  selectTyped?: (kind: string, id: string | number) => void;
+  getActiveToolHint?: () => string;
+  setActiveToolHint?: (hint: string | null) => void;
   createDerivedView?: (view: Omit<DrawingView, "id"> & { id?: number }) => number;
   requestRender?: () => void;
 }
@@ -112,6 +123,7 @@ export interface ICadTool {
   onPointerDown?(ev: PointerEventMm, ctx: ToolContext): void;
   onPointerMove?(ev: PointerEventMm, ctx: ToolContext): void;
   onPointerUp?(ev: PointerEventMm, ctx: ToolContext): void;
+  onDoubleClick?(ev: PointerEventMm, ctx: ToolContext): void;
   onKeyDown?(ev: KeyEventInfo, ctx: ToolContext): boolean | void;
   getOverlaySegments?(): ToolOverlaySegment[];
   getPreviewAnnotations?(): ToolPreviewAnnotation[];

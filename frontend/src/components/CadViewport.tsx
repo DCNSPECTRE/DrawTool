@@ -6,6 +6,12 @@ import { spatialIndex } from "@/engine/spatialIndex";
 import { WebGL2CadRenderer, type SheetViewportTransform } from "@/engine/webgl2Renderer";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
+import {
+  LeaderNoteTool,
+  ReverseCloudTool,
+  RevisionCloudTool,
+  TextNoteTool,
+} from "@/tools/annotationTools";
 import { BalloonTool } from "@/tools/balloonTool";
 import { BreakViewTool, DetailViewTool, SectionViewTool } from "@/tools/derivedViewTools";
 import {
@@ -42,6 +48,10 @@ toolRegistry.register(new BalloonTool());
 toolRegistry.register(new SectionViewTool());
 toolRegistry.register(new DetailViewTool());
 toolRegistry.register(new BreakViewTool());
+toolRegistry.register(new RevisionCloudTool());
+toolRegistry.register(new ReverseCloudTool());
+toolRegistry.register(new LeaderNoteTool());
+toolRegistry.register(new TextNoteTool());
 
 function expandHiddenNodes(
   nodes: readonly XcafTreeNode[],
@@ -104,6 +114,10 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
 
   const activeProjectionJobId = useViewportStore((s) => s.activeProjectionJobId);
   const projectionProgress = useViewportStore((s) => s.projectionProgress);
+  const activeTool = useViewportStore((s) => s.activeTool);
+  const activeToolHint = useViewportStore((s) => s.activeToolHint);
+  const measuredDistanceMm = useViewportStore((s) => s.measuredDistanceMm);
+  const [isPanning, setIsPanning] = useState(false);
 
   const snapRafRef = useRef<number>(0);
   const pendingPointerRef = useRef<{
@@ -152,6 +166,12 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
       addHatchRegion: (hatch) => useDocumentStore.getState().addHatchRegion(hatch),
       addDimension: (dim) => useDocumentStore.getState().addDimension(dim),
       addBalloon: (bal) => useDocumentStore.getState().addBalloon(bal),
+      addRevisionCloud: (cloud) => useDocumentStore.getState().addRevisionCloud(cloud),
+      addLeaderNote: (note) => useDocumentStore.getState().addLeaderNote(note),
+      selectTyped: (kind, id) =>
+        useViewportStore.getState().setSelection({ kind: kind as any, id }),
+      getActiveToolHint: () => useViewportStore.getState().activeToolHint ?? "",
+      setActiveToolHint: (hint) => useViewportStore.getState().setActiveToolHint(hint),
       createDerivedView: (view) => {
         if (onCreateDerivedViewRef.current) {
           onCreateDerivedViewRef.current(view);
@@ -202,6 +222,8 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
         hiddenNodeIds: hiddenExpanded,
         highlightedNodeIds: vp.highlightedNodeIds,
         selectedEntityId: vp.selectedEntityId,
+        nodeLayerOverrides: doc.nodeLayerOverrides,
+        nodeColorOverrides: doc.nodeColorOverrides,
         backgroundColor: isSheet ? [0.96, 0.97, 0.985, 1.0] : [0.051, 0.067, 0.09, 1.0],
         viewTransform: computeSheetViewTransform(isSheet, snapshot.bbox2d),
       });
@@ -249,6 +271,8 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
       if (
         state.doc.layers !== prev.doc.layers ||
         state.doc.hiddenNodeIds !== prev.doc.hiddenNodeIds ||
+        state.doc.nodeLayerOverrides !== prev.doc.nodeLayerOverrides ||
+        state.doc.nodeColorOverrides !== prev.doc.nodeColorOverrides ||
         state.doc.activeViewId !== prev.doc.activeViewId ||
         state.doc.activeSheetId !== prev.doc.activeSheetId ||
         state.doc.sheets !== prev.doc.sheets ||
@@ -278,7 +302,7 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
         if (state.workspaceMode === "sheet") {
           const doc = useDocumentStore.getState().doc;
           const sheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
-          if (sheet) {
+          if (sheet && !state.hasVisitedSheet[sheet.id]) {
             state.fitBounds(
               [0, 0, sheet.widthMm, sheet.heightMm],
               canvas.clientWidth,
@@ -287,7 +311,7 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
           }
         } else {
           const snap = geometryStore.getSnapshot();
-          if (snap.segmentCount > 0) {
+          if (snap.segmentCount > 0 && !state.hasVisitedModel) {
             state.fitBounds(snap.bbox2d, canvas.clientWidth, canvas.clientHeight);
           }
         }
@@ -336,6 +360,31 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
       if (handled) {
         e.preventDefault();
         setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
+        scheduleRender();
+        return;
+      }
+      // Delete / Backspace removes the currently selected annotation/entity in Select mode
+      if (
+        vp.activeTool === "select" &&
+        vp.selection &&
+        (e.key === "Delete" || e.key === "Backspace")
+      ) {
+        const docStore = useDocumentStore.getState();
+        const sel = vp.selection;
+        const id = String(sel.id);
+        if (sel.kind === "sketch") docStore.deleteSketchEntity(id);
+        else if (sel.kind === "dimension") docStore.deleteDimension(id);
+        else if (sel.kind === "hatch") docStore.deleteHatchRegion(id);
+        else if (sel.kind === "balloon") docStore.deleteBalloon(id);
+        else if (sel.kind === "bom") docStore.deleteBomTable(id);
+        else if (sel.kind === "custom_table") docStore.deleteCustomTable(id);
+        else if (sel.kind === "scale_bar") docStore.deleteScaleBar(id);
+        else if (sel.kind === "compass") docStore.deleteCompass(id);
+        else if (sel.kind === "rev_cloud") docStore.deleteRevisionCloud(id);
+        else if (sel.kind === "leader_note") docStore.deleteLeaderNote(id);
+        else return;
+        e.preventDefault();
+        vp.setSelection(null);
         scheduleRender();
       }
     };
@@ -397,9 +446,29 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
     };
   };
 
+  /**
+   * Maps screen pixel coords into model-space mm.
+   * In Model mode this equals screenToWorldMm; in Sheet mode it applies the inverse
+   * of computeSheetViewportTransform so drawing/dimension tools land exactly under the cursor.
+   */
+  const screenToModelMm = (clientX: number, clientY: number) => {
+    const w = screenToWorldMm(clientX, clientY);
+    const vp = useViewportStore.getState();
+    if (vp.workspaceMode !== "sheet") return w;
+    const snap = geometryStore.getSnapshot();
+    const vt = computeSheetViewTransform(true, snap.bbox2d);
+    if (!vt || vt.scale <= 1e-9) return w;
+    return {
+      x: (w.x - vt.originMm.x) / vt.scale,
+      y: (w.y - vt.originMm.y) / vt.scale,
+      localX: w.localX,
+      localY: w.localY,
+    };
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const vp = useViewportStore.getState();
-    const pt = screenToWorldMm(e.clientX, e.clientY);
+    const pt = screenToModelMm(e.clientX, e.clientY);
 
     if (e.button === 1 || (e.button === 0 && vp.activeTool === "pan")) {
       panDragRef.current = {
@@ -409,6 +478,7 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
         camX: vp.cameraCenterXMm,
         camY: vp.cameraCenterYMm,
       };
+      setIsPanning(true);
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
@@ -439,27 +509,34 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
 
     const vp = useViewportStore.getState();
     const doc = useDocumentStore.getState().doc;
-    const pt = screenToWorldMm(ev.clientX, ev.clientY);
+    const pt = screenToModelMm(ev.clientX, ev.clientY);
     const enabled = new Set<number>(
       Object.values(doc.layers)
         .filter((l) => l.visible && !l.frozen)
         .map((l) => l.id)
     );
     const hiddenEntityIds = new Set<number>(expandHiddenNodes(doc.xcafNodes, doc.hiddenNodeIds));
-    const tolMm = 12 / Math.max(vp.pxPerMm, 1e-6);
-    const snap = vp.snapEnabled
+    const snap = geometryStore.getSnapshot();
+    const vt = vp.workspaceMode === "sheet" ? computeSheetViewTransform(true, snap.bbox2d) : null;
+    const effectivePxPerMm = vt ? vp.pxPerMm * vt.scale : vp.pxPerMm;
+    const tolMm = 12 / Math.max(effectivePxPerMm, 1e-6);
+    const snapCand = vp.snapEnabled
       ? spatialIndex.findSnap({ x: pt.x, y: pt.y }, tolMm, enabled, {
           hiddenEntityIds,
           osnapModes: vp.osnapModes,
           sketchEntities: doc.sketchEntities,
         })
       : null;
-    vp.setCursorMm(snap ? snap.pointMm : { x: pt.x, y: pt.y }, snap);
+    const worldPt = screenToWorldMm(ev.clientX, ev.clientY);
+    vp.setCursorMm(
+      vp.workspaceMode === "sheet" ? { x: worldPt.x, y: worldPt.y } : (snapCand ? snapCand.pointMm : { x: pt.x, y: pt.y }),
+      snapCand
+    );
 
     const tool = toolRegistry.get(vp.activeTool);
     tool.onPointerMove?.(
       {
-        worldMm: snap ? snap.pointMm : { x: pt.x, y: pt.y },
+        worldMm: snapCand ? snapCand.pointMm : { x: pt.x, y: pt.y },
         screenX: pt.localX,
         screenY: pt.localY,
         button: ev.button,
@@ -505,8 +582,49 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (panDragRef.current.active) {
       panDragRef.current.active = false;
+      setIsPanning(false);
       e.currentTarget.releasePointerCapture(e.pointerId);
+      return;
     }
+    const vp = useViewportStore.getState();
+    const pt = screenToModelMm(e.clientX, e.clientY);
+    const snapped = vp.snapEnabled && vp.activeSnap ? vp.activeSnap.pointMm : { x: pt.x, y: pt.y };
+    const tool = toolRegistry.get(vp.activeTool);
+    tool.onPointerUp?.(
+      {
+        worldMm: snapped,
+        screenX: pt.localX,
+        screenY: pt.localY,
+        button: e.button,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+      },
+      buildToolContext()
+    );
+    setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
+    scheduleRenderRef.current();
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const vp = useViewportStore.getState();
+    const pt = screenToModelMm(e.clientX, e.clientY);
+    const snapped = vp.snapEnabled && vp.activeSnap ? vp.activeSnap.pointMm : { x: pt.x, y: pt.y };
+    const tool = toolRegistry.get(vp.activeTool);
+    tool.onDoubleClick?.(
+      {
+        worldMm: snapped,
+        screenX: pt.localX,
+        screenY: pt.localY,
+        button: e.button,
+        shiftKey: e.shiftKey,
+        ctrlKey: e.ctrlKey,
+        metaKey: e.metaKey,
+      },
+      buildToolContext()
+    );
+    setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
+    scheduleRenderRef.current();
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -522,14 +640,24 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
     vp.setCamera(before.x - sx / nextPxPerMm, before.y - sy / nextPxPerMm, nextPxPerMm);
   };
 
+  const canvasCursorClass =
+    isPanning
+      ? "cursor-grabbing"
+      : activeTool === "pan"
+      ? "cursor-grab"
+      : activeTool === "select"
+      ? "cursor-default"
+      : "cursor-crosshair";
+
   return (
     <div className="viewport-stage">
       <canvas
         ref={canvasRef}
-        className="cad-canvas"
+        className={`cad-canvas ${canvasCursorClass}`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onDoubleClick={handleDoubleClick}
         onWheel={handleWheel}
         onContextMenu={(e) => e.preventDefault()}
       />
@@ -539,6 +667,15 @@ export function CadViewport({ onCreateDerivedView, onCancelProjection }: CadView
         previewAnnotations={previewAnnotations}
         modelBbox2d={modelBbox2d}
       />
+      {(activeToolHint || (activeTool === "measure" && measuredDistanceMm !== null)) && (
+        <div className="tool-hud-pill">
+          <span>
+            {activeTool === "measure" && measuredDistanceMm !== null
+              ? `Measured: ${measuredDistanceMm.toFixed(2)} mm`
+              : activeToolHint}
+          </span>
+        </div>
+      )}
       {activeProjectionJobId !== null && (
         <div className="progress-overlay">
           <div className="progress-bar-track">

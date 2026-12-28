@@ -83,6 +83,25 @@ export class LinearDimensionTool implements ICadTool {
     return [
       { p0: this.p0, p1: this.p1, rgba: 0xff22d3ee },
       { p0: this.p1, p1: this.current, rgba: 0xff22d3ee, dashed: true },
+      { p0: this.p0, p1: { x: this.p0.x + (this.current.x - this.p1.x), y: this.p0.y + (this.current.y - this.p1.y) }, rgba: 0xff22d3ee, dashed: true },
+      { p0: { x: this.p0.x + (this.current.x - this.p1.x), y: this.p0.y + (this.current.y - this.p1.y) }, p1: this.current, rgba: 0xff22d3ee },
+    ];
+  }
+
+  getPreviewAnnotations(): ToolPreviewAnnotation[] {
+    if (!this.p0 || !this.current) return [];
+    const target = this.p1 ?? this.current;
+    const d = Math.hypot(target.x - this.p0.x, target.y - this.p0.y);
+    if (d < 1e-3) return [];
+    return [
+      {
+        kind: "text",
+        positionMm: this.p1
+          ? { x: 0.5 * (this.p0.x + this.p1.x) + (this.current.x - this.p1.x), y: 0.5 * (this.p0.y + this.p1.y) + (this.current.y - this.p1.y) }
+          : { x: 0.5 * (this.p0.x + this.current.x), y: 0.5 * (this.p0.y + this.current.y) },
+        text: `${d.toFixed(1)} mm`,
+        rgba: 0xff22d3ee,
+      },
     ];
   }
 }

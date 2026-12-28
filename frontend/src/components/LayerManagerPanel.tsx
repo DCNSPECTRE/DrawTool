@@ -28,7 +28,7 @@ export function LayerManagerPanel() {
   const updateLayer = useDocumentStore((s) => s.updateLayer);
   const deleteLayer = useDocumentStore((s) => s.deleteLayer);
   const setLayerColorOverride = useDocumentStore((s) => s.setLayerColorOverride);
-  const applyAutoLayers = useDocumentStore((s) => s.applyAutoLayers);
+  const applyAutoColorAndLayers = useDocumentStore((s) => s.applyAutoColorAndLayers);
 
   const activeLayerId = useViewportStore((s) => s.activeLayerId);
   const setActiveLayerId = useViewportStore((s) => s.setActiveLayerId);
@@ -53,12 +53,19 @@ export function LayerManagerPanel() {
 
   const handleAutoLayer = () => {
     if (xcafNodes.length === 0) {
-      setStatus("Auto-Layer: import a 3D model first");
+      setStatus("Auto Color & Layer: import a 3D model first");
       return;
     }
     const result = generateAutoLayersFromXcaf(xcafNodes, layers);
-    applyAutoLayers(result.layers);
-    setStatus(`Auto-layered ${Object.keys(result.layers).length} layers from 3D colors`);
+    const colorMap = new Map<number, number>();
+    for (const node of xcafNodes) {
+      if (node.isAssembly || node.suppressed) continue;
+      if (node.rgba) colorMap.set(node.nodeId, node.rgba >>> 0);
+    }
+    applyAutoColorAndLayers(result.layers, result.nodeLayerMap, colorMap);
+    setStatus(
+      `Auto-applied ${Object.keys(result.layers).length} layers and colors to ${result.nodeLayerMap.size} parts`
+    );
   };
 
   return (
@@ -73,9 +80,9 @@ export function LayerManagerPanel() {
             className="btn-mini"
             onClick={handleAutoLayer}
             disabled={xcafNodes.length === 0}
-            title="Auto-create layers from XCAF 3D RGB colors"
+            title="Auto-create layers and apply colors from 3D model appearances"
           >
-            Auto-3D
+            Auto Color &amp; Layer
           </button>
         </div>
       </div>

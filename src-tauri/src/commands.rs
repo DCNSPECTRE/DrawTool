@@ -316,6 +316,95 @@ pub async fn open_edraw_project(project_path: String) -> Result<String, String> 
     .map_err(|e| e.to_string())?
 }
 
+fn find_oda_converter() -> Option<PathBuf> {
+    let candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter"),
+        PathBuf::from("/usr/bin/ODAFileConverter"),
+        PathBuf::from("/usr/local/bin/ODAFileConverter"),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return Some(c);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\ODA") {
+            for entry in entries.flatten() {
+                let exe = entry.path().join("ODAFileConverter.exe");
+                if exe.exists() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn convert_dxf_to_dwg(dxf_path: &PathBuf, output_dwg_path: &PathBuf) -> Result<u64, String> {
+    if let Some(oda) = find_oda_converter() {
+        let in_dir = dxf_path.parent().ok_or("Invalid temp DXF dir")?;
+        let out_dir = in_dir.join("dwg_out");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        let filter = dxf_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("export.dxf");
+        let status = std::process::Command::new(oda)
+            .arg(in_dir)
+            .arg(&out_dir)
+            .arg("ACAD2018")
+            .arg("DWG")
+            .arg("0")
+            .arg("1")
+            .arg(filter)
+            .status()
+            .map_err(|e| format!("Failed to launch ODAFileConverter: {e}"))?;
+        if !status.success() {
+            return Err("ODAFileConverter exited with a non-zero status".to_string());
+        }
+        let produced = out_dir.join(
+            dxf_path
+                .file_stem()
+                .map(|s| format!("{}.dwg", s.to_string_lossy()))
+                .unwrap_or_else(|| "export.dwg".to_string()),
+        );
+        if !produced.exists() {
+            return Err("ODAFileConverter did not produce a .dwg file".to_string());
+        }
+        if let Some(parent) = output_dwg_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::copy(&produced, output_dwg_path).map_err(|e| e.to_string())?;
+        let bytes = std::fs::metadata(output_dwg_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        return Ok(bytes);
+    }
+
+    // Fallback: check LibreDWG `dxf2dwg` on PATH
+    let dxf2dwg = std::process::Command::new("dxf2dwg")
+        .arg("-y")
+        .arg("-o")
+        .arg(output_dwg_path)
+        .arg(dxf_path)
+        .status();
+    if let Ok(status) = dxf2dwg {
+        if status.success() && output_dwg_path.exists() {
+            return Ok(std::fs::metadata(output_dwg_path)
+                .map(|m| m.len())
+                .unwrap_or(0));
+        }
+    }
+
+    Err(
+        "DWG export requires the free ODA File Converter (opendesign.com) or `dxf2dwg` installed on this machine. Use DXF export for zero-dependency AutoCAD compatibility."
+            .to_string(),
+    )
+}
+
 #[tauri::command]
 pub async fn export_vector(
     app: AppHandle,
@@ -332,12 +421,44 @@ pub async fn export_vector(
             Some(p) => p,
             None => {
                 let cache_dir = resolve_cache_dir(&app)?;
-                cache_dir
-                    .join(format!("view_{}.ed2d", view_id.unwrap_or(1)))
-                    .to_string_lossy()
-                    .into_owned()
+                let candidate = cache_dir.join(format!("view_{}.ed2d", view_id.unwrap_or(1)));
+                if candidate.exists() {
+                    candidate.to_string_lossy().into_owned()
+                } else {
+                    String::new()
+                }
             }
         };
+
+        if format.eq_ignore_ascii_case("dwg") {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "drawtool-dwg-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+            let tmp_dxf = tmp_dir.join("export.dxf");
+            let dxf_res = sidecar
+                .export_vector(
+                    &resolved_ed2d,
+                    "dxf",
+                    &tmp_dxf.to_string_lossy(),
+                    overlay_json.as_deref(),
+                )
+                .map_err(|e| e.to_string());
+            let conv_res = match dxf_res {
+                Ok(_) => convert_dxf_to_dwg(&tmp_dxf, &PathBuf::from(&output_path)),
+                Err(e) => Err(e),
+            };
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return conv_res.map(|bytes_written| EngineExportInfo {
+                output_path,
+                bytes_written,
+            });
+        }
+
         sidecar
             .export_vector(&resolved_ed2d, &format, &output_path, overlay_json.as_deref())
             .map_err(|e| e.to_string())

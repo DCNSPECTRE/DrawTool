@@ -21,6 +21,19 @@ export function PropertyInspector({
   const deleteHatchRegion = useDocumentStore((s) => s.deleteHatchRegion);
   const updateBalloon = useDocumentStore((s) => s.updateBalloon);
   const deleteBalloon = useDocumentStore((s) => s.deleteBalloon);
+  const deleteBomTable = useDocumentStore((s) => s.deleteBomTable);
+  const updateCustomTable = useDocumentStore((s) => s.updateCustomTable);
+  const deleteCustomTable = useDocumentStore((s) => s.deleteCustomTable);
+  const updateScaleBar = useDocumentStore((s) => s.updateScaleBar);
+  const deleteScaleBar = useDocumentStore((s) => s.deleteScaleBar);
+  const updateCompass = useDocumentStore((s) => s.updateCompass);
+  const deleteCompass = useDocumentStore((s) => s.deleteCompass);
+  const updateRevisionCloud = useDocumentStore((s) => s.updateRevisionCloud);
+  const deleteRevisionCloud = useDocumentStore((s) => s.deleteRevisionCloud);
+  const updateLeaderNote = useDocumentStore((s) => s.updateLeaderNote);
+  const deleteLeaderNote = useDocumentStore((s) => s.deleteLeaderNote);
+  const assignNodesToLayer = useDocumentStore((s) => s.assignNodesToLayer);
+  const setNodesColorOverride = useDocumentStore((s) => s.setNodesColorOverride);
   const updateView = useDocumentStore((s) => s.updateView);
   const setViewOrientation = useDocumentStore((s) => s.setViewOrientation);
   const setViewProjectionTier = useDocumentStore((s) => s.setViewProjectionTier);
@@ -259,10 +272,316 @@ export function PropertyInspector({
         </div>
       );
     }
+  } else if (selection?.kind === "scale_bar") {
+    const sb = doc.scaleBars.find((x) => x.id === selection.id);
+    if (sb) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Scale Bar</div>
+          <label className="insp-row">
+            Label
+            <input
+              value={sb.label ?? ""}
+              onChange={(e) => updateScaleBar(sb.id, { label: e.target.value || undefined })}
+              placeholder="(auto scale)"
+            />
+          </label>
+          <label className="insp-row">
+            Units
+            <select
+              value={sb.units}
+              onChange={(e) => updateScaleBar(sb.id, { units: e.target.value as "mm" | "m" | "ft" })}
+            >
+              <option value="mm">mm</option>
+              <option value="m">m</option>
+              <option value="ft">ft</option>
+            </select>
+          </label>
+          <label className="insp-row">
+            Style
+            <select
+              value={sb.style}
+              onChange={(e) => updateScaleBar(sb.id, { style: e.target.value as "alternating" | "ticks" })}
+            >
+              <option value="alternating">Alternating</option>
+              <option value="ticks">Ticks</option>
+            </select>
+          </label>
+          <label className="insp-row">
+            Width
+            <input
+              type="number"
+              min={30}
+              max={400}
+              value={sb.widthMm}
+              onChange={(e) => updateScaleBar(sb.id, { widthMm: Math.max(30, Number(e.target.value) || 80) })}
+            />
+          </label>
+          <label className="insp-row">
+            Divisions
+            <input
+              type="number"
+              min={2}
+              max={10}
+              value={sb.divisions}
+              onChange={(e) => updateScaleBar(sb.id, { divisions: Math.max(2, Math.min(10, Number(e.target.value) || 4)) })}
+            />
+          </label>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteScaleBar(sb.id);
+              setSelection(null);
+            }}
+          >
+            Delete Scale Bar
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "compass") {
+    const cmp = doc.compasses.find((x) => x.id === selection.id);
+    if (cmp) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Compass / North Arrow</div>
+          <label className="insp-row">
+            Style
+            <select
+              value={cmp.style}
+              onChange={(e) =>
+                updateCompass(cmp.id, { style: e.target.value as "north_arrow" | "compass_rose" })
+              }
+            >
+              <option value="north_arrow">North Arrow</option>
+              <option value="compass_rose">Compass Rose</option>
+            </select>
+          </label>
+          <label className="insp-row">
+            Rotation°
+            <input
+              type="number"
+              step={5}
+              value={cmp.rotationDeg}
+              onChange={(e) => updateCompass(cmp.id, { rotationDeg: Number(e.target.value) || 0 })}
+            />
+          </label>
+          <label className="insp-row">
+            Radius
+            <input
+              type="number"
+              min={6}
+              max={80}
+              value={cmp.radiusMm}
+              onChange={(e) => updateCompass(cmp.id, { radiusMm: Math.max(6, Number(e.target.value) || 16) })}
+            />
+          </label>
+          <label className="insp-row">
+            Label
+            <input
+              value={cmp.label ?? "N"}
+              onChange={(e) => updateCompass(cmp.id, { label: e.target.value || "N" })}
+            />
+          </label>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteCompass(cmp.id);
+              setSelection(null);
+            }}
+          >
+            Delete Compass
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "rev_cloud") {
+    const cl = doc.revisionClouds.find((x) => x.id === selection.id);
+    if (cl) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">{cl.inverted ? "Reverse Cloud" : "Revision Cloud"}</div>
+          <label className="insp-row">
+            Direction
+            <select
+              value={cl.inverted ? "reverse" : "normal"}
+              onChange={(e) => updateRevisionCloud(cl.id, { inverted: e.target.value === "reverse" })}
+            >
+              <option value="normal">Normal (Outward)</option>
+              <option value="reverse">Reverse (Inward)</option>
+            </select>
+          </label>
+          <label className="insp-row">
+            Arc Chord
+            <input
+              type="number"
+              min={2}
+              step={2}
+              value={Math.round(cl.arcChordMm)}
+              onChange={(e) =>
+                updateRevisionCloud(cl.id, { arcChordMm: Math.max(2, Number(e.target.value) || 15) })
+              }
+            />
+          </label>
+          {renderLayerSelect(cl.layerId, (layerId) => updateRevisionCloud(cl.id, { layerId }))}
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteRevisionCloud(cl.id);
+              setSelection(null);
+            }}
+          >
+            Delete Cloud
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "leader_note") {
+    const nt = doc.leaderNotes.find((x) => x.id === selection.id);
+    if (nt) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">{nt.hasLeader ? "Leader Note" : "Text Note"}</div>
+          <label className="insp-col">
+            Text
+            <textarea
+              className="insp-textarea"
+              rows={4}
+              value={nt.text}
+              onChange={(e) => updateLeaderNote(nt.id, { text: e.target.value })}
+            />
+          </label>
+          <label className="insp-row">
+            Size (mm)
+            <input
+              type="number"
+              min={1.5}
+              step={0.5}
+              value={Number(nt.fontSizeMm.toFixed(1))}
+              onChange={(e) =>
+                updateLeaderNote(nt.id, { fontSizeMm: Math.max(1.5, Number(e.target.value) || 3.5) })
+              }
+            />
+          </label>
+          <label className="insp-row">
+            Leader
+            <input
+              type="checkbox"
+              checked={nt.hasLeader}
+              onChange={(e) => updateLeaderNote(nt.id, { hasLeader: e.target.checked })}
+            />
+          </label>
+          {nt.hasLeader && (
+            <label className="insp-row">
+              Arrow
+              <select
+                value={nt.arrowStyle}
+                onChange={(e) =>
+                  updateLeaderNote(nt.id, {
+                    arrowStyle: e.target.value as "closed_filled" | "open" | "dot" | "none",
+                  })
+                }
+              >
+                <option value="closed_filled">Closed Filled</option>
+                <option value="open">Open</option>
+                <option value="dot">Dot</option>
+                <option value="none">None</option>
+              </select>
+            </label>
+          )}
+          {renderLayerSelect(nt.layerId, (layerId) => updateLeaderNote(nt.id, { layerId }))}
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteLeaderNote(nt.id);
+              setSelection(null);
+            }}
+          >
+            Delete Note
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "custom_table") {
+    const tbl = doc.customTables.find((x) => x.id === selection.id);
+    if (tbl) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">Custom Table</div>
+          <label className="insp-row">
+            Title
+            <input
+              value={tbl.title}
+              onChange={(e) => updateCustomTable(tbl.id, { title: e.target.value })}
+            />
+          </label>
+          <div className="insp-meta">
+            {tbl.columns.length} cols × {tbl.rows.length} rows
+          </div>
+          <div className="insp-btn-row">
+            <button
+              className="btn"
+              onClick={() =>
+                updateCustomTable(tbl.id, {
+                  rows: [...tbl.rows, tbl.columns.map(() => "")],
+                })
+              }
+            >
+              + Row
+            </button>
+            <button
+              className="btn"
+              onClick={() =>
+                updateCustomTable(tbl.id, {
+                  columns: [
+                    ...tbl.columns,
+                    { id: `c-${Date.now().toString(36)}`, header: `Col ${tbl.columns.length + 1}`, widthMm: 30 },
+                  ],
+                  rows: tbl.rows.map((r) => [...r, ""]),
+                })
+              }
+            >
+              + Col
+            </button>
+          </div>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteCustomTable(tbl.id);
+              setSelection(null);
+            }}
+          >
+            Delete Table
+          </button>
+        </div>
+      );
+    }
+  } else if (selection?.kind === "bom") {
+    const tbl = doc.bomTables.find((x) => x.id === selection.id);
+    if (tbl) {
+      body = (
+        <div className="insp-body">
+          <div className="insp-title">BOM Table</div>
+          <div className="insp-meta">{tbl.rows.length} rows on sheet</div>
+          <button
+            className="btn danger"
+            onClick={() => {
+              deleteBomTable(tbl.id);
+              setSelection(null);
+            }}
+          >
+            Remove from Sheet
+          </button>
+        </div>
+      );
+    }
   } else if (selection?.kind === "xcaf") {
     const node = doc.xcafNodes.find((n) => n.nodeId === selection.id);
     if (node) {
       const hidden = doc.hiddenNodeIds.includes(node.nodeId);
+      const effRgba = doc.nodeColorOverrides[node.nodeId] ?? node.rgba;
+      const hex = `#${(effRgba & 0xff).toString(16).padStart(2, "0")}${((effRgba >>> 8) & 0xff).toString(16).padStart(2, "0")}${((effRgba >>> 16) & 0xff).toString(16).padStart(2, "0")}`;
+      const assignedLayer = doc.nodeLayerOverrides[node.nodeId];
       body = (
         <div className="insp-body">
           <div className="insp-title">{node.name}</div>
@@ -280,6 +599,52 @@ export function PropertyInspector({
                 <div key={k}><strong>{k}:</strong> {v}</div>
               ))}
           </div>
+          <label className="insp-row">
+            Color
+            <span style={{ display: "flex", gap: 4, alignItems: "center" }}>
+              <input
+                type="color"
+                className="layer-color-input"
+                value={hex}
+                onChange={(e) => {
+                  const clean = e.target.value.replace("#", "");
+                  const r = parseInt(clean.slice(0, 2), 16) || 0;
+                  const g = parseInt(clean.slice(2, 4), 16) || 0;
+                  const b = parseInt(clean.slice(4, 6), 16) || 0;
+                  setNodesColorOverride([node.nodeId], (r | (g << 8) | (b << 16) | (0xff << 24)) >>> 0);
+                }}
+              />
+              {doc.nodeColorOverrides[node.nodeId] !== undefined && (
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => setNodesColorOverride([node.nodeId], null)}
+                  title="Reset color"
+                >
+                  ↺
+                </button>
+              )}
+            </span>
+          </label>
+          <label className="insp-row">
+            Layer
+            <select
+              value={assignedLayer !== undefined ? String(assignedLayer) : ""}
+              onChange={(e) =>
+                assignNodesToLayer(
+                  [node.nodeId],
+                  e.target.value === "" ? null : Number(e.target.value)
+                )
+              }
+            >
+              <option value="">Default</option>
+              {layers.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.id}: {l.name}
+                </option>
+              ))}
+            </select>
+          </label>
           <div className="insp-btn-row">
             <button
               className="btn"

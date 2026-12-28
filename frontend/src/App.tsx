@@ -31,7 +31,6 @@ import { PropertyInspector } from "@/components/PropertyInspector";
 import { SheetBar } from "@/components/SheetBar";
 import { TitleBlockEditorModal } from "@/components/TitleBlockEditorModal";
 import { Toolbar } from "@/components/Toolbar";
-import { generateAutoLayersFromXcaf } from "@/engine/autoLayering";
 import { buildExportOverlayPayload } from "@/engine/exportPayloadBuilder";
 import { geometryStore } from "@/engine/geometryStore";
 import {
@@ -121,6 +120,8 @@ const SHORTCUT_TO_TOOL: Record<string, ToolId> = {
   x: "section_view",
   t: "detail_view",
   j: "break_view",
+  u: "rev_cloud",
+  n: "leader_note",
 };
 
 export function App() {
@@ -267,15 +268,7 @@ export function App() {
           sourceSha256: summary.sourceSha256,
           xcafNodes: summary.nodes,
         });
-        if (summary.nodes.length > 0) {
-          const { layers: autoLayers } = generateAutoLayersFromXcaf(
-            summary.nodes,
-            docStore.doc.layers
-          );
-          if (Object.keys(autoLayers).length > 1) {
-            docStore.applyAutoLayers(autoLayers);
-          }
-        }
+        // Auto-layering and auto-coloring are opt-in via the "Auto Color & Layer" button in the Layers panel.
         const activeViewId = useDocumentStore.getState().doc.activeViewId;
         useViewportStore
           .getState()
@@ -348,10 +341,6 @@ export function App() {
         .setStatusMessage(`Vector export (${format.toUpperCase()}) requires desktop sidecar`);
       return;
     }
-    if (!activeView?.ed2dPath) {
-      useViewportStore.getState().setStatusMessage("No projected view available to export");
-      return;
-    }
     const defaultName = deriveDefaultProjectFilename(doc.projectName, format);
     const outPath = await saveVectorExportDialog(format, defaultName);
     if (!outPath) return;
@@ -363,10 +352,15 @@ export function App() {
       const overlay = buildExportOverlayPayload(doc, {
         mode,
         activeSheetId: doc.activeSheetId,
-        activeViewId: activeView.id,
+        activeViewId: activeView?.id ?? 1,
         modelBbox2d: snap.bbox2d,
       });
-      await exportVectorFile(activeView.ed2dPath, format, outPath, JSON.stringify(overlay));
+      await exportVectorFile(
+        activeView?.ed2dPath ?? "",
+        format,
+        outPath,
+        JSON.stringify(overlay)
+      );
       useViewportStore
         .getState()
         .setStatusMessage(`Exported ${format.toUpperCase()} (${mode} mode): ${outPath}`);
@@ -590,6 +584,8 @@ export function App() {
         if (lower === "d") useViewportStore.getState().setActiveTool("dimension_baseline");
         else if (lower === "r") useViewportStore.getState().setActiveTool("dimension_radial");
         else if (lower === "o") useViewportStore.getState().setActiveTool("dimension_diameter");
+        else if (lower === "u") useViewportStore.getState().setActiveTool("rev_cloud_reverse");
+        else if (lower === "n") useViewportStore.getState().setActiveTool("text_note");
         return;
       }
 

@@ -25,7 +25,7 @@ export interface LaunchPayload {
 
 export type LaunchTarget = LaunchPayload;
 
-export type ExportFormat = "dxf" | "svg" | "pdf";
+export type ExportFormat = "dxf" | "svg" | "pdf" | "dwg";
 
 export interface EngineExportInfo {
   outputPath: string;
@@ -224,12 +224,19 @@ export async function saveVectorExportDialog(
   if (!isTauriRuntime()) return null;
   const { save } = await import("@tauri-apps/plugin-dialog");
   const label =
-    format === "dxf" ? "AutoCAD DXF R2010" : format === "svg" ? "SVG Vector" : "PDF Document";
+    format === "dxf"
+      ? "AutoCAD DXF R2010"
+      : format === "dwg"
+      ? "AutoCAD Drawing (DWG)"
+      : format === "svg"
+      ? "SVG Vector"
+      : "PDF Document";
   const selected = await save({
     defaultPath: defaultName ?? `drawing.${format}`,
     filters: [{ name: label, extensions: [format] }],
   });
-  return typeof selected === "string" ? selected : null;
+  if (typeof selected !== "string") return null;
+  return selected.toLowerCase().endsWith(`.${format}`) ? selected : `${selected}.${format}`;
 }
 
 export async function saveEdrawProject(
