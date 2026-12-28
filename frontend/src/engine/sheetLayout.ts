@@ -36,6 +36,8 @@ export interface SheetTextMm {
   heightMm: number;
   align: "left" | "center" | "right";
   bold?: boolean;
+  italic?: boolean;
+  fontFamily?: string;
   rgba?: number;
 }
 
@@ -215,6 +217,8 @@ export function computeSheetLayout(
       heightMm: Math.max(1.6, (f.fontSizeMm || 3.2) * Math.min(scaleX, scaleY)),
       align: f.align ?? "left",
       bold: f.bold,
+      italic: f.italic,
+      fontFamily: f.fontFamily,
       rgba: f.rgba,
     }));
   } else {
@@ -235,6 +239,8 @@ export function computeSheetLayout(
         heightMm: Math.min(f.fontSizeMm || 4, tbH * 0.2),
         align: f.align ?? "left",
         bold: f.bold ?? idx === 0,
+        italic: f.italic,
+        fontFamily: f.fontFamily,
         rgba: f.rgba,
       };
     });

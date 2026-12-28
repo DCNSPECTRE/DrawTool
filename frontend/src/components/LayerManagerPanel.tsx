@@ -1,10 +1,9 @@
 import { generateAutoLayersFromXcaf } from "@/engine/autoLayering";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
-import type { IsoLineweightMm, LinetypeId } from "@/types/cad";
+import { ALL_LINETYPES, type IsoLineweightMm, type LinetypeId } from "@/types/cad";
 
 const LINEWEIGHTS: IsoLineweightMm[] = [0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
-const LINETYPES: LinetypeId[] = ["Continuous", "Hidden", "Center", "Phantom", "Section"];
 
 function rgbaToCssHex(rgba: number): string {
   const r = (rgba & 0xff).toString(16).padStart(2, "0");
@@ -191,9 +190,9 @@ export function LayerManagerPanel() {
                     }
                     title="Linetype"
                   >
-                    {LINETYPES.map((lt) => (
-                      <option key={lt} value={lt}>
-                        {lt}
+                    {ALL_LINETYPES.map((lt) => (
+                      <option key={lt.id} value={lt.id}>
+                        {lt.label}
                       </option>
                     ))}
                   </select>

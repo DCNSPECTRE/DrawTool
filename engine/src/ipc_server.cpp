@@ -562,31 +562,35 @@ int runIpcServer(const std::string& endpoint) {
           }
         }
 
-        // Lazy B-Rep rehydration for cache-only reopen when HLR or Section needs shapes
+        const std::string out_ed2d = req->output_ed2d_path()->str();
+
+        // Always attach live B-Rep scene when cached in RAM (so FastPreview writes .shade
+        // and runs Z-buffer HLR), and lazily rehydrate on cache-only reopen when HLR,
+        // Section, or a missing .shade companion needs shapes.
         std::shared_ptr<XcafScene> live_scene_ptr;
         const bool needs_brep = (popts.tier != ProjectionTier::FastPreview) ||
                                 (popts.section.kind != SectionKind::None);
-        if (needs_brep) {
-          if (auto lit = state.live_scenes.find(cache_path_str);
-              lit != state.live_scenes.end()) {
-            live_scene_ptr = lit->second;
-          } else if (!popts.source_path.empty() &&
-                     std::filesystem::exists(popts.source_path)) {
-            sendProgress(transport, req_id, "rehydrate", 5.0f,
-                         "Rehydrating B-Rep geometry from source model...");
-            ImportOptions re_opts;
-            re_opts.source_path = popts.source_path;
-            if (!popts.meta_json_path.empty()) {
-              re_opts.meta_json_path = popts.meta_json_path;
-            }
-            auto re = state.registry.importFile(re_opts);
-            if (re.ok) {
-              live_scene_ptr = std::make_shared<XcafScene>(std::move(re.scene));
-              state.live_scenes[cache_path_str] = live_scene_ptr;
-            }
+        const bool shade_missing =
+            !out_ed2d.empty() && !std::filesystem::exists(out_ed2d + ".shade");
+        if (auto lit = state.live_scenes.find(cache_path_str);
+            lit != state.live_scenes.end()) {
+          live_scene_ptr = lit->second;
+        } else if ((needs_brep || shade_missing) && !popts.source_path.empty() &&
+                   std::filesystem::exists(popts.source_path)) {
+          sendProgress(transport, req_id, "rehydrate", 5.0f,
+                       "Rehydrating B-Rep geometry from source model...");
+          ImportOptions re_opts;
+          re_opts.source_path = popts.source_path;
+          if (!popts.meta_json_path.empty()) {
+            re_opts.meta_json_path = popts.meta_json_path;
           }
-          popts.live_scene = live_scene_ptr.get();
+          auto re = state.registry.importFile(re_opts);
+          if (re.ok) {
+            live_scene_ptr = std::make_shared<XcafScene>(std::move(re.scene));
+            state.live_scenes[cache_path_str] = live_scene_ptr;
+          }
         }
+        popts.live_scene = live_scene_ptr.get();
 
         auto last_progress_time = std::chrono::steady_clock::now();
         float last_progress_pct = -10.0f;
@@ -603,7 +607,6 @@ int runIpcServer(const std::string& endpoint) {
           }
         };
 
-        const std::string out_ed2d = req->output_ed2d_path()->str();
         auto proj = projectSceneToEd2d(it->second, popts,
                                        std::filesystem::path(out_ed2d),
                                        state.cancel_flag);

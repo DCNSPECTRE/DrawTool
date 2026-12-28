@@ -1,13 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
-import type { IsoLineweightMm, LinetypeId, XcafTreeNode } from "@/types/cad";
+import {
+  ALL_LINETYPES,
+  BODY_DISPLAY_OVERRIDE_OPTIONS,
+  type BodyDisplayOverride,
+  type IsoLineweightMm,
+  type LinetypeId,
+  type XcafTreeNode,
+} from "@/types/cad";
 
 const ROW_HEIGHT = 24;
 const OVERSCAN = 8;
 
 const LINEWEIGHTS: IsoLineweightMm[] = [0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
-const LINETYPES: LinetypeId[] = ["Continuous", "Hidden", "Center", "Phantom", "Section"];
 const QUICK_SWATCHES: ReadonlyArray<{ label: string; hex: string; rgba: number }> = [
   { label: "Conduit Green", hex: "#16a34a", rgba: 0xff4aa316 },
   { label: "Safety Red", hex: "#dc2626", rgba: 0xff2626dc },
@@ -46,8 +52,10 @@ export function AssemblyTreePanel() {
   const nodeLayerOverrides = useDocumentStore((s) => s.doc.nodeLayerOverrides);
   const nodeColorOverrides = useDocumentStore((s) => s.doc.nodeColorOverrides);
   const nodeOpacityOverrides = useDocumentStore((s) => s.doc.nodeOpacityOverrides);
+  const nodeFillOpacityOverrides = useDocumentStore((s) => s.doc.nodeFillOpacityOverrides);
   const nodeLineweightOverrides = useDocumentStore((s) => s.doc.nodeLineweightOverrides);
   const nodeLinetypeOverrides = useDocumentStore((s) => s.doc.nodeLinetypeOverrides);
+  const nodeDisplayStyleOverrides = useDocumentStore((s) => s.doc.nodeDisplayStyleOverrides);
 
   const toggleNodesVisibility = useDocumentStore((s) => s.toggleNodesVisibility);
   const isolateNodes = useDocumentStore((s) => s.isolateNodes);
@@ -55,13 +63,17 @@ export function AssemblyTreePanel() {
   const assignNodesToLayer = useDocumentStore((s) => s.assignNodesToLayer);
   const setNodesColorOverride = useDocumentStore((s) => s.setNodesColorOverride);
   const setNodesOpacityOverride = useDocumentStore((s) => s.setNodesOpacityOverride);
+  const setNodesFillOpacityOverride = useDocumentStore((s) => s.setNodesFillOpacityOverride);
   const setNodesLineweightOverride = useDocumentStore((s) => s.setNodesLineweightOverride);
   const setNodesLinetypeOverride = useDocumentStore((s) => s.setNodesLinetypeOverride);
+  const setNodesDisplayStyleOverride = useDocumentStore((s) => s.setNodesDisplayStyleOverride);
   const resetNodesOverrides = useDocumentStore((s) => s.resetNodesOverrides);
 
   const selectedEntityId = useViewportStore((s) => s.selectedEntityId);
+  const highlightedNodeIds = useViewportStore((s) => s.highlightedNodeIds);
   const setSelectedEntityId = useViewportStore((s) => s.setSelectedEntityId);
   const setHighlightedNodeIds = useViewportStore((s) => s.setHighlightedNodeIds);
+  const clearSelection = useViewportStore((s) => s.clearSelection);
 
   const activeView = useMemo(
     () => views.find((v) => v.id === activeViewId) ?? views[0],
@@ -107,6 +119,14 @@ export function AssemblyTreePanel() {
     setSelectedTreeIds([]);
     lastClickedIndexRef.current = null;
   }, [nodes]);
+
+  // Clear local multi-select whenever selection is cleared externally (Esc, paper click, Deselect)
+  useEffect(() => {
+    if (selectedEntityId === null && highlightedNodeIds.length === 0) {
+      setSelectedTreeIds((prev) => (prev.length === 0 ? prev : []));
+      lastClickedIndexRef.current = null;
+    }
+  }, [selectedEntityId, highlightedNodeIds.length]);
 
   const { childrenMap, nodeMap, roots } = useMemo(() => {
     const cMap = new Map<number, XcafTreeNode[]>();
@@ -299,6 +319,18 @@ export function AssemblyTreePanel() {
           <button
             className="btn-mini"
             disabled={effectiveSelectedIds.length === 0}
+            onClick={() => {
+              setSelectedTreeIds([]);
+              lastClickedIndexRef.current = null;
+              clearSelection();
+            }}
+            title="Deselect selected parts (Esc)"
+          >
+            Deselect
+          </button>
+          <button
+            className="btn-mini"
+            disabled={effectiveSelectedIds.length === 0}
             onClick={handleIsolateSelected}
             title="Isolate selected assembly/parts"
           >
@@ -330,6 +362,14 @@ export function AssemblyTreePanel() {
         const curRgba = effColor ?? primaryNode.rgba;
         const hasColorOverride = effColor !== undefined;
 
+        const curDisplayStyle: BodyDisplayOverride =
+          (overrideScope === "view" ? activeView?.nodeDisplayStyleOverrides?.[primaryId] : undefined) ??
+          nodeDisplayStyleOverrides[primaryId] ??
+          "auto";
+        const curFillOpacity =
+          (overrideScope === "view" ? activeView?.nodeFillOpacityOverrides?.[primaryId] : undefined) ??
+          nodeFillOpacityOverrides[primaryId] ??
+          1;
         const curOpacity =
           (overrideScope === "view" ? activeView?.nodeOpacityOverrides?.[primaryId] : undefined) ??
           nodeOpacityOverrides[primaryId] ??
@@ -364,11 +404,43 @@ export function AssemblyTreePanel() {
                   All Views
                 </button>
               </div>
-              <label className="tree-override-field" title="Part opacity">
-                <span>Opacity</span>
+              <label className="tree-override-field" title="Override body display mode (mix wireframe & shaded)">
+                <span>Body</span>
+                <select
+                  className="mini-select"
+                  value={curDisplayStyle}
+                  onChange={(e) => {
+                    const val = e.target.value as BodyDisplayOverride;
+                    setNodesDisplayStyleOverride(allSubtrees, val === "auto" ? null : val, scopeViewId);
+                  }}
+                >
+                  {BODY_DISPLAY_OVERRIDE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="tree-override-field" title="Shaded/colored body fill opacity">
+                <span>Body Op</span>
                 <input
                   type="range"
-                  min={10}
+                  min={5}
+                  max={100}
+                  step={5}
+                  value={Math.round(curFillOpacity * 100)}
+                  onChange={(e) => {
+                    const val = Number(e.target.value) / 100;
+                    setNodesFillOpacityOverride(allSubtrees, val >= 0.99 ? null : val, scopeViewId);
+                  }}
+                />
+                <span className="muted-hint">{Math.round(curFillOpacity * 100)}%</span>
+              </label>
+              <label className="tree-override-field" title="Line/edge opacity">
+                <span>Line Op</span>
+                <input
+                  type="range"
+                  min={5}
                   max={100}
                   step={5}
                   value={Math.round(curOpacity * 100)}
@@ -448,9 +520,9 @@ export function AssemblyTreePanel() {
                     }
                   >
                     <option value="">Auto</option>
-                    {LINETYPES.map((lt) => (
-                      <option key={lt} value={lt}>
-                        {lt}
+                    {ALL_LINETYPES.map((lt) => (
+                      <option key={lt.id} value={lt.id}>
+                        {lt.label}
                       </option>
                     ))}
                   </select>
@@ -502,6 +574,14 @@ export function AssemblyTreePanel() {
         ref={viewportRef}
         className="tree-viewport"
         onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        onClick={(e) => {
+          const target = e.target as HTMLElement;
+          if (e.target === e.currentTarget || target.classList.contains("tree-list")) {
+            setSelectedTreeIds([]);
+            lastClickedIndexRef.current = null;
+            clearSelection();
+          }
+        }}
       >
         <ul className="tree-list tree-spacer" style={{ height: totalHeight }}>
           {visibleSlice.map((row, i) => {

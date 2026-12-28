@@ -23,6 +23,7 @@ import { formatScaleRatio } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import {
+  CAD_FONT_FAMILIES,
   PAPER_DIMENSIONS_MM,
   resolveTitleBlockTokens,
   type PaperStandard,
@@ -586,6 +587,22 @@ export function TitleBlockDesignerModal({
                       <input type="number" step={0.5} value={selectedField.yMm} onChange={(e) => updateSelectedField({ yMm: Number(e.target.value) || 0 })} />
                     </label>
                     <label>
+                      Font Family
+                      <select
+                        value={selectedField.fontFamily ?? ""}
+                        onChange={(e) => updateSelectedField({ fontFamily: e.target.value || undefined })}
+                      >
+                        <option value="">Template Default</option>
+                        {CAD_FONT_FAMILIES.map((ff) => (
+                          <option key={ff.value} value={ff.value}>{ff.label}</option>
+                        ))}
+                        {selectedField.fontFamily &&
+                          !CAD_FONT_FAMILIES.some((ff) => ff.value === selectedField.fontFamily) && (
+                            <option value={selectedField.fontFamily}>Custom: {selectedField.fontFamily}</option>
+                          )}
+                      </select>
+                    </label>
+                    <label>
                       Align
                       <select value={selectedField.align ?? "left"} onChange={(e) => updateSelectedField({ align: e.target.value as "left" | "center" | "right" })}>
                         <option value="left">Left</option>
@@ -593,10 +610,16 @@ export function TitleBlockDesignerModal({
                         <option value="right">Right</option>
                       </select>
                     </label>
-                    <label className="checkbox-row" style={{ alignSelf: "end", paddingBottom: 6 }}>
-                      <input type="checkbox" checked={!!selectedField.bold} onChange={(e) => updateSelectedField({ bold: e.target.checked })} />
-                      Bold
-                    </label>
+                    <div className="style-toggle-row" style={{ alignSelf: "end", paddingBottom: 4 }}>
+                      <label className="checkbox-row">
+                        <input type="checkbox" checked={!!selectedField.bold} onChange={(e) => updateSelectedField({ bold: e.target.checked })} />
+                        Bold
+                      </label>
+                      <label className="checkbox-row">
+                        <input type="checkbox" checked={!!selectedField.italic} onChange={(e) => updateSelectedField({ italic: e.target.checked })} />
+                        Italic
+                      </label>
+                    </div>
                   </div>
                 ) : (
                   <div className="empty-hint">Select or add a field.</div>
@@ -806,6 +829,22 @@ export function TitleBlockDesignerModal({
               <label>
                 Border Lineweight (mm)
                 <input type="number" step={0.1} min={0.25} max={2.0} value={draft.outerBorderLineweightMm ?? 0.7} onChange={(e) => setDraft((p) => ({ ...p, outerBorderLineweightMm: Number(e.target.value) || 0.7 }))} />
+              </label>
+              <label>
+                Title Block Font
+                <select
+                  value={draft.defaultFontFamily ?? ""}
+                  onChange={(e) => setDraft((p) => ({ ...p, defaultFontFamily: e.target.value || undefined }))}
+                >
+                  <option value="">Document Default</option>
+                  {CAD_FONT_FAMILIES.map((ff) => (
+                    <option key={ff.value} value={ff.value}>{ff.label}</option>
+                  ))}
+                  {draft.defaultFontFamily &&
+                    !CAD_FONT_FAMILIES.some((ff) => ff.value === draft.defaultFontFamily) && (
+                      <option value={draft.defaultFontFamily}>Custom: {draft.defaultFontFamily}</option>
+                    )}
+                </select>
               </label>
             </div>
           )}

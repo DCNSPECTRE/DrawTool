@@ -210,6 +210,7 @@ export interface ViewportState {
   setGridSpacingMm: (mm: number) => void;
   toggleOsnapMode: (mode: keyof OsnapModes) => void;
   setOsnapModes: (patch: Partial<OsnapModes>) => void;
+  clearSelection: () => void;
   setSelectedEntityId: (entityId: number | null) => void;
   setSelection: (selection: TypedSelection | null) => void;
   setHoveredViewId: (viewId: number | null) => void;
@@ -463,17 +464,26 @@ export const useViewportStore = create<ViewportState>((set) => ({
         ...patch,
       },
     })),
-  setSelectedEntityId: (selectedEntityId) =>
+  clearSelection: () =>
     set({
+      selection: null,
+      selectedEntityId: null,
+      highlightedNodeIds: [],
+    }),
+  setSelectedEntityId: (selectedEntityId) =>
+    set((s) => ({
       selectedEntityId,
       selection: selectedEntityId !== null ? { kind: "xcaf", id: selectedEntityId } : null,
-    }),
+      highlightedNodeIds: selectedEntityId === null ? [] : s.highlightedNodeIds,
+    })),
   setSelection: (selection) =>
-    set({
+    set((s) => ({
       selection: selection ? { ...selection } : null,
       selectedEntityId:
         selection?.kind === "xcaf" && typeof selection.id === "number" ? selection.id : null,
-    }),
+      highlightedNodeIds:
+        !selection || selection.kind !== "xcaf" ? [] : s.highlightedNodeIds,
+    })),
   setHoveredViewId: (hoveredViewId) => set({ hoveredViewId }),
   setBalloonDraft: (patch) =>
     set((s) => ({

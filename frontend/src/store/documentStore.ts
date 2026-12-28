@@ -4,6 +4,7 @@ import { immer } from "zustand/middleware/immer";
 import {
   PAPER_DIMENSIONS_MM,
   type BalloonCallout,
+  type BodyDisplayOverride,
   type BomOverride,
   type BomTable,
   type CenterlineEntity,
@@ -14,6 +15,7 @@ import {
   type DatumTag,
   type DimensionEntity,
   type DisplayUnits,
+  type DocumentTextSettings,
   type DrawingSheet,
   type DrawingView,
   type GdtFeatureControlFrame,
@@ -39,6 +41,9 @@ import {
   type SymbolBlockDefinition,
   type SymbolBlockInstance,
   type TextNoteEntity,
+  type TextStyleCategory,
+  type TextStyleConfig,
+  type TextStylePreset,
   type TitleBlockTemplate,
   type ViewKind,
   type WeldSymbol,
@@ -112,6 +117,43 @@ export interface DocumentCommand {
   revert: (draft: CadDocumentData) => void;
 }
 
+export function createDefaultTextSettings(): DocumentTextSettings {
+  const sans = "Inter, -apple-system, BlinkMacSystemFont, sans-serif";
+  const iso = "ISOCPEUR, Bahnschrift, 'DIN Alternate', sans-serif";
+  return {
+    defaults: {
+      general: { fontFamily: sans, fontSizeMm: 3.0, bold: false, italic: false, colorRgba: 0xff2a170f },
+      table: { fontFamily: sans, fontSizeMm: 2.2, bold: false, italic: false, colorRgba: 0xff2a170f },
+      leader: { fontFamily: sans, fontSizeMm: 2.5, bold: false, italic: false, colorRgba: 0xff2a170f },
+      dimension: { fontFamily: iso, fontSizeMm: 2.5, bold: false, italic: false, colorRgba: 0xff2a170f },
+      balloon: { fontFamily: sans, fontSizeMm: 3.0, bold: true, italic: false, colorRgba: 0xff2a170f },
+      titleBlock: { fontFamily: sans, fontSizeMm: 3.2, bold: false, italic: false, colorRgba: 0xff2a170f },
+    },
+    presets: [
+      {
+        id: "preset-iso-tech",
+        name: "ISO Technical",
+        style: { fontFamily: iso, fontSizeMm: 2.5, bold: false, italic: false, colorRgba: 0xff2a170f },
+      },
+      {
+        id: "preset-bold-callout",
+        name: "Bold Callout",
+        style: { fontFamily: "Arial, Helvetica, sans-serif", fontSizeMm: 3.2, bold: true, italic: false, colorRgba: 0xff2a170f },
+      },
+      {
+        id: "preset-compact-table",
+        name: "Compact Table",
+        style: { fontFamily: "Consolas, 'SFMono-Regular', Menlo, monospace", fontSizeMm: 2.0, bold: false, italic: false, colorRgba: 0xff2a170f },
+      },
+      {
+        id: "preset-drawing-title",
+        name: "Drawing Title",
+        style: { fontFamily: "Arial, Helvetica, sans-serif", fontSizeMm: 4.5, bold: true, italic: false, colorRgba: 0xff2a170f },
+      },
+    ],
+  };
+}
+
 export interface CadDocumentData {
   schemaVersion: 1;
   units: "mm";
@@ -133,8 +175,11 @@ export interface CadDocumentData {
   nodeLayerOverrides: Record<number, number>;
   nodeColorOverrides: Record<number, number>;
   nodeOpacityOverrides: Record<number, number>;
+  nodeFillOpacityOverrides: Record<number, number>;
   nodeLineweightOverrides: Record<number, IsoLineweightMm>;
   nodeLinetypeOverrides: Record<number, LinetypeId>;
+  nodeDisplayStyleOverrides: Record<number, BodyDisplayOverride>;
+  textSettings: DocumentTextSettings;
   dimensions: DimensionEntity[];
   balloons: BalloonCallout[];
   bomTables: BomTable[];
@@ -303,8 +348,11 @@ function createInitialDocument(): CadDocumentData {
     nodeLayerOverrides: {},
     nodeColorOverrides: {},
     nodeOpacityOverrides: {},
+    nodeFillOpacityOverrides: {},
     nodeLineweightOverrides: {},
     nodeLinetypeOverrides: {},
+    nodeDisplayStyleOverrides: {},
+    textSettings: createDefaultTextSettings(),
     dimensions: [],
     balloons: [],
     bomTables: [],
@@ -369,6 +417,7 @@ export interface DocumentStoreState {
     cachePath: string;
     sourceSha256: string;
     xcafNodes?: XcafTreeNode[];
+    resetSessionForNewModel?: boolean;
   }) => void;
 
   // Layers CRUD & Auto-layering
@@ -387,6 +436,7 @@ export interface DocumentStoreState {
   assignNodesToLayer: (nodeIds: number[], layerId: number | null, viewId?: number) => void;
   setNodesColorOverride: (nodeIds: number[], rgba: number | null, viewId?: number) => void;
   setNodesOpacityOverride: (nodeIds: number[], opacity: number | null, viewId?: number) => void;
+  setNodesFillOpacityOverride: (nodeIds: number[], opacity: number | null, viewId?: number) => void;
   setNodesLineweightOverride: (
     nodeIds: number[],
     lineweightMm: IsoLineweightMm | null,
@@ -397,7 +447,18 @@ export interface DocumentStoreState {
     linetype: LinetypeId | null,
     viewId?: number
   ) => void;
+  setNodesDisplayStyleOverride: (
+    nodeIds: number[],
+    style: BodyDisplayOverride | null,
+    viewId?: number
+  ) => void;
   resetNodesOverrides: (nodeIds: number[], viewId?: number) => void;
+
+  // Text Styles & Presets
+  updateTextStyleDefault: (category: TextStyleCategory, patch: Partial<TextStyleConfig>) => void;
+  upsertTextStylePreset: (preset: TextStylePreset) => void;
+  deleteTextStylePreset: (id: string) => void;
+  applyTextStylePresetToCategory: (presetId: string, category: TextStyleCategory) => void;
 
   // Assembly node visibility
   setHiddenNodeIds: (nodeIds: number[]) => void;
@@ -660,6 +721,12 @@ export const useDocumentStore = create<DocumentStoreState>()(
             !Array.isArray(raw.nodeOpacityOverrides)
               ? deepClone(raw.nodeOpacityOverrides)
               : {},
+          nodeFillOpacityOverrides:
+            raw.nodeFillOpacityOverrides &&
+            typeof raw.nodeFillOpacityOverrides === "object" &&
+            !Array.isArray(raw.nodeFillOpacityOverrides)
+              ? deepClone(raw.nodeFillOpacityOverrides)
+              : {},
           nodeLineweightOverrides:
             raw.nodeLineweightOverrides &&
             typeof raw.nodeLineweightOverrides === "object" &&
@@ -672,6 +739,30 @@ export const useDocumentStore = create<DocumentStoreState>()(
             !Array.isArray(raw.nodeLinetypeOverrides)
               ? deepClone(raw.nodeLinetypeOverrides)
               : {},
+          nodeDisplayStyleOverrides:
+            raw.nodeDisplayStyleOverrides &&
+            typeof raw.nodeDisplayStyleOverrides === "object" &&
+            !Array.isArray(raw.nodeDisplayStyleOverrides)
+              ? deepClone(raw.nodeDisplayStyleOverrides)
+              : {},
+          textSettings: (() => {
+            const baseTs = createDefaultTextSettings();
+            if (raw.textSettings && typeof raw.textSettings === "object" && !Array.isArray(raw.textSettings)) {
+              const incoming = raw.textSettings as Partial<DocumentTextSettings>;
+              if (incoming.defaults && typeof incoming.defaults === "object") {
+                for (const key of Object.keys(baseTs.defaults) as TextStyleCategory[]) {
+                  const incDef = incoming.defaults[key];
+                  if (incDef && typeof incDef === "object") {
+                    baseTs.defaults[key] = { ...baseTs.defaults[key], ...deepClone(incDef) };
+                  }
+                }
+              }
+              if (Array.isArray(incoming.presets) && incoming.presets.length > 0) {
+                baseTs.presets = deepClone(incoming.presets);
+              }
+            }
+            return baseTs;
+          })(),
           dimensions: Array.isArray(raw.dimensions) ? deepClone(raw.dimensions) : [],
           balloons: Array.isArray(raw.balloons) ? deepClone(raw.balloons) : [],
           bomTables: Array.isArray(raw.bomTables) ? deepClone(raw.bomTables) : [],
@@ -704,10 +795,28 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (Array.isArray(raw.symbolInstances)) {
           hydrated.symbolInstances = deepClone(raw.symbolInstances);
         }
+        if (raw.projectionStandard === "first_angle" || raw.projectionStandard === "third_angle") {
+          hydrated.projectionStandard = raw.projectionStandard;
+        }
+        if (
+          raw.displayUnits === "mm" ||
+          raw.displayUnits === "cm" ||
+          raw.displayUnits === "m" ||
+          raw.displayUnits === "in"
+        ) {
+          hydrated.displayUnits = raw.displayUnits;
+        }
+        if (Array.isArray(raw.projectionSymbols)) {
+          hydrated.projectionSymbols = deepClone(raw.projectionSymbols);
+        }
+        if (Array.isArray(raw.centerMarks)) hydrated.centerMarks = deepClone(raw.centerMarks);
+        if (Array.isArray(raw.centerlines)) hydrated.centerlines = deepClone(raw.centerlines);
+        if (Array.isArray(raw.textNotes)) hydrated.textNotes = deepClone(raw.textNotes);
         if (Array.isArray(raw.leaderNotes)) hydrated.leaderNotes = deepClone(raw.leaderNotes);
         if (Array.isArray(raw.revisionClouds)) {
           hydrated.revisionClouds = deepClone(raw.revisionClouds);
         }
+        if (Array.isArray(raw.generalTables)) hydrated.generalTables = deepClone(raw.generalTables);
 
         state.doc = hydrated;
         state.undoStack = [];
@@ -716,6 +825,67 @@ export const useDocumentStore = create<DocumentStoreState>()(
 
     setLoadedModelInfo: (info) =>
       set((state) => {
+        const wasDemo =
+          state.doc.sourceModelPath === null && state.doc.cachePath === null;
+        if (info.resetSessionForNewModel) {
+          state.doc.layers = {
+            0: {
+              id: 0,
+              name: "0 — Default",
+              visible: true,
+              frozen: false,
+              locked: false,
+              colorOverrideRgba: null,
+              lineweightMm: 0.25,
+              linetype: "Continuous",
+              plottable: true,
+              sourceRgbMatch: null,
+              opacity: 1.0,
+            },
+          };
+          state.doc.hiddenNodeIds = [];
+          state.doc.nodeLayerOverrides = {};
+          state.doc.nodeColorOverrides = {};
+          state.doc.nodeOpacityOverrides = {};
+          state.doc.nodeFillOpacityOverrides = {};
+          state.doc.nodeLineweightOverrides = {};
+          state.doc.nodeLinetypeOverrides = {};
+          state.doc.nodeDisplayStyleOverrides = {};
+          if (wasDemo && state.doc.views.length > 0) {
+            const firstView = deepClone(state.doc.views[0]);
+            firstView.hiddenNodeIds = [];
+            firstView.nodeLayerOverrides = {};
+            firstView.nodeColorOverrides = {};
+            firstView.nodeOpacityOverrides = {};
+            firstView.nodeFillOpacityOverrides = {};
+            firstView.nodeLineweightOverrides = {};
+            firstView.nodeLinetypeOverrides = {};
+            firstView.nodeDisplayStyleOverrides = {};
+            firstView.ed2dPath = undefined;
+            firstView.cutLoops = undefined;
+            state.doc.views = [firstView];
+            state.doc.activeViewId = firstView.id;
+          } else {
+            for (const v of state.doc.views) {
+              v.hiddenNodeIds = [];
+              v.nodeLayerOverrides = {};
+              v.nodeColorOverrides = {};
+              v.nodeOpacityOverrides = {};
+              v.nodeFillOpacityOverrides = {};
+              v.nodeLineweightOverrides = {};
+              v.nodeLinetypeOverrides = {};
+              v.nodeDisplayStyleOverrides = {};
+              v.ed2dPath = undefined;
+              v.cutLoops = undefined;
+            }
+          }
+          if (!info.projectName && info.sourceModelPath) {
+            const base = info.sourceModelPath.split(/[/\\]/).pop() ?? info.sourceModelPath;
+            state.doc.projectName = base.replace(/\.(step|stp|iges|igs|gltf|glb|ifc)$/i, "") || base;
+          }
+          state.undoStack = [];
+          state.redoStack = [];
+        }
         if (info.projectName) state.doc.projectName = info.projectName;
         state.doc.sourceModelPath = info.sourceModelPath;
         state.doc.cachePath = info.cachePath;
@@ -1088,6 +1258,85 @@ export const useDocumentStore = create<DocumentStoreState>()(
         state.redoStack = [];
       }),
 
+    setNodesFillOpacityOverride: (nodeIds, opacity, viewId) =>
+      set((state) => {
+        const unique = normalizeNodeIds(nodeIds);
+        if (unique.length === 0) return;
+        const targetView = viewId !== undefined ? state.doc.views.find((v) => v.id === viewId) : undefined;
+        if (viewId !== undefined && !targetView) return;
+        const clamped = opacity === null ? null : Math.max(0.05, Math.min(1.0, opacity));
+        const prev = deepClone(
+          targetView ? targetView.nodeFillOpacityOverrides ?? {} : state.doc.nodeFillOpacityOverrides
+        );
+        const next = deepClone(prev);
+        for (const id of unique) {
+          if (clamped === null || clamped >= 0.999) delete next[id];
+          else next[id] = clamped;
+        }
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: clamped === null ? "Reset body fill opacity" : `Set body fill opacity ${Math.round(clamped * 100)}%`,
+          apply: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeFillOpacityOverrides = deepClone(next);
+            } else {
+              d.nodeFillOpacityOverrides = deepClone(next);
+            }
+          },
+          revert: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeFillOpacityOverrides = deepClone(prev);
+            } else {
+              d.nodeFillOpacityOverrides = deepClone(prev);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    setNodesDisplayStyleOverride: (nodeIds, style, viewId) =>
+      set((state) => {
+        const unique = normalizeNodeIds(nodeIds);
+        if (unique.length === 0) return;
+        const targetView = viewId !== undefined ? state.doc.views.find((v) => v.id === viewId) : undefined;
+        if (viewId !== undefined && !targetView) return;
+        const prev = deepClone(
+          targetView ? targetView.nodeDisplayStyleOverrides ?? {} : state.doc.nodeDisplayStyleOverrides
+        );
+        const next = deepClone(prev);
+        for (const id of unique) {
+          if (style === null || style === "auto") delete next[id];
+          else next[id] = style;
+        }
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: style === null || style === "auto" ? "Reset body display style" : `Set body display style ${style}`,
+          apply: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeDisplayStyleOverrides = deepClone(next);
+            } else {
+              d.nodeDisplayStyleOverrides = deepClone(next);
+            }
+          },
+          revert: (d) => {
+            if (viewId !== undefined) {
+              const v = d.views.find((vw) => vw.id === viewId);
+              if (v) v.nodeDisplayStyleOverrides = deepClone(prev);
+            } else {
+              d.nodeDisplayStyleOverrides = deepClone(prev);
+            }
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
     resetNodesOverrides: (nodeIds, viewId) =>
       set((state) => {
         const unique = normalizeNodeIds(nodeIds);
@@ -1099,22 +1348,28 @@ export const useDocumentStore = create<DocumentStoreState>()(
           layer: deepClone(src.nodeLayerOverrides ?? {}),
           color: deepClone(src.nodeColorOverrides ?? {}),
           opacity: deepClone(src.nodeOpacityOverrides ?? {}),
+          fillOpacity: deepClone(src.nodeFillOpacityOverrides ?? {}),
           lw: deepClone(src.nodeLineweightOverrides ?? {}),
           lt: deepClone(src.nodeLinetypeOverrides ?? {}),
+          ds: deepClone(src.nodeDisplayStyleOverrides ?? {}),
         };
         const next = {
           layer: deepClone(prev.layer),
           color: deepClone(prev.color),
           opacity: deepClone(prev.opacity),
+          fillOpacity: deepClone(prev.fillOpacity),
           lw: deepClone(prev.lw),
           lt: deepClone(prev.lt),
+          ds: deepClone(prev.ds),
         };
         for (const id of unique) {
           delete next.layer[id];
           delete next.color[id];
           delete next.opacity[id];
+          delete next.fillOpacity[id];
           delete next.lw[id];
           delete next.lt[id];
+          delete next.ds[id];
         }
         if (deepEqual(prev, next)) return;
         const writeAll = (d: CadDocumentData, vals: typeof prev) => {
@@ -1123,13 +1378,107 @@ export const useDocumentStore = create<DocumentStoreState>()(
           dst.nodeLayerOverrides = deepClone(vals.layer);
           dst.nodeColorOverrides = deepClone(vals.color);
           dst.nodeOpacityOverrides = deepClone(vals.opacity);
+          dst.nodeFillOpacityOverrides = deepClone(vals.fillOpacity);
           dst.nodeLineweightOverrides = deepClone(vals.lw);
           dst.nodeLinetypeOverrides = deepClone(vals.lt);
+          dst.nodeDisplayStyleOverrides = deepClone(vals.ds);
         };
         const cmd: DocumentCommand = {
           label: "Reset node appearance overrides",
           apply: (d) => writeAll(d, next),
           revert: (d) => writeAll(d, prev),
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    updateTextStyleDefault: (category, patch) =>
+      set((state) => {
+        const prev = deepClone(state.doc.textSettings.defaults[category]);
+        const next: TextStyleConfig = deepClone({
+          ...prev,
+          ...patch,
+          fontSizeMm: Math.max(0.8, Number(patch.fontSizeMm ?? prev.fontSizeMm) || prev.fontSizeMm),
+        });
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: `Update ${category} text default`,
+          apply: (d) => {
+            d.textSettings.defaults[category] = deepClone(next);
+          },
+          revert: (d) => {
+            d.textSettings.defaults[category] = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    upsertTextStylePreset: (preset) =>
+      set((state) => {
+        const prev = deepClone(state.doc.textSettings.presets);
+        const cleanPreset = deepClone({
+          ...preset,
+          style: {
+            ...preset.style,
+            fontSizeMm: Math.max(0.8, Number(preset.style.fontSizeMm) || 2.5),
+          },
+        });
+        const idx = prev.findIndex((p) => p.id === cleanPreset.id);
+        const next = deepClone(prev);
+        if (idx !== -1) next[idx] = cleanPreset;
+        else next.push(cleanPreset);
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: idx !== -1 ? `Update text preset ${cleanPreset.name}` : `Add text preset ${cleanPreset.name}`,
+          apply: (d) => {
+            d.textSettings.presets = deepClone(next);
+          },
+          revert: (d) => {
+            d.textSettings.presets = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    deleteTextStylePreset: (id) =>
+      set((state) => {
+        const prev = deepClone(state.doc.textSettings.presets);
+        const next = prev.filter((p) => p.id !== id);
+        if (next.length === prev.length) return;
+        const cmd: DocumentCommand = {
+          label: "Delete text style preset",
+          apply: (d) => {
+            d.textSettings.presets = deepClone(next);
+          },
+          revert: (d) => {
+            d.textSettings.presets = deepClone(prev);
+          },
+        };
+        cmd.apply(state.doc);
+        state.undoStack.push(cmd);
+        state.redoStack = [];
+      }),
+
+    applyTextStylePresetToCategory: (presetId, category) =>
+      set((state) => {
+        const preset = state.doc.textSettings.presets.find((p) => p.id === presetId);
+        if (!preset) return;
+        const prev = deepClone(state.doc.textSettings.defaults[category]);
+        const next = deepClone(preset.style);
+        if (deepEqual(prev, next)) return;
+        const cmd: DocumentCommand = {
+          label: `Apply preset ${preset.name} to ${category}`,
+          apply: (d) => {
+            d.textSettings.defaults[category] = deepClone(next);
+          },
+          revert: (d) => {
+            d.textSettings.defaults[category] = deepClone(prev);
+          },
         };
         cmd.apply(state.doc);
         state.undoStack.push(cmd);

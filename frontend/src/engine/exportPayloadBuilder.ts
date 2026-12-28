@@ -1,8 +1,10 @@
 import type { CadDocumentData } from "@/store/documentStore";
 import type {
+  BodyDisplayOverride,
   LayerEntry,
   LinetypeId,
   Point2DMm,
+  TextStyleCategory,
   VectorExportArc,
   VectorExportCircle,
   VectorExportLayerConfig,
@@ -15,6 +17,7 @@ import type {
   VectorExportViewTransform,
   XcafTreeNode,
 } from "@/types/cad";
+import { applyRgbaOpacity, resolveEntityTextStyle, type EntityTextStyleOverrides } from "./textStyleResolver";
 import {
   buildCenterlinePrimitives,
   buildCenterMarkPrimitives,
@@ -197,8 +200,10 @@ export function buildExportOverlayPayload(
     const nLayer = toStringRecord(v.nodeLayerOverrides);
     const nColor = toColorRecord(v.nodeColorOverrides);
     const nOpacity = toStringRecord(v.nodeOpacityOverrides);
+    const nFillOpacity = toStringRecord(v.nodeFillOpacityOverrides);
     const nLw = toStringRecord(v.nodeLineweightOverrides);
     const nLt = toStringRecord(v.nodeLinetypeOverrides);
+    const nDisplay = toStringRecord(v.nodeDisplayStyleOverrides);
 
     return {
       originMm: [vtOrigin.x, vtOrigin.y],
@@ -211,8 +216,10 @@ export function buildExportOverlayPayload(
       ...(nLayer ? { nodeLayerOverrides: nLayer } : {}),
       ...(nColor ? { nodeColorOverrides: nColor } : {}),
       ...(nOpacity ? { nodeOpacityOverrides: nOpacity } : {}),
+      ...(nFillOpacity ? { nodeFillOpacityOverrides: nFillOpacity } : {}),
       ...(nLw ? { nodeLineweightOverrides: nLw } : {}),
       ...(nLt ? { nodeLinetypeOverrides: nLt } : {}),
+      ...(nDisplay ? { nodeDisplayStyleOverrides: nDisplay } : {}),
     };
   };
 
@@ -381,7 +388,13 @@ export function buildExportOverlayPayload(
         }
       }
     }
+    const resolveText = (cat: TextStyleCategory, entity?: EntityTextStyleOverrides) =>
+      resolveEntityTextStyle(doc.textSettings, cat, entity);
     for (const tt of layout.titleBlockTexts) {
+      const ttStyle = resolveText("titleBlock", {
+        fontFamily: tt.fontFamily ?? activeSheet.titleBlock.defaultFontFamily,
+        italic: tt.italic,
+      });
       if (tt.label) {
         texts.push({
           x: tt.x,
@@ -392,6 +405,8 @@ export function buildExportOverlayPayload(
           align: tt.align,
           rgba: COLOR_MUTED,
           layerId: sheetLayerId,
+          fontFamily: ttStyle.fontFamily,
+          bold: true,
         });
       }
       texts.push({
@@ -401,14 +416,19 @@ export function buildExportOverlayPayload(
         heightMm: tt.heightMm,
         rotationDeg: 0,
         align: tt.align,
-        rgba: tt.rgba ?? COLOR_DARK,
+        rgba: tt.rgba ?? ttStyle.colorRgba ?? COLOR_DARK,
         layerId: sheetLayerId,
+        fontFamily: ttStyle.fontFamily,
+        bold: tt.bold || ttStyle.bold,
+        italic: ttStyle.italic,
       });
     }
 
     // On-sheet BOM tables (already stored in sheet mm, respecting custom columns)
     for (const table of doc.bomTables) {
       if (table.sheetId !== activeSheet.id) continue;
+      const bomStyle = resolveText("table", table);
+      const bomRgba = bomStyle.colorRgba ?? COLOR_DARK;
       const cols =
         table.columns && table.columns.length > 0
           ? table.columns
@@ -465,11 +485,14 @@ export function buildExportOverlayPayload(
           x: cx + 1.5,
           y: yTop - rowH * 0.65,
           text: cols[ci].header,
-          heightMm: 2.6,
+          heightMm: Math.max(table.fontSizeMm ? table.fontSizeMm * 1.1 : 2.6, 1.5),
           rotationDeg: 0,
           align: "left",
-          rgba: COLOR_DARK,
+          rgba: bomRgba,
           layerId: sheetLayerId,
+          fontFamily: bomStyle.fontFamily,
+          bold: true,
+          italic: bomStyle.italic,
         });
         cx += cols[ci].widthMm;
       }
@@ -489,11 +512,14 @@ export function buildExportOverlayPayload(
             x: colX + 1.5,
             y,
             text: val,
-            heightMm: 2.3,
+            heightMm: table.fontSizeMm ?? bomStyle.fontSizeMm,
             rotationDeg: 0,
             align: "left",
-            rgba: COLOR_DARK,
+            rgba: bomRgba,
             layerId: sheetLayerId,
+            fontFamily: bomStyle.fontFamily,
+            bold: bomStyle.bold,
+            italic: bomStyle.italic,
           });
           colX += col.widthMm;
         });
@@ -503,7 +529,12 @@ export function buildExportOverlayPayload(
     // On-sheet Custom Tables (shared wrapped multi-line layout)
     for (const table of doc.customTables) {
       if (table.sheetId !== activeSheet.id) continue;
-      const tbl = computeWrappedCustomTableLayout(table);
+      const tblStyle = resolveText("table", table);
+      const tblRgba = tblStyle.colorRgba ?? COLOR_DARK;
+      const tbl = computeWrappedCustomTableLayout({
+        ...table,
+        fontSizeMm: table.fontSizeMm ?? tblStyle.fontSizeMm,
+      });
       const tblLayer = table.layerId ?? sheetLayerId;
       const x0 = tbl.x0Mm;
       const padV = Math.max(1.1, tbl.fontSizeMm * 0.55);
@@ -534,8 +565,11 @@ export function buildExportOverlayPayload(
           heightMm: Math.min(3.4, tbl.fontSizeMm * 1.2),
           rotationDeg: 0,
           align: "center",
-          rgba: COLOR_DARK,
+          rgba: tblRgba,
           layerId: tblLayer,
+          fontFamily: tblStyle.fontFamily,
+          bold: true,
+          italic: tblStyle.italic,
         });
       }
       // Header bottom divider + row dividers
@@ -586,8 +620,11 @@ export function buildExportOverlayPayload(
             heightMm: tbl.fontSizeMm,
             rotationDeg: 0,
             align: "left",
-            rgba: COLOR_DARK,
+            rgba: tblRgba,
             layerId: tblLayer,
+            fontFamily: tblStyle.fontFamily,
+            bold: true,
+            italic: tblStyle.italic,
           });
         });
       }
@@ -605,8 +642,11 @@ export function buildExportOverlayPayload(
               heightMm: tbl.fontSizeMm,
               rotationDeg: 0,
               align: "left",
-              rgba: COLOR_DARK,
+              rgba: tblRgba,
               layerId: tblLayer,
+              fontFamily: tblStyle.fontFamily,
+              bold: tblStyle.bold,
+              italic: tblStyle.italic,
             });
           });
         });
@@ -871,9 +911,10 @@ export function buildExportOverlayPayload(
     if (!isLayerExportable(layer)) continue;
     const sTx = txFor(sk.viewId);
     const sTs = tsFor(sk.viewId);
-    const rgba = layer?.colorOverrideRgba ?? COLOR_DARK;
+    const baseRgba = layer?.colorOverrideRgba ?? COLOR_DARK;
+    const rgba = applyRgbaOpacity(baseRgba, sk.opacity ?? layer?.opacity);
     const lw = layer?.lineweightMm ?? 0.25;
-    const lt: LinetypeId = layer?.linetype ?? "Continuous";
+    const lt: LinetypeId = sk.linetype ?? layer?.linetype ?? "Continuous";
     if (sk.kind === "line") {
       const [x0, y0] = sTx(sk.p0);
       const [x1, y1] = sTx(sk.p1);
@@ -949,7 +990,9 @@ export function buildExportOverlayPayload(
     const dTx = txFor(dim.viewId);
     const dTs = tsFor(dim.viewId);
     const prim = buildDimensionGeometry(dim, ownerView);
+    const dimStyle = resolveEntityTextStyle(doc.textSettings, "dimension", dim);
     const rgba = layer?.colorOverrideRgba ?? (mode === "sheet" ? COLOR_DARK : COLOR_ACCENT);
+    const dimTextRgba = dimStyle.colorRgba ?? rgba;
     for (const l of prim.lines) {
       const [x0, y0] = dTx(l.p0);
       const [x1, y1] = dTx(l.p1);
@@ -991,11 +1034,17 @@ export function buildExportOverlayPayload(
       x: txX,
       y: txY,
       text: prim.text.value,
-      heightMm: textHFor(dim.viewId, prim.text.heightMm),
+      heightMm:
+        dim.fontSizeMm !== undefined
+          ? dim.fontSizeMm
+          : textHFor(dim.viewId, prim.text.heightMm),
       rotationDeg: prim.text.rotationDeg,
       align: prim.text.align,
-      rgba,
+      rgba: dimTextRgba,
       layerId: dim.layerId,
+      fontFamily: dimStyle.fontFamily,
+      bold: dimStyle.bold,
+      italic: dimStyle.italic,
     });
   }
 
@@ -1006,7 +1055,9 @@ export function buildExportOverlayPayload(
     const layer = doc.layers[layerId];
     if (!isLayerExportable(layer)) continue;
     const bTx = txFor(b.viewId);
+    const balStyle = resolveEntityTextStyle(doc.textSettings, "balloon", b);
     const rgba = COLOR_DARK;
+    const balTextRgba = balStyle.colorRgba ?? rgba;
     const [lx, ly] = bTx(b.leaderTargetMm);
     const [bx, by] = bTx(b.bubbleCenterMm);
     const dx = bx - lx;
@@ -1109,22 +1160,28 @@ export function buildExportOverlayPayload(
         x: bx,
         y: by - balloonRadiusOut * 0.52,
         text: String(b.quantity ?? 1),
-        heightMm: balloonRadiusOut * 0.55,
+        heightMm: b.fontSizeMm ? b.fontSizeMm * 0.78 : balloonRadiusOut * 0.55,
         rotationDeg: 0,
         align: "center",
-        rgba,
+        rgba: balTextRgba,
         layerId,
+        fontFamily: balStyle.fontFamily,
+        bold: balStyle.bold,
+        italic: balStyle.italic,
       });
     }
     texts.push({
       x: bx,
       y: b.shape === "split_circle" ? by + balloonRadiusOut * 0.25 : by - balloonRadiusOut * 0.22,
       text: b.customLabel ?? String(b.itemNumber),
-      heightMm: balloonRadiusOut * 0.72,
+      heightMm: b.fontSizeMm ?? balloonRadiusOut * 0.72,
       rotationDeg: 0,
       align: "center",
-      rgba,
+      rgba: balTextRgba,
       layerId,
+      fontFamily: balStyle.fontFamily,
+      bold: balStyle.bold,
+      italic: balStyle.italic,
     });
   }
 
@@ -1323,8 +1380,10 @@ export function buildExportOverlayPayload(
   for (const sf of doc.surfaceFinishes ?? []) emitSymbol(buildSurfaceFinishPrimitives(sf, symSizeFor(sf.viewId)), 0, sf.viewId);
   for (const ws of doc.weldSymbols ?? []) emitSymbol(buildWeldSymbolPrimitives(ws, symSizeFor(ws.viewId) * 1.15), 0, ws.viewId);
 
-  // On-sheet Revision & Hole tables
-  const emitGridTable = (grid: TableGridGeometry) => {
+  // On-sheet Revision, Hole & General tables
+  const emitGridTable = (grid: TableGridGeometry, textOverride?: EntityTextStyleOverrides) => {
+    const tblStyle = resolveEntityTextStyle(doc.textSettings, "table", textOverride);
+    const tblRgba = tblStyle.colorRgba ?? COLOR_DARK;
     const yTop = grid.yBottom + grid.height;
     polylines.push({
       points: rectToPolyline(grid.x0, grid.yBottom, grid.width, grid.height),
@@ -1365,11 +1424,14 @@ export function buildExportOverlayPayload(
         x: cx + 1.4,
         y: yTop - grid.rowHeight * 0.65,
         text: h,
-        heightMm: 2.5,
+        heightMm: textOverride?.fontSizeMm ? textOverride.fontSizeMm * 1.1 : 2.5,
         rotationDeg: 0,
         align: "left",
-        rgba: COLOR_DARK,
+        rgba: tblRgba,
         layerId: 0,
+        fontFamily: tblStyle.fontFamily,
+        bold: true,
+        italic: tblStyle.italic,
       });
       cx += grid.colWidths[ci] ?? 20;
     });
@@ -1381,11 +1443,14 @@ export function buildExportOverlayPayload(
           x: rx + 1.4,
           y,
           text: val,
-          heightMm: 2.2,
+          heightMm: textOverride?.fontSizeMm ?? tblStyle.fontSizeMm,
           rotationDeg: 0,
           align: "left",
-          rgba: COLOR_DARK,
+          rgba: tblRgba,
           layerId: 0,
+          fontFamily: tblStyle.fontFamily,
+          bold: tblStyle.bold,
+          italic: tblStyle.italic,
         });
         rx += grid.colWidths[ci] ?? 20;
       });
@@ -1393,13 +1458,13 @@ export function buildExportOverlayPayload(
   };
   if (mode === "sheet" && activeSheet) {
     for (const rt of doc.revisionTables ?? []) {
-      if (rt.sheetId === activeSheet.id) emitGridTable(buildRevisionTableGrid(rt));
+      if (rt.sheetId === activeSheet.id) emitGridTable(buildRevisionTableGrid(rt), rt);
     }
     for (const ht of doc.holeTables ?? []) {
-      emitGridTable(buildHoleTableGrid(ht));
+      emitGridTable(buildHoleTableGrid(ht), ht);
     }
     for (const gt of doc.generalTables ?? []) {
-      if (gt.sheetId === activeSheet.id) emitGridTable(buildGeneralTableGrid(gt));
+      if (gt.sheetId === activeSheet.id) emitGridTable(buildGeneralTableGrid(gt), gt);
     }
     for (const sym of doc.projectionSymbols ?? []) {
       if (sym.sheetId !== activeSheet.id) continue;
@@ -1419,28 +1484,36 @@ export function buildExportOverlayPayload(
     }
     for (const note of doc.textNotes ?? []) {
       if (note.sheetId !== activeSheet.id) continue;
+      const noteStyle = resolveEntityTextStyle(doc.textSettings, "general", note);
       texts.push({
         x: note.positionMm.x,
         y: note.positionMm.y,
         text: note.text,
-        heightMm: note.fontSizeMm,
+        heightMm: note.fontSizeMm ?? noteStyle.fontSizeMm,
         rotationDeg: note.rotationDeg ?? 0,
         align: note.align ?? "left",
-        rgba: COLOR_DARK,
+        rgba: noteStyle.colorRgba ?? COLOR_DARK,
         layerId: note.layerId,
+        fontFamily: noteStyle.fontFamily,
+        bold: noteStyle.bold,
+        italic: noteStyle.italic,
       });
     }
     for (const ldr of doc.leaderNotes ?? []) {
       if (ldr.sheetId !== activeSheet.id) continue;
       const layer = doc.layers[ldr.layerId];
       if (!isLayerExportable(layer)) continue;
-      const rgba = ldr.rgba ?? layer?.colorOverrideRgba ?? COLOR_DARK;
+      const ldrStyle = resolveEntityTextStyle(doc.textSettings, "leader", ldr);
+      const baseRgba = ldr.rgba ?? layer?.colorOverrideRgba ?? COLOR_DARK;
+      const rgba = applyRgbaOpacity(baseRgba, ldr.opacity ?? layer?.opacity);
+      const textRgba = applyRgbaOpacity(ldrStyle.colorRgba ?? baseRgba, ldr.opacity ?? layer?.opacity);
+      const lt: LinetypeId = ldr.linetype ?? "Continuous";
       const geom = buildLeaderNoteGeometry(ldr);
       for (const l of geom.leaderLines) {
         lines.push({
           x0: l.p0.x, y0: l.p0.y,
           x1: l.p1.x, y1: l.p1.y,
-          rgba, layerId: ldr.layerId, lineweightMm: 0.25, linetype: "Continuous",
+          rgba, layerId: ldr.layerId, lineweightMm: 0.25, linetype: lt,
         });
       }
       if (geom.arrowPolygon) {
@@ -1474,11 +1547,14 @@ export function buildExportOverlayPayload(
           x: geom.textAnchor.x,
           y: geom.textAnchor.y - idx * geom.lineHeightMm,
           text: lineStr,
-          heightMm: ldr.fontSizeMm,
+          heightMm: ldr.fontSizeMm ?? ldrStyle.fontSizeMm,
           rotationDeg: 0,
           align: geom.textAlign,
-          rgba,
+          rgba: textRgba,
           layerId: ldr.layerId,
+          fontFamily: ldrStyle.fontFamily,
+          bold: ldrStyle.bold,
+          italic: ldrStyle.italic,
         });
       });
     }
@@ -1486,7 +1562,9 @@ export function buildExportOverlayPayload(
       if (rc.sheetId !== activeSheet.id) continue;
       const layer = doc.layers[rc.layerId];
       if (!isLayerExportable(layer)) continue;
-      const rgba = rc.rgba ?? layer?.colorOverrideRgba ?? (rc.inverted ? 0xff4444ef : 0xff2626dc);
+      const baseRgba = rc.rgba ?? layer?.colorOverrideRgba ?? (rc.inverted ? 0xff4444ef : 0xff2626dc);
+      const rgba = applyRgbaOpacity(baseRgba, rc.opacity ?? layer?.opacity);
+      const lt: LinetypeId = rc.linetype ?? "Continuous";
       const geom = buildRevisionCloudGeometry(rc);
       if (geom.sampledPolyline.length >= 2) {
         polylines.push({
@@ -1495,7 +1573,7 @@ export function buildExportOverlayPayload(
           rgba,
           layerId: rc.layerId,
           lineweightMm: layer?.lineweightMm ?? 0.35,
-          linetype: "Continuous",
+          linetype: lt,
         });
       }
       if (rc.label) {
@@ -1542,8 +1620,10 @@ export function buildExportOverlayPayload(
   const nodeLayerOverridesOut = toStringRecord(doc.nodeLayerOverrides) ?? {};
   const nodeColorOverridesOut = toColorRecord(doc.nodeColorOverrides) ?? {};
   const nodeOpacityOverridesOut = toStringRecord(doc.nodeOpacityOverrides);
+  const nodeFillOpacityOverridesOut = toStringRecord(doc.nodeFillOpacityOverrides);
   const nodeLineweightOverridesOut = toStringRecord(doc.nodeLineweightOverrides);
   const nodeLinetypeOverridesOut = toStringRecord(doc.nodeLinetypeOverrides);
+  const nodeDisplayStyleOverridesOut = toStringRecord<BodyDisplayOverride>(doc.nodeDisplayStyleOverrides);
 
   return {
     schemaVersion: 1,
@@ -1556,8 +1636,10 @@ export function buildExportOverlayPayload(
     nodeLayerOverrides: nodeLayerOverridesOut,
     nodeColorOverrides: nodeColorOverridesOut,
     ...(nodeOpacityOverridesOut ? { nodeOpacityOverrides: nodeOpacityOverridesOut } : {}),
+    ...(nodeFillOpacityOverridesOut ? { nodeFillOpacityOverrides: nodeFillOpacityOverridesOut } : {}),
     ...(nodeLineweightOverridesOut ? { nodeLineweightOverrides: nodeLineweightOverridesOut } : {}),
     ...(nodeLinetypeOverridesOut ? { nodeLinetypeOverrides: nodeLinetypeOverridesOut } : {}),
+    ...(nodeDisplayStyleOverridesOut ? { nodeDisplayStyleOverrides: nodeDisplayStyleOverridesOut } : {}),
     lines,
     polylines,
     circles,

@@ -30,6 +30,7 @@ import { PropertyInspector } from "@/components/PropertyInspector";
 import { RibbonBar } from "@/components/RibbonBar";
 import { SheetBar } from "@/components/SheetBar";
 import { TableEditorModal } from "@/components/TableEditorModal";
+import { TextStyleSettingsModal } from "@/components/TextStyleSettingsModal";
 import { TitleBlockDesignerModal } from "@/components/TitleBlockDesignerModal";
 import { ViewPropertiesDialog } from "@/components/ViewPropertiesDialog";
 import { ViewportHud } from "@/components/ViewportHud";
@@ -148,6 +149,7 @@ export function App() {
     open: false,
     tableId: null,
   });
+  const [textStylesOpen, setTextStylesOpen] = useState(false);
 
   const openTbDesigner = useCallback((initialTab: TitleBlockTab = "design") => {
     setTbInitialTab(initialTab);
@@ -160,9 +162,12 @@ export function App() {
       if (shadeBuf && shadeBuf.byteLength >= 32) {
         const mesh = decodeShadeBuffer(shadeBuf);
         geometryStore.setViewShadedMesh(viewId, mesh);
+      } else {
+        geometryStore.setViewShadedMesh(viewId, null);
       }
     } catch {
-      // Shaded companion is optional when older caches exist
+      // Clear stale shade mesh when companion is unavailable or unreadable
+      geometryStore.setViewShadedMesh(viewId, null);
     }
   }, []);
 
@@ -263,6 +268,8 @@ export function App() {
       setIsBusy(true);
       try {
         const docJson = await openEdrawProject(projectPath);
+        geometryStore.clearAllViews();
+        useViewportStore.getState().clearSelection();
         useDocumentStore.getState().hydrateDocument(docJson);
         useDocumentStore.getState().setEdrawProjectPath(projectPath);
         const doc = useDocumentStore.getState().doc;
@@ -301,12 +308,15 @@ export function App() {
         const summary = await importModelFile(filePath, metaJsonPath);
         const importMs = summary.elapsedMs ?? performance.now() - t0;
 
+        geometryStore.clearAllViews();
+        useViewportStore.getState().clearSelection();
         const docStore = useDocumentStore.getState();
         docStore.setLoadedModelInfo({
           sourceModelPath: filePath,
           cachePath: summary.cachePath,
           sourceSha256: summary.sourceSha256,
           xcafNodes: summary.nodes,
+          resetSessionForNewModel: true,
         });
         const activeViewId = useDocumentStore.getState().doc.activeViewId;
         useViewportStore
@@ -894,6 +904,26 @@ export function App() {
 
     const onGlobalKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
+      if (e.key === "Escape") {
+        const anyModalOpen =
+          titleBlockOpen ||
+          Boolean(viewDialog) ||
+          tableEditor.open ||
+          textStylesOpen ||
+          derivedDialogOpen;
+        if (!e.defaultPrevented && !anyModalOpen) {
+          if (target && (target.tagName === "INPUT" || target.tagName === "SELECT")) {
+            target.blur();
+          }
+          if (target?.tagName !== "TEXTAREA" && !target?.isContentEditable) {
+            const vp = useViewportStore.getState();
+            vp.setActiveTool("select");
+            vp.clearSelection();
+          }
+        }
+        return;
+      }
+
       if (
         target &&
         (target.tagName === "INPUT" ||
@@ -939,13 +969,6 @@ export function App() {
       }
       if (mod || e.altKey) return;
 
-      if (e.key === "Escape") {
-        if (!e.defaultPrevented) {
-          useViewportStore.getState().setActiveTool("select");
-        }
-        return;
-      }
-
       const lower = e.key.toLowerCase();
       if (e.shiftKey) {
         if (lower === "d") useViewportStore.getState().setActiveTool("dimension_baseline");
@@ -970,7 +993,14 @@ export function App() {
 
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [handleSaveEdraw]);
+  }, [
+    handleSaveEdraw,
+    titleBlockOpen,
+    viewDialog,
+    tableEditor.open,
+    textStylesOpen,
+    derivedDialogOpen,
+  ]);
 
   return (
     <div className="app-shell" data-theme={uiTheme}>
@@ -991,6 +1021,7 @@ export function App() {
         onOpenBaseViewDialog={() => setViewDialog({ mode: "create_base" })}
         onEditView={(id) => setViewDialog({ mode: "edit", viewId: id })}
         onPasteExcelTable={() => setTableEditor({ open: true, tableId: null })}
+        onOpenTextStyles={() => setTextStylesOpen(true)}
       />
       <main className="workspace">
         {leftBrowserOpen && (
@@ -1053,6 +1084,10 @@ export function App() {
           onClose={() => setTableEditor({ open: false, tableId: null })}
         />
       )}
+      <TextStyleSettingsModal
+        open={textStylesOpen}
+        onClose={() => setTextStylesOpen(false)}
+      />
     </div>
   );
 }

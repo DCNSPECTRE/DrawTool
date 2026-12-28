@@ -14,10 +14,26 @@ export type IsoLineweightMm =
 
 export type LinetypeId =
   | "Continuous"
+  | "Dashed"
+  | "Dotted"
+  | "DashDot"
+  | "LongDash"
   | "Hidden"
   | "Center"
   | "Phantom"
   | "Section";
+
+export const ALL_LINETYPES: ReadonlyArray<{ id: LinetypeId; label: string }> = [
+  { id: "Continuous", label: "Continuous" },
+  { id: "Dashed", label: "Dashed" },
+  { id: "Dotted", label: "Dotted" },
+  { id: "DashDot", label: "Dash-Dot" },
+  { id: "LongDash", label: "Long Dash" },
+  { id: "Hidden", label: "Hidden" },
+  { id: "Center", label: "Center" },
+  { id: "Phantom", label: "Phantom" },
+  { id: "Section", label: "Section" },
+];
 
 // 1. Multi-Layer & Floorplan Architecture
 export interface LayerEntry {
@@ -81,6 +97,56 @@ export type ViewDisplayStyle =
   | "wireframe_no_hidden_bw"
   | "shaded_color"
   | "shaded_bw";
+
+export type BodyDisplayOverride = "auto" | ViewDisplayStyle;
+
+export const BODY_DISPLAY_OVERRIDE_OPTIONS: ReadonlyArray<{
+  id: BodyDisplayOverride;
+  label: string;
+}> = [
+  { id: "auto", label: "Auto (Follow View)" },
+  { id: "wireframe_color", label: "Wireframe (Color)" },
+  { id: "wireframe_bw", label: "Wireframe (B/W)" },
+  { id: "wireframe_no_hidden_bw", label: "HLR No Hidden (B/W)" },
+  { id: "shaded_color", label: "Shaded (Color)" },
+  { id: "shaded_bw", label: "Shaded (B/W)" },
+];
+
+export type TextStyleCategory =
+  | "general"
+  | "table"
+  | "leader"
+  | "dimension"
+  | "balloon"
+  | "titleBlock";
+
+export interface TextStyleConfig {
+  fontFamily: string;
+  fontSizeMm: number;
+  bold?: boolean;
+  italic?: boolean;
+  colorRgba?: number;
+}
+
+export interface TextStylePreset {
+  id: string;
+  name: string;
+  style: TextStyleConfig;
+}
+
+export interface DocumentTextSettings {
+  defaults: Record<TextStyleCategory, TextStyleConfig>;
+  presets: TextStylePreset[];
+}
+
+export const CAD_FONT_FAMILIES: ReadonlyArray<{ label: string; value: string }> = [
+  { label: "Inter / Sans-Serif", value: "Inter, -apple-system, BlinkMacSystemFont, sans-serif" },
+  { label: "Arial / Helvetica", value: "Arial, Helvetica, sans-serif" },
+  { label: "ISO Technical (ISOCPEUR / DIN)", value: "ISOCPEUR, Bahnschrift, 'DIN Alternate', sans-serif" },
+  { label: "Consolas / Monospace", value: "Consolas, 'SFMono-Regular', Menlo, monospace" },
+  { label: "Times New Roman / Serif", value: "'Times New Roman', Georgia, serif" },
+  { label: "Courier New", value: "'Courier New', Courier, monospace" },
+];
 
 export type ProjectionAngleStandard = "third_angle" | "first_angle";
 
@@ -153,8 +219,10 @@ export interface DrawingView {
   nodeLayerOverrides?: Record<number, number>;
   nodeColorOverrides?: Record<number, number>;
   nodeOpacityOverrides?: Record<number, number>;
+  nodeFillOpacityOverrides?: Record<number, number>;
   nodeLineweightOverrides?: Record<number, IsoLineweightMm>;
   nodeLinetypeOverrides?: Record<number, LinetypeId>;
+  nodeDisplayStyleOverrides?: Record<number, BodyDisplayOverride>;
 }
 
 // 3. Precision Dimensioning & GD&T
@@ -189,6 +257,12 @@ export interface DimensionEntity {
   prefix?: string;
   suffix?: string;
   arrowSizeMm?: number;
+  fontFamily?: string;
+  fontSizeMm?: number;
+  bold?: boolean;
+  italic?: boolean;
+  textColorRgba?: number;
+  textStylePresetId?: string;
 }
 
 export type GdtCharacteristic =
@@ -275,7 +349,11 @@ export interface TextNoteEntity {
   positionMm: Point2DMm;
   text: string;
   fontSizeMm: number;
+  fontFamily?: string;
   bold?: boolean;
+  italic?: boolean;
+  textColorRgba?: number;
+  textStylePresetId?: string;
   rotationDeg?: number;
   align?: "left" | "center" | "right";
   boxed?: boolean;
@@ -290,8 +368,15 @@ export interface LeaderNoteEntity {
   elbowMm: Point2DMm;
   text: string;
   fontSizeMm: number;
+  fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
+  textColorRgba?: number;
+  textStylePresetId?: string;
   arrowStyle?: "closed_filled" | "open" | "dot" | "none";
   rgba?: number;
+  linetype?: LinetypeId;
+  opacity?: number;
 }
 
 export interface RevisionCloudEntity {
@@ -308,6 +393,8 @@ export interface RevisionCloudEntity {
   arcChordMm?: number;
   inverted?: boolean;
   rgba?: number;
+  linetype?: LinetypeId;
+  opacity?: number;
 }
 
 export interface GeneralTableEntity {
@@ -319,6 +406,12 @@ export interface GeneralTableEntity {
   rows: string[][];
   colWidthsMm?: number[];
   rowHeightMm?: number;
+  fontFamily?: string;
+  fontSizeMm?: number;
+  bold?: boolean;
+  italic?: boolean;
+  textColorRgba?: number;
+  textStylePresetId?: string;
 }
 
 export interface CustomTableColumn {
@@ -336,6 +429,11 @@ export interface CustomTable {
   rows: string[][];
   rowHeightMm?: number;
   fontSizeMm?: number;
+  fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
+  textColorRgba?: number;
+  textStylePresetId?: string;
   showTitle?: boolean;
   layerId?: number;
 }
@@ -417,6 +515,12 @@ export interface BomTable {
   isCustom?: boolean;
   originMm: Point2DMm;
   rows: BomRow[];
+  fontFamily?: string;
+  fontSizeMm?: number;
+  bold?: boolean;
+  italic?: boolean;
+  textColorRgba?: number;
+  textStylePresetId?: string;
 }
 
 export type BalloonShape = "circle" | "split_circle" | "triangle" | "hexagon";
@@ -436,6 +540,12 @@ export interface BalloonCallout {
   customLabel?: string;
   quantity?: number;
   leaderStyle?: "arrow" | "dot" | "none";
+  fontFamily?: string;
+  fontSizeMm?: number;
+  bold?: boolean;
+  italic?: boolean;
+  textColorRgba?: number;
+  textStylePresetId?: string;
 }
 
 export interface RevisionRow {
@@ -450,6 +560,12 @@ export interface RevisionTable {
   sheetId: string;
   originMm: Point2DMm;
   rows: RevisionRow[];
+  fontFamily?: string;
+  fontSizeMm?: number;
+  bold?: boolean;
+  italic?: boolean;
+  textColorRgba?: number;
+  textStylePresetId?: string;
 }
 
 export interface HoleTableRow {
@@ -466,6 +582,12 @@ export interface HoleTable {
   viewId: number;
   originMm: Point2DMm;
   rows: HoleTableRow[];
+  fontFamily?: string;
+  fontSizeMm?: number;
+  bold?: boolean;
+  italic?: boolean;
+  textColorRgba?: number;
+  textStylePresetId?: string;
 }
 
 // 5. 2D Drafting, Hatching & Symbols
@@ -476,6 +598,8 @@ export type SketchEntity =
       layerId: number;
       viewId?: number;
       sheetId?: string;
+      linetype?: LinetypeId;
+      opacity?: number;
       p0: Point2DMm;
       p1: Point2DMm;
     }
@@ -485,6 +609,8 @@ export type SketchEntity =
       layerId: number;
       viewId?: number;
       sheetId?: string;
+      linetype?: LinetypeId;
+      opacity?: number;
       points: Point2DMm[];
       closed: boolean;
     }
@@ -494,6 +620,8 @@ export type SketchEntity =
       layerId: number;
       viewId?: number;
       sheetId?: string;
+      linetype?: LinetypeId;
+      opacity?: number;
       p0: Point2DMm;
       p1: Point2DMm;
     }
@@ -503,6 +631,8 @@ export type SketchEntity =
       layerId: number;
       viewId?: number;
       sheetId?: string;
+      linetype?: LinetypeId;
+      opacity?: number;
       center: Point2DMm;
       radiusMm: number;
     }
@@ -512,6 +642,8 @@ export type SketchEntity =
       layerId: number;
       viewId?: number;
       sheetId?: string;
+      linetype?: LinetypeId;
+      opacity?: number;
       center: Point2DMm;
       radiusMm: number;
       startAngleRad: number;
@@ -523,6 +655,8 @@ export type SketchEntity =
       layerId: number;
       viewId?: number;
       sheetId?: string;
+      linetype?: LinetypeId;
+      opacity?: number;
       controlPoints: Point2DMm[];
       degree: number;
     };
@@ -620,8 +754,11 @@ export interface TitleBlockField {
   xMm: number;
   yMm: number;
   fontSizeMm: number;
+  fontFamily?: string;
   align?: "left" | "center" | "right";
   bold?: boolean;
+  italic?: boolean;
+  textStylePresetId?: string;
   widthMm?: number;
   heightMm?: number;
   rgba?: number;
@@ -637,6 +774,7 @@ export interface TitleBlockTemplate {
   bottomToTopZoneRows?: boolean;
   vectorLogoPaths: string[];
   fields: TitleBlockField[];
+  defaultFontFamily?: string;
   widthMm?: number;
   heightMm?: number;
   marginLeftMm?: number;
@@ -725,8 +863,10 @@ export interface VectorExportViewTransform {
   nodeLayerOverrides?: Record<string, number>;
   nodeColorOverrides?: Record<string, number>;
   nodeOpacityOverrides?: Record<string, number>;
+  nodeFillOpacityOverrides?: Record<string, number>;
   nodeLineweightOverrides?: Record<string, number>;
   nodeLinetypeOverrides?: Record<string, LinetypeId>;
+  nodeDisplayStyleOverrides?: Record<string, BodyDisplayOverride>;
 }
 
 export interface VectorExportExtraView {
@@ -806,6 +946,9 @@ export interface VectorExportText {
   align: VectorExportTextAlign;
   rgba: number;
   layerId: number;
+  fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
 }
 
 export interface VectorExportOverlayPayload {
@@ -819,8 +962,10 @@ export interface VectorExportOverlayPayload {
   nodeLayerOverrides?: Record<string, number>;
   nodeColorOverrides?: Record<string, number>;
   nodeOpacityOverrides?: Record<string, number>;
+  nodeFillOpacityOverrides?: Record<string, number>;
   nodeLineweightOverrides?: Record<string, number>;
   nodeLinetypeOverrides?: Record<string, LinetypeId>;
+  nodeDisplayStyleOverrides?: Record<string, BodyDisplayOverride>;
   lines: VectorExportLine[];
   polylines: VectorExportPolyline[];
   circles: VectorExportCircle[];

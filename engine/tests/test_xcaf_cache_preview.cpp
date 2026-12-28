@@ -628,6 +628,81 @@ int main() {
   CHECK(p5_pdf_text.find("/GS35") != std::string::npos);
   CHECK(p5_pdf_text.find("0.086 0.639 0.290 RG") != std::string::npos);
 
+  // 15) Phase 6: Mixed per-body wireframe/shaded display style, fill opacity, 9 linetypes & custom fonts
+  nlohmann::json p6_overlay = {
+      {"schemaVersion", 1},
+      {"mode", "sheet"},
+      {"sheet",
+       {{"paperStandard", "ISO_A1"},
+        {"widthMm", 841.0},
+        {"heightMm", 594.0},
+        {"marginLeftMm", 18.0},
+        {"marginMm", 10.0},
+        {"sheetNumber", "1/1"},
+        {"sheetName", "Phase 6 Mixed"}}},
+      {"viewTransform",
+       {{"originMm", {100.0, 100.0}},
+        {"scale", 0.05},
+        {"displayStyle", "wireframe_color"},
+        {"clipRectMm", {20.0, 10.0, 820.0, 580.0}},
+        {"nodeDisplayStyleOverrides", {{std::to_string(override_node_id), "shaded_color"}}},
+        {"nodeFillOpacityOverrides", {{std::to_string(override_node_id), 0.40}}}}},
+      {"layers",
+       nlohmann::json::array({
+           {{"id", 0}, {"name", "Visible"}, {"visible", true}, {"frozen", false}, {"plottable", true}, {"colorOverrideRgba", nullptr}, {"lineweightMm", 0.25}, {"linetype", "Continuous"}},
+       })},
+      {"hiddenNodeIds", nlohmann::json::array()},
+      {"lines",
+       nlohmann::json::array({
+           {{"x0", 20.0}, {"y0", 20.0}, {"x1", 120.0}, {"y1", 20.0}, {"rgba", 0xFF000000u}, {"layerId", 0}, {"lineweightMm", 0.5}, {"linetype", "Dotted"}},
+           {{"x0", 20.0}, {"y0", 30.0}, {"x1", 120.0}, {"y1", 30.0}, {"rgba", 0xFF000000u}, {"layerId", 0}, {"lineweightMm", 0.5}, {"linetype", "DashDot"}},
+           {{"x0", 20.0}, {"y0", 40.0}, {"x1", 120.0}, {"y1", 40.0}, {"rgba", 0xFF000000u}, {"layerId", 0}, {"lineweightMm", 0.5}, {"linetype", "LongDash"}},
+           {{"x0", 20.0}, {"y0", 50.0}, {"x1", 120.0}, {"y1", 50.0}, {"rgba", 0xFF000000u}, {"layerId", 0}, {"lineweightMm", 0.5}, {"linetype", "Dashed"}},
+       })},
+      {"polylines", nlohmann::json::array()},
+      {"circles", nlohmann::json::array()},
+      {"arcs", nlohmann::json::array()},
+      {"polygons", nlohmann::json::array()},
+      {"texts",
+       nlohmann::json::array({
+           {{"x", 200.0}, {"y", 100.0}, {"text", "CUSTOM FONT NOTE"}, {"heightMm", 4.0}, {"rotationDeg", 0.0}, {"align", "left"}, {"rgba", 0xFF000000u}, {"layerId", 0}, {"fontFamily", "Times New Roman, serif"}, {"bold", true}, {"italic", true}},
+       })},
+  };
+  const std::string p6_overlay_str = p6_overlay.dump();
+  const auto p6_dxf = work_dir / "phase6_mixed.dxf";
+  const auto p6_svg = work_dir / "phase6_mixed.svg";
+  const auto p6_pdf = work_dir / "phase6_mixed.pdf";
+  CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Dxf, p6_dxf, p6_overlay_str).ok);
+  CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Svg, p6_svg, p6_overlay_str).ok);
+  CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Pdf, p6_pdf, p6_overlay_str).ok);
+
+  const std::string p6_dxf_text = slurp(p6_dxf);
+  CHECK(p6_dxf_text.find("DOTTED") != std::string::npos);
+  CHECK(p6_dxf_text.find("DASHDOT") != std::string::npos);
+  CHECK(p6_dxf_text.find("LONGDASH") != std::string::npos);
+  CHECK(p6_dxf_text.find("DASHED") != std::string::npos);
+  CHECK(p6_dxf_text.find("\\fTimes New Roman|b1|i1;") != std::string::npos);
+
+  const std::string p6_svg_text = slurp(p6_svg);
+  CHECK(p6_svg_text.find("<polygon ") != std::string::npos);
+  CHECK(p6_svg_text.find("fill-opacity=\"0.400\"") != std::string::npos);
+  CHECK(p6_svg_text.find("stroke-dasharray=\"0.60,1.10\"") != std::string::npos);
+  CHECK(p6_svg_text.find("stroke-dasharray=\"3.00,1.00,0.60,1.00\"") != std::string::npos);
+  CHECK(p6_svg_text.find("stroke-dasharray=\"5.00,1.50\"") != std::string::npos);
+  CHECK(p6_svg_text.find("stroke-dasharray=\"2.50,1.25\"") != std::string::npos);
+  CHECK(p6_svg_text.find("font-family=\"Times New Roman, serif\"") != std::string::npos);
+  CHECK(p6_svg_text.find("font-weight=\"700\"") != std::string::npos);
+  CHECK(p6_svg_text.find("font-style=\"italic\"") != std::string::npos);
+
+  const std::string p6_pdf_text = slurp(p6_pdf);
+  CHECK(p6_pdf_text.find("/GS40 gs") != std::string::npos);
+  CHECK(p6_pdf_text.find("[1 2.2] 0 d") != std::string::npos);
+  CHECK(p6_pdf_text.find("[6 2 1.2 2] 0 d") != std::string::npos);
+  CHECK(p6_pdf_text.find("[10 3] 0 d") != std::string::npos);
+  CHECK(p6_pdf_text.find("[5 2.5] 0 d") != std::string::npos);
+  CHECK(p6_pdf_text.find("/F8 ") != std::string::npos);
+  CHECK(p6_pdf_text.find("/BaseFont /Times-BoldOblique") != std::string::npos);
+
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()
             << " instances=" << reloaded.scene.instances.size()
             << " total_edges=" << written.total_edges
