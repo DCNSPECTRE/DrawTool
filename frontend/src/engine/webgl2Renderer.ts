@@ -1,4 +1,4 @@
-import type { LayerTable, LinetypeId, Point2DMm, ViewDisplayStyle } from "@/types/cad";
+import type { BodyDisplayOverride, LayerTable, LinetypeId, Point2DMm, ViewDisplayStyle } from "@/types/cad";
 import type { ToolOverlaySegment } from "@/types/tools";
 import type { GeometryStoreSnapshot } from "./geometryStore";
 import { RtcRebaser } from "./rtcTransform";
@@ -20,8 +20,33 @@ function linetypeToCode(lt: LinetypeId): number {
       return 3;
     case "Section":
       return 4;
+    case "Dashed":
+      return 5;
+    case "Dotted":
+      return 6;
+    case "DashDot":
+      return 7;
+    case "LongDash":
+      return 8;
     default:
       return 0;
+  }
+}
+
+export function bodyDisplayStyleToCode(style?: BodyDisplayOverride): number {
+  switch (style) {
+    case "wireframe_color":
+      return 1;
+    case "wireframe_bw":
+      return 2;
+    case "wireframe_no_hidden_bw":
+      return 3;
+    case "shaded_color":
+      return 4;
+    case "shaded_bw":
+      return 5;
+    default:
+      return 0; // auto (follow view)
   }
 }
 
@@ -114,9 +139,17 @@ void main() {
     }
   }
 
+  uvec4 st = uvec4(0u);
+  if (uIsOverlay == 0 && aEntityId <= uEntityStyleMaxId) {
+    ivec2 sc = ivec2(int(aEntityId & 1023u), int(aEntityId >> 10u));
+    st = texelFetch(uEntityStyleTex, sc, 0);
+  }
+  uint bodyCode = (uIsOverlay == 0) ? ((st.g >> 16u) & 15u) : 0u;
+  int effMode = (bodyCode > 0u) ? int(bodyCode - 1u) : uDisplayMode;
+
   bool isHidden = (aStyleFlags & 1u) != 0u;
   // Hide hidden edges in wireframe_no_hidden_bw (2), shaded_color (3), shaded_bw (4)
-  if (uIsOverlay == 0 && isHidden && (uDisplayMode == 2 || uDisplayMode == 3 || uDisplayMode == 4)) {
+  if (uIsOverlay == 0 && isHidden && (effMode == 2 || effMode == 3 || effMode == 4)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vColor = vec4(0.0);
     vAlongPx = 0.0;
@@ -132,12 +165,6 @@ void main() {
   if (uIsOverlay == 0 && aEntityId <= uEntityOverrideMaxId) {
     ivec2 oc = ivec2(int(aEntityId & 1023u), int(aEntityId >> 10u));
     ov = texelFetch(uEntityOverrideTex, oc, 0);
-  }
-
-  uvec4 st = uvec4(0u);
-  if (uIsOverlay == 0 && aEntityId <= uEntityStyleMaxId) {
-    ivec2 sc = ivec2(int(aEntityId & 1023u), int(aEntityId >> 10u));
-    st = texelFetch(uEntityStyleTex, sc, 0);
   }
 
   uint effectiveLayerId = (uIsOverlay == 0 && ov.r != 0u) ? ov.g : aLayerId;
@@ -199,7 +226,7 @@ void main() {
   vSheetMm = uViewOriginMm + (ePos + uRtcOriginMm) * uViewScale;
 
   float layerOp = uIsOverlay != 0 ? 1.0 : (float((lut.a >> 8u) & 255u) / 255.0);
-  float nodeOp = (uIsOverlay == 0 && (st.r & 1u) != 0u) ? (float(st.g) / 255.0) : 1.0;
+  float nodeOp = (uIsOverlay == 0 && (st.r & 1u) != 0u) ? (float(st.g & 255u) / 255.0) : 1.0;
   float effOpacity = clamp(layerOp * nodeOp, 0.0, 1.0);
 
   if (highlighted) {
@@ -210,10 +237,10 @@ void main() {
   } else if (uIsOverlay == 0 && lut.g != 0u) {
     // Explicit layer color override wins over B/W & shaded modes
     vColor = unpackRgba(lut.g);
-  } else if (uIsOverlay == 0 && (uDisplayMode == 1 || uDisplayMode == 2 || uDisplayMode == 4)) {
+  } else if (uIsOverlay == 0 && (effMode == 1 || effMode == 2 || effMode == 4)) {
     // Crisp B/W ink modes (wireframe_bw, wireframe_no_hidden_bw, shaded_bw)
     vColor = isHidden ? vec4(0.42, 0.48, 0.57, 1.0) : vec4(0.06, 0.09, 0.16, 1.0);
-  } else if (uIsOverlay == 0 && uDisplayMode == 3) {
+  } else if (uIsOverlay == 0 && effMode == 3) {
     // Crisp charcoal edge overlay on shaded color views
     vColor = vec4(0.10, 0.14, 0.21, 0.94);
   } else {
@@ -268,16 +295,33 @@ void main() {
   }
   if (vColor.a <= 0.001) discard;
   if (vLinetype == 1u) {
+    // Hidden
     if (mod(vAlongPx, 12.0) > 7.5) discard;
   } else if (vLinetype == 2u) {
+    // Center
     float p = mod(vAlongPx, 24.0);
     if ((p > 12.0 && p < 15.0) || (p > 18.0 && p < 24.0)) discard;
   } else if (vLinetype == 3u) {
+    // Phantom
     float p = mod(vAlongPx, 30.0);
     if ((p > 12.0 && p < 15.0) || (p > 18.0 && p < 21.0) || (p > 24.0 && p < 30.0)) discard;
   } else if (vLinetype == 4u) {
+    // Section
     float p = mod(vAlongPx, 20.0);
     if ((p > 11.0 && p < 14.0) || (p > 16.5 && p < 20.0)) discard;
+  } else if (vLinetype == 5u) {
+    // Dashed
+    if (mod(vAlongPx, 16.0) > 10.0) discard;
+  } else if (vLinetype == 6u) {
+    // Dotted
+    if (mod(vAlongPx, 6.0) > 2.0) discard;
+  } else if (vLinetype == 7u) {
+    // DashDot
+    float p = mod(vAlongPx, 22.0);
+    if ((p > 11.0 && p < 14.5) || (p > 16.5 && p < 22.0)) discard;
+  } else if (vLinetype == 8u) {
+    // LongDash
+    if (mod(vAlongPx, 26.0) > 20.0) discard;
   }
   float dist = abs(vCrossPx);
   float alpha = 1.0 - smoothstep(max(0.0, vHalfWidthPx - 0.5), vHalfWidthPx + 0.85, dist);
@@ -299,7 +343,7 @@ layout(location = 3) in uint aLayerId;
 uniform vec2 uViewportSizePx;
 uniform vec2 uCameraOffsetShade;
 uniform float uPxPerMm;
-uniform int uGrayscale;
+uniform int uDisplayMode;
 uniform float uRotationRad;
 uniform vec2 uViewOriginMm;
 uniform vec2 uShadeOriginMm;
@@ -336,16 +380,24 @@ void main() {
     }
   }
 
-  uvec4 ov = uvec4(0u);
-  if (aEntityId <= uEntityOverrideMaxId) {
-    ivec2 oc = ivec2(int(aEntityId & 1023u), int(aEntityId >> 10u));
-    ov = texelFetch(uEntityOverrideTex, oc, 0);
-  }
-
   uvec4 st = uvec4(0u);
   if (aEntityId <= uEntityStyleMaxId) {
     ivec2 sc = ivec2(int(aEntityId & 1023u), int(aEntityId >> 10u));
     st = texelFetch(uEntityStyleTex, sc, 0);
+  }
+  uint bodyCode = (st.g >> 16u) & 15u;
+  int effMode = (bodyCode > 0u) ? int(bodyCode - 1u) : uDisplayMode;
+  if (effMode != 3 && effMode != 4) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    vColor = vec4(0.0);
+    vSheetMm = vec2(0.0);
+    return;
+  }
+
+  uvec4 ov = uvec4(0u);
+  if (aEntityId <= uEntityOverrideMaxId) {
+    ivec2 oc = ivec2(int(aEntityId & 1023u), int(aEntityId >> 10u));
+    ov = texelFetch(uEntityOverrideTex, oc, 0);
   }
 
   uint effectiveLayerId = (ov.r != 0u) ? ov.g : aLayerId;
@@ -388,15 +440,15 @@ void main() {
 
   if ((entityState & 2u) != 0u) {
     col.rgb = mix(col.rgb, vec3(0.08, 0.72, 0.96), 0.35);
-  } else if (uGrayscale != 0 && !hasExplicitColor) {
+  } else if (effMode == 4 && !hasExplicitColor) {
     float lum = dot(col.rgb, vec3(0.299, 0.587, 0.114));
     float g = 0.38 + 0.56 * clamp(lum, 0.0, 1.0);
     col.rgb = vec3(g);
   }
 
   float layerOp = float((lut.a >> 8u) & 255u) / 255.0;
-  float nodeOp = ((st.r & 1u) != 0u) ? (float(st.g) / 255.0) : 1.0;
-  float effOpacity = clamp(layerOp * nodeOp * col.a, 0.0, 1.0);
+  float fillOp = ((st.r & 8u) != 0u) ? (float((st.g >> 8u) & 255u) / 255.0) : (((st.r & 1u) != 0u) ? (float(st.g & 255u) / 255.0) : 1.0);
+  float effOpacity = clamp(layerOp * fillOp * col.a, 0.0, 1.0);
   vColor = vec4(col.rgb, effOpacity);
 }
 `;
@@ -420,9 +472,9 @@ void main() {
   }
   if (vColor.a <= 0.01) discard;
   if (uOpacityPass == 0) {
-    if (vColor.a < 0.99) discard;
+    if (vColor.a < 0.985) discard;
   } else {
-    if (vColor.a >= 0.99) discard;
+    if (vColor.a >= 0.985) discard;
   }
   fragColor = vColor;
 }
@@ -478,8 +530,10 @@ export interface RenderViewPass {
   nodeLayerOverrides?: Record<number, number>;
   nodeColorOverrides?: Record<number, number>;
   nodeOpacityOverrides?: Record<number, number>;
+  nodeFillOpacityOverrides?: Record<number, number>;
   nodeLineweightOverrides?: Record<number, number>;
   nodeLinetypeOverrides?: Record<number, LinetypeId>;
+  nodeDisplayStyleOverrides?: Record<number, BodyDisplayOverride>;
 }
 
 export interface RenderParams {
@@ -498,8 +552,10 @@ export interface RenderParams {
   nodeLayerOverrides?: Record<number, number>;
   nodeColorOverrides?: Record<number, number>;
   nodeOpacityOverrides?: Record<number, number>;
+  nodeFillOpacityOverrides?: Record<number, number>;
   nodeLineweightOverrides?: Record<number, number>;
   nodeLinetypeOverrides?: Record<number, LinetypeId>;
+  nodeDisplayStyleOverrides?: Record<number, BodyDisplayOverride>;
   backgroundColor?: [number, number, number, number];
   sheetPaperRectMm?: [number, number, number, number] | null;
   sheetPaperColor?: [number, number, number, number];
@@ -567,6 +623,7 @@ export class WebGL2CadRenderer {
   private entityStyleHeight = 1;
   private entityStyleMaxId = 0;
   private lastStyleKey = "";
+  private hasPerNodeShaded = false;
 
   // Line shader uniforms
   private readonly uViewportSizePx: WebGLUniformLocation | null;
@@ -596,7 +653,7 @@ export class WebGL2CadRenderer {
   private readonly usViewportSizePx: WebGLUniformLocation | null;
   private readonly usCameraOffsetShade: WebGLUniformLocation | null;
   private readonly usPxPerMm: WebGLUniformLocation | null;
-  private readonly usGrayscale: WebGLUniformLocation | null;
+  private readonly usDisplayMode: WebGLUniformLocation | null;
   private readonly usRotationRad: WebGLUniformLocation | null;
   private readonly usViewOriginMm: WebGLUniformLocation | null;
   private readonly usShadeOriginMm: WebGLUniformLocation | null;
@@ -654,7 +711,7 @@ export class WebGL2CadRenderer {
     this.usViewportSizePx = gl.getUniformLocation(this.shadeProgram, "uViewportSizePx");
     this.usCameraOffsetShade = gl.getUniformLocation(this.shadeProgram, "uCameraOffsetShade");
     this.usPxPerMm = gl.getUniformLocation(this.shadeProgram, "uPxPerMm");
-    this.usGrayscale = gl.getUniformLocation(this.shadeProgram, "uGrayscale");
+    this.usDisplayMode = gl.getUniformLocation(this.shadeProgram, "uDisplayMode");
     this.usRotationRad = gl.getUniformLocation(this.shadeProgram, "uRotationRad");
     this.usViewOriginMm = gl.getUniformLocation(this.shadeProgram, "uViewOriginMm");
     this.usShadeOriginMm = gl.getUniformLocation(this.shadeProgram, "uShadeOriginMm");
@@ -968,34 +1025,36 @@ export class WebGL2CadRenderer {
 
   private uploadEntityStyles(
     opacityOverrides: Record<number, number> | undefined,
+    fillOpacityOverrides: Record<number, number> | undefined,
     lineweightOverrides: Record<number, number> | undefined,
-    linetypeOverrides: Record<number, LinetypeId> | undefined
+    linetypeOverrides: Record<number, LinetypeId> | undefined,
+    displayStyleOverrides: Record<number, BodyDisplayOverride> | undefined
   ): void {
     const oEntries = opacityOverrides ? Object.entries(opacityOverrides) : [];
+    const fEntries = fillOpacityOverrides ? Object.entries(fillOpacityOverrides) : [];
     const wEntries = lineweightOverrides ? Object.entries(lineweightOverrides) : [];
     const tEntries = linetypeOverrides ? Object.entries(linetypeOverrides) : [];
+    const dEntries = displayStyleOverrides ? Object.entries(displayStyleOverrides) : [];
     const key =
       oEntries.map(([k, v]) => `${k}:${v}`).join(",") +
       "|" +
+      fEntries.map(([k, v]) => `${k}:${v}`).join(",") +
+      "|" +
       wEntries.map(([k, v]) => `${k}:${v}`).join(",") +
       "|" +
-      tEntries.map(([k, v]) => `${k}:${v}`).join(",");
+      tEntries.map(([k, v]) => `${k}:${v}`).join(",") +
+      "|" +
+      dEntries.map(([k, v]) => `${k}:${v}`).join(",");
     if (key === this.lastStyleKey) return;
     this.lastStyleKey = key;
 
     let maxId = 0;
     const maxCap = ENTITY_TEX_W * ENTITY_TEX_MAX_H;
-    for (const [k] of oEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
-    }
-    for (const [k] of wEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
-    }
-    for (const [k] of tEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
+    for (const arr of [oEntries, fEntries, wEntries, tEntries, dEntries]) {
+      for (const [k] of arr) {
+        const id = Number(k);
+        if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
+      }
     }
 
     const needH = Math.min(ENTITY_TEX_MAX_H, Math.max(1, Math.ceil((maxId + 1) / ENTITY_TEX_W)));
@@ -1005,7 +1064,17 @@ export class WebGL2CadRenderer {
       if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
         const o = id * 4;
         buf[o] |= 1;
-        buf[o + 1] = Math.max(0, Math.min(255, Math.round(v * 255)));
+        const b = Math.max(0, Math.min(255, Math.round(v * 255))) & 0xff;
+        buf[o + 1] = (buf[o + 1] & ~0xff) | b;
+      }
+    }
+    for (const [k, v] of fEntries) {
+      const id = Number(k);
+      if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
+        const o = id * 4;
+        buf[o] |= 8;
+        const b = Math.max(0, Math.min(255, Math.round(v * 255))) & 0xff;
+        buf[o + 1] = (buf[o + 1] & ~(0xff << 8)) | (b << 8);
       }
     }
     for (const [k, v] of wEntries) {
@@ -1025,6 +1094,17 @@ export class WebGL2CadRenderer {
         buf[o + 3] = linetypeToCode(v);
       }
     }
+    let hasShaded = false;
+    for (const [k, v] of dEntries) {
+      const id = Number(k);
+      const code = bodyDisplayStyleToCode(v);
+      if (code > 0 && Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
+        const o = id * 4;
+        buf[o + 1] = (buf[o + 1] & ~(0x0f << 16)) | ((code & 0x0f) << 16);
+        if (code === 4 || code === 5) hasShaded = true;
+      }
+    }
+    this.hasPerNodeShaded = hasShaded;
 
     this.entityStyleMaxId = ENTITY_TEX_W * needH - 1;
     const gl = this.gl;
@@ -1164,8 +1244,8 @@ export class WebGL2CadRenderer {
     gl.clearDepth(1.0);
     gl.clear(gl.DEPTH_BUFFER_BIT);
 
-    // 1) Two-pass depth-sorted shaded face pass for shaded_color (3) and shaded_bw (4)
-    if ((modeCode === 3 || modeCode === 4) && buf.shadeVertCount > 0) {
+    // 1) Two-pass depth-sorted shaded face pass for shaded views OR mixed per-body shaded overrides
+    if ((modeCode === 3 || modeCode === 4 || this.hasPerNodeShaded) && buf.shadeVertCount > 0) {
       gl.useProgram(this.shadeProgram);
       gl.uniform1i(this.usLayerLutTex, 0);
       gl.uniform1i(this.usEntityStateTex, 1);
@@ -1181,7 +1261,7 @@ export class WebGL2CadRenderer {
         effectiveCamY - buf.shadeOriginY
       );
       gl.uniform1f(this.usPxPerMm, pxPerMm * modelScale);
-      gl.uniform1i(this.usGrayscale, modeCode === 4 ? 1 : 0);
+      gl.uniform1i(this.usDisplayMode, modeCode);
       gl.uniform1f(this.usRotationRad, rotRad);
       gl.uniform2f(this.usViewOriginMm, modelOriginX, modelOriginY);
       gl.uniform2f(this.usShadeOriginMm, buf.shadeOriginX, buf.shadeOriginY);
@@ -1319,8 +1399,10 @@ export class WebGL2CadRenderer {
         );
         this.uploadEntityStyles(
           this.mergeMap(params.nodeOpacityOverrides, pass.nodeOpacityOverrides),
+          this.mergeMap(params.nodeFillOpacityOverrides, pass.nodeFillOpacityOverrides),
           this.mergeMap(params.nodeLineweightOverrides, pass.nodeLineweightOverrides),
-          this.mergeMap(params.nodeLinetypeOverrides, pass.nodeLinetypeOverrides)
+          this.mergeMap(params.nodeLinetypeOverrides, pass.nodeLinetypeOverrides),
+          this.mergeMap(params.nodeDisplayStyleOverrides, pass.nodeDisplayStyleOverrides)
         );
         this.drawViewPass(
           pass.viewId,
@@ -1342,8 +1424,10 @@ export class WebGL2CadRenderer {
       this.uploadEntityOverrides(params.nodeLayerOverrides, params.nodeColorOverrides);
       this.uploadEntityStyles(
         params.nodeOpacityOverrides,
+        params.nodeFillOpacityOverrides,
         params.nodeLineweightOverrides,
-        params.nodeLinetypeOverrides
+        params.nodeLinetypeOverrides,
+        params.nodeDisplayStyleOverrides
       );
       this.drawViewPass(
         snapshot.viewId ?? 1,

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { parseExcelClipboardToCustomTable } from "@/engine/tableClipboard";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
-import type { CustomTable } from "@/types/cad";
+import { CAD_FONT_FAMILIES, type CustomTable } from "@/types/cad";
 
 export interface TableEditorModalProps {
   tableId: string | null;
@@ -228,6 +228,75 @@ export function TableEditorModal({ tableId, onClose }: TableEditorModalProps) {
               }
             />
           </label>
+          <label className="dialog-field">
+            <span>Font Family</span>
+            <select
+              value={draft.fontFamily ?? ""}
+              onChange={(e) =>
+                setDraft((p) => ({ ...p, fontFamily: e.target.value || undefined }))
+              }
+            >
+              <option value="">Table Default</option>
+              {CAD_FONT_FAMILIES.map((ff) => (
+                <option key={ff.value} value={ff.value}>
+                  {ff.label}
+                </option>
+              ))}
+              {draft.fontFamily &&
+                !CAD_FONT_FAMILIES.some((ff) => ff.value === draft.fontFamily) && (
+                  <option value={draft.fontFamily}>Custom: {draft.fontFamily}</option>
+                )}
+            </select>
+          </label>
+          <label className="dialog-field">
+            <span>Preset</span>
+            <select
+              value={draft.textStylePresetId ?? ""}
+              onChange={(e) => {
+                const pid = e.target.value;
+                if (!pid) {
+                  setDraft((p) => ({ ...p, textStylePresetId: undefined }));
+                  return;
+                }
+                const preset = doc.textSettings.presets.find((pr) => pr.id === pid);
+                if (!preset) return;
+                setDraft((p) => ({
+                  ...p,
+                  textStylePresetId: pid,
+                  fontFamily: preset.style.fontFamily,
+                  fontSizeMm: preset.style.fontSizeMm,
+                  bold: preset.style.bold,
+                  italic: preset.style.italic,
+                  textColorRgba: preset.style.colorRgba,
+                }));
+              }}
+            >
+              <option value="">None</option>
+              {doc.textSettings.presets.map((pr) => (
+                <option key={pr.id} value={pr.id}>
+                  {pr.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="style-toggle-row" style={{ alignSelf: "end" }}>
+            <button
+              type="button"
+              className={`style-toggle-btn ${draft.bold ? "active" : ""}`}
+              title="Bold"
+              onClick={() => setDraft((p) => ({ ...p, bold: !p.bold }))}
+            >
+              <strong>B</strong>
+            </button>
+            <button
+              type="button"
+              className={`style-toggle-btn ${draft.italic ? "active" : ""}`}
+              title="Italic"
+              onClick={() => setDraft((p) => ({ ...p, italic: !p.italic }))}
+            >
+              <em>I</em>
+            </button>
+          </div>
         </div>
 
         <div className="table-toolbar-row">

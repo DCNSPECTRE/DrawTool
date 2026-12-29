@@ -2,7 +2,15 @@ import { useEffect, useState } from "react";
 import { VIEW_DISPLAY_STYLES } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
-import type { IsoLineweightMm, ViewDisplayStyle, XcafTreeNode } from "@/types/cad";
+import {
+  ALL_LINETYPES,
+  BODY_DISPLAY_OVERRIDE_OPTIONS,
+  type BodyDisplayOverride,
+  type IsoLineweightMm,
+  type LinetypeId,
+  type ViewDisplayStyle,
+  type XcafTreeNode,
+} from "@/types/cad";
 import type { CanvasContextMenuRequest } from "./CadViewport";
 
 const QUICK_COLORS: ReadonlyArray<{ label: string; hex: string; rgba: number }> = [
@@ -14,6 +22,7 @@ const QUICK_COLORS: ReadonlyArray<{ label: string; hex: string; rgba: number }> 
 ];
 
 const QUICK_OPACITIES = [1.0, 0.6, 0.35, 0.15];
+const QUICK_FILL_OPACITIES = [1.0, 0.7, 0.4, 0.2];
 const QUICK_LINEWEIGHTS: IsoLineweightMm[] = [0.13, 0.25, 0.5, 0.7];
 
 function hexToPackedRgba(hex: string): number {
@@ -62,8 +71,11 @@ export function CanvasContextMenu({
 }: CanvasContextMenuProps) {
   const doc = useDocumentStore((s) => s.doc);
   const setNodesOpacityOverride = useDocumentStore((s) => s.setNodesOpacityOverride);
+  const setNodesFillOpacityOverride = useDocumentStore((s) => s.setNodesFillOpacityOverride);
   const setNodesColorOverride = useDocumentStore((s) => s.setNodesColorOverride);
   const setNodesLineweightOverride = useDocumentStore((s) => s.setNodesLineweightOverride);
+  const setNodesLinetypeOverride = useDocumentStore((s) => s.setNodesLinetypeOverride);
+  const setNodesDisplayStyleOverride = useDocumentStore((s) => s.setNodesDisplayStyleOverride);
   const assignNodesToLayer = useDocumentStore((s) => s.assignNodesToLayer);
   const toggleNodesVisibility = useDocumentStore((s) => s.toggleNodesVisibility);
   const isolateNodes = useDocumentStore((s) => s.isolateNodes);
@@ -92,7 +104,7 @@ export function CanvasContextMenu({
   }, [onClose]);
 
   const left = Math.max(8, Math.min(request.x, (typeof window !== "undefined" ? window.innerWidth : 1280) - 270));
-  const top = Math.max(8, Math.min(request.y, (typeof window !== "undefined" ? window.innerHeight : 720) - 380));
+  const top = Math.max(8, Math.min(request.y, (typeof window !== "undefined" ? window.innerHeight : 720) - 520));
 
   const layers = Object.values(doc.layers).sort((a, b) => a.id - b.id);
 
@@ -103,6 +115,14 @@ export function CanvasContextMenu({
     const subtree = collectSubtree(doc.xcafNodes, nodeId);
     const scopeViewId = scope === "view" ? viewId : undefined;
 
+    const currentDisplayStyle: BodyDisplayOverride =
+      (scopeViewId !== undefined ? view?.nodeDisplayStyleOverrides?.[nodeId] : undefined) ??
+      doc.nodeDisplayStyleOverrides[nodeId] ??
+      "auto";
+    const currentFillOpacity =
+      (scopeViewId !== undefined ? view?.nodeFillOpacityOverrides?.[nodeId] : undefined) ??
+      doc.nodeFillOpacityOverrides[nodeId] ??
+      1;
     const currentOpacity =
       (scopeViewId !== undefined ? view?.nodeOpacityOverrides?.[nodeId] : undefined) ??
       doc.nodeOpacityOverrides[nodeId] ??
@@ -110,6 +130,10 @@ export function CanvasContextMenu({
     const currentLw =
       (scopeViewId !== undefined ? view?.nodeLineweightOverrides?.[nodeId] : undefined) ??
       doc.nodeLineweightOverrides[nodeId];
+    const currentLt =
+      (scopeViewId !== undefined ? view?.nodeLinetypeOverrides?.[nodeId] : undefined) ??
+      doc.nodeLinetypeOverrides[nodeId] ??
+      "";
     const currentLayer =
       (scopeViewId !== undefined ? view?.nodeLayerOverrides?.[nodeId] : undefined) ??
       doc.nodeLayerOverrides[nodeId] ??
@@ -136,7 +160,45 @@ export function CanvasContextMenu({
         </div>
 
         <div className="ctx-section">
-          <span className="ctx-label">Opacity</span>
+          <span className="ctx-label">Body Display</span>
+          <select
+            className="ctx-select"
+            value={currentDisplayStyle}
+            onChange={(e) => {
+              const val = e.target.value as BodyDisplayOverride;
+              setNodesDisplayStyleOverride(subtree, val === "auto" ? null : val, scopeViewId);
+              onClose();
+            }}
+          >
+            {BODY_DISPLAY_OVERRIDE_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="ctx-section">
+          <span className="ctx-label">Body Fill Opacity</span>
+          <div className="ctx-pill-row">
+            {QUICK_FILL_OPACITIES.map((op) => (
+              <button
+                key={op}
+                className={`ctx-pill ${Math.abs(currentFillOpacity - op) < 0.02 ? "active" : ""}`}
+                onClick={() => {
+                  setNodesFillOpacityOverride(subtree, op >= 0.99 ? null : op, scopeViewId);
+                  setStatusMessage(`Set body opacity ${Math.round(op * 100)}%`);
+                  onClose();
+                }}
+              >
+                {Math.round(op * 100)}%
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="ctx-section">
+          <span className="ctx-label">Line Opacity</span>
           <div className="ctx-pill-row">
             {QUICK_OPACITIES.map((op) => (
               <button
@@ -144,7 +206,7 @@ export function CanvasContextMenu({
                 className={`ctx-pill ${Math.abs(currentOpacity - op) < 0.02 ? "active" : ""}`}
                 onClick={() => {
                   setNodesOpacityOverride(subtree, op >= 0.99 ? null : op, scopeViewId);
-                  setStatusMessage(`Set opacity ${Math.round(op * 100)}% (${scope === "view" ? "this view" : "all views"})`);
+                  setStatusMessage(`Set line opacity ${Math.round(op * 100)}% (${scope === "view" ? "this view" : "all views"})`);
                   onClose();
                 }}
               >
@@ -208,6 +270,26 @@ export function CanvasContextMenu({
               </button>
             ))}
           </div>
+        </div>
+
+        <div className="ctx-section">
+          <span className="ctx-label">Linetype</span>
+          <select
+            className="ctx-select"
+            value={currentLt}
+            onChange={(e) => {
+              const val = e.target.value;
+              setNodesLinetypeOverride(subtree, val === "" ? null : (val as LinetypeId), scopeViewId);
+              onClose();
+            }}
+          >
+            <option value="">Auto (Layer)</option>
+            {ALL_LINETYPES.map((lt) => (
+              <option key={lt.id} value={lt.id}>
+                {lt.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div className="ctx-section">

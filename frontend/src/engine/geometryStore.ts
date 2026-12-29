@@ -456,7 +456,6 @@ class GeometryStore {
     if (viewId === undefined) {
       this.activeViewId = targetViewId;
     }
-    const existingShade = this.views.get(targetViewId)?.shadedMesh ?? null;
     const snapshot: GeometryStoreSnapshot = {
       viewId: targetViewId,
       segmentCount: decoded.segmentCount,
@@ -468,12 +467,19 @@ class GeometryStore {
       layerIds: decoded.layerIds,
       entityIds: decoded.entityIds,
       styleFlags: decoded.styleFlags,
-      shadedMesh: existingShade,
+      shadedMesh: null,
       revision: ++this.revisionSeq,
     };
     this.views.set(targetViewId, snapshot);
     this.notify();
     return snapshot;
+  }
+
+  clearAllViews(): void {
+    this.views.clear();
+    this.activeViewId = 1;
+    this.revisionSeq++;
+    this.notify();
   }
 
   loadDemoProjectionForOrientation(

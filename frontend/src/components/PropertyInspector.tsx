@@ -12,16 +12,25 @@ import {
 } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
-import type {
-  BalloonShape,
-  GdtCharacteristic,
-  HatchRegion,
-  ProjectionAngleStandard,
-  ProjectionTier,
-  StandardViewOrientation,
-  ViewDisplayStyle,
-  WeldSymbol,
+import {
+  ALL_LINETYPES,
+  BODY_DISPLAY_OVERRIDE_OPTIONS,
+  CAD_FONT_FAMILIES,
+  type BalloonShape,
+  type BodyDisplayOverride,
+  type GdtCharacteristic,
+  type HatchRegion,
+  type IsoLineweightMm,
+  type LinetypeId,
+  type ProjectionAngleStandard,
+  type ProjectionTier,
+  type StandardViewOrientation,
+  type TextStyleCategory,
+  type ViewDisplayStyle,
+  type WeldSymbol,
 } from "@/types/cad";
+
+const LINEWEIGHTS: IsoLineweightMm[] = [0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
 
 export interface PropertyInspectorProps {
   onChangeOrientation?: (orientation: StandardViewOrientation) => void;
@@ -56,6 +65,7 @@ export function PropertyInspector({
   const deleteHatchRegion = useDocumentStore((s) => s.deleteHatchRegion);
   const updateBalloon = useDocumentStore((s) => s.updateBalloon);
   const deleteBalloon = useDocumentStore((s) => s.deleteBalloon);
+  const upsertBomTable = useDocumentStore((s) => s.upsertBomTable);
   const deleteBomTable = useDocumentStore((s) => s.deleteBomTable);
   const updateCustomTable = useDocumentStore((s) => s.updateCustomTable);
   const deleteCustomTable = useDocumentStore((s) => s.deleteCustomTable);
@@ -65,6 +75,12 @@ export function PropertyInspector({
   const deleteCompass = useDocumentStore((s) => s.deleteCompass);
   const assignNodesToLayer = useDocumentStore((s) => s.assignNodesToLayer);
   const setNodesColorOverride = useDocumentStore((s) => s.setNodesColorOverride);
+  const setNodesOpacityOverride = useDocumentStore((s) => s.setNodesOpacityOverride);
+  const setNodesFillOpacityOverride = useDocumentStore((s) => s.setNodesFillOpacityOverride);
+  const setNodesLineweightOverride = useDocumentStore((s) => s.setNodesLineweightOverride);
+  const setNodesLinetypeOverride = useDocumentStore((s) => s.setNodesLinetypeOverride);
+  const setNodesDisplayStyleOverride = useDocumentStore((s) => s.setNodesDisplayStyleOverride);
+  const resetNodesOverrides = useDocumentStore((s) => s.resetNodesOverrides);
   const updateGdtFrame = useDocumentStore((s) => s.updateGdtFrame);
   const deleteGdtFrame = useDocumentStore((s) => s.deleteGdtFrame);
   const updateDatumTag = useDocumentStore((s) => s.updateDatumTag);
@@ -75,6 +91,7 @@ export function PropertyInspector({
   const deleteWeldSymbol = useDocumentStore((s) => s.deleteWeldSymbol);
   const upsertRevisionTable = useDocumentStore((s) => s.upsertRevisionTable);
   const deleteRevisionTable = useDocumentStore((s) => s.deleteRevisionTable);
+  const upsertHoleTable = useDocumentStore((s) => s.upsertHoleTable);
   const deleteHoleTable = useDocumentStore((s) => s.deleteHoleTable);
   const upsertGeneralTable = useDocumentStore((s) => s.upsertGeneralTable);
   const deleteGeneralTable = useDocumentStore((s) => s.deleteGeneralTable);
@@ -100,6 +117,7 @@ export function PropertyInspector({
 
   const selection = useViewportStore((s) => s.selection);
   const setSelection = useViewportStore((s) => s.setSelection);
+  const clearSelection = useViewportStore((s) => s.clearSelection);
   const setStatus = useViewportStore((s) => s.setStatusMessage);
 
   const layers = Object.values(doc.layers).sort((a, b) => a.id - b.id);
@@ -112,6 +130,7 @@ export function PropertyInspector({
   const [scaleDraft, setScaleDraft] = useState(
     inspectedView ? formatScaleRatio(inspectedView.scale) : "1:100"
   );
+  const [overrideScope, setOverrideScope] = useState<"view" | "all">("view");
 
   useEffect(() => {
     if (inspectedView) {
@@ -143,6 +162,179 @@ export function PropertyInspector({
       </select>
     </label>
   );
+
+  const renderTextStyleControls = (
+    category: TextStyleCategory,
+    current: {
+      fontFamily?: string;
+      fontSizeMm?: number;
+      bold?: boolean;
+      italic?: boolean;
+      textColorRgba?: number;
+      textStylePresetId?: string;
+    },
+    onPatch: (patch: {
+      fontFamily?: string;
+      fontSizeMm?: number;
+      bold?: boolean;
+      italic?: boolean;
+      textColorRgba?: number;
+      textStylePresetId?: string;
+    }) => void
+  ) => {
+    const catDefault = doc.textSettings.defaults[category];
+    const effSize = current.fontSizeMm ?? catDefault.fontSizeMm;
+    const effColor = current.textColorRgba ?? catDefault.colorRgba ?? 0xff2a170f;
+    const effBold = current.bold ?? catDefault.bold ?? false;
+    const effItalic = current.italic ?? catDefault.italic ?? false;
+    const curFont = current.fontFamily ?? "";
+    const fontMatched = !curFont || CAD_FONT_FAMILIES.some((f) => f.value === curFont);
+
+    return (
+      <div className="insp-style-section">
+        <div className="insp-sub-title">Text Style</div>
+        <label className="insp-row">
+          Preset
+          <select
+            value={current.textStylePresetId ?? ""}
+            onChange={(e) => {
+              const pid = e.target.value;
+              if (!pid) {
+                onPatch({ textStylePresetId: undefined });
+                return;
+              }
+              const preset = doc.textSettings.presets.find((p) => p.id === pid);
+              if (!preset) return;
+              onPatch({
+                textStylePresetId: pid,
+                fontFamily: preset.style.fontFamily,
+                fontSizeMm: preset.style.fontSizeMm,
+                bold: preset.style.bold,
+                italic: preset.style.italic,
+                textColorRgba: preset.style.colorRgba,
+              });
+            }}
+          >
+            <option value="">Category Default</option>
+            {doc.textSettings.presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="insp-row">
+          Font
+          <select
+            value={curFont}
+            onChange={(e) => onPatch({ fontFamily: e.target.value || undefined })}
+          >
+            <option value="">Default</option>
+            {CAD_FONT_FAMILIES.map((f) => (
+              <option key={f.value} value={f.value}>
+                {f.label}
+              </option>
+            ))}
+            {!fontMatched && <option value={curFont}>Custom: {curFont}</option>}
+          </select>
+        </label>
+        <label className="insp-row">
+          Size (mm)
+          <input
+            type="number"
+            step={0.2}
+            min={0.8}
+            max={30}
+            value={effSize}
+            onChange={(e) =>
+              onPatch({ fontSizeMm: Math.max(0.8, Math.min(30, Number(e.target.value) || catDefault.fontSizeMm)) })
+            }
+          />
+        </label>
+        <div className="insp-row">
+          <span>Style</span>
+          <div className="style-toggle-row">
+            <button
+              type="button"
+              className={`style-toggle-btn ${effBold ? "active" : ""}`}
+              title="Bold"
+              onClick={() => onPatch({ bold: !effBold })}
+            >
+              <strong>B</strong>
+            </button>
+            <button
+              type="button"
+              className={`style-toggle-btn ${effItalic ? "active" : ""}`}
+              title="Italic"
+              onClick={() => onPatch({ italic: !effItalic })}
+            >
+              <em>I</em>
+            </button>
+            <input
+              type="color"
+              className="ctx-color-input"
+              value={rgbaToHex(effColor)}
+              title="Text color"
+              onChange={(e) => onPatch({ textColorRgba: hexToRgba(e.target.value) })}
+            />
+            {current.textColorRgba !== undefined && (
+              <button
+                type="button"
+                className="btn-mini"
+                title="Reset text color"
+                onClick={() => onPatch({ textColorRgba: undefined })}
+              >
+                ↺
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderStrokeStyleControls = (
+    linetype: LinetypeId | undefined,
+    opacity: number | undefined,
+    onPatch: (patch: { linetype?: LinetypeId; opacity?: number }) => void
+  ) => {
+    const curOp = opacity ?? 1;
+    return (
+      <div className="insp-style-section">
+        <div className="insp-sub-title">Stroke Style</div>
+        <label className="insp-row">
+          Linetype
+          <select
+            value={linetype ?? "Continuous"}
+            onChange={(e) => onPatch({ linetype: e.target.value as LinetypeId })}
+          >
+            {ALL_LINETYPES.map((lt) => (
+              <option key={lt.id} value={lt.id}>
+                {lt.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="insp-row">
+          Opacity
+          <span className="inline-input-row" style={{ flex: 1, justifyContent: "flex-end" }}>
+            <input
+              type="range"
+              min={5}
+              max={100}
+              step={5}
+              value={Math.round(curOp * 100)}
+              onChange={(e) => {
+                const v = Number(e.target.value) / 100;
+                onPatch({ opacity: v >= 0.99 ? undefined : v });
+              }}
+            />
+            <span className="muted-hint">{Math.round(curOp * 100)}%</span>
+          </span>
+        </label>
+      </div>
+    );
+  };
 
   let body: React.ReactNode = null;
 
@@ -217,6 +409,7 @@ export function PropertyInspector({
             />
           </label>
           {renderLayerSelect(dim.layerId, (layerId) => updateDimension(dim.id, { layerId }))}
+          {renderTextStyleControls("dimension", dim, (patch) => updateDimension(dim.id, patch))}
           <button
             className="btn danger"
             onClick={() => {
@@ -251,6 +444,9 @@ export function PropertyInspector({
             <div className="insp-meta">Control Points: {sk.controlPoints.length}</div>
           )}
           {renderLayerSelect(sk.layerId, (layerId) => updateSketchEntity(sk.id, { layerId }))}
+          {renderStrokeStyleControls(sk.linetype, sk.opacity, (patch) =>
+            updateSketchEntity(sk.id, patch)
+          )}
           <button
             className="btn danger"
             onClick={() => {
@@ -348,6 +544,7 @@ export function PropertyInspector({
               placeholder="(item #)"
             />
           </label>
+          {renderTextStyleControls("balloon", b, (patch) => updateBalloon(b.id, patch))}
           <button
             className="btn danger"
             onClick={() => {
@@ -363,7 +560,10 @@ export function PropertyInspector({
   } else if (selection?.kind === "xcaf") {
     const node = doc.xcafNodes.find((n) => n.nodeId === selection.id);
     if (node) {
-      const hidden = doc.hiddenNodeIds.includes(node.nodeId);
+      const scopeViewId = overrideScope === "view" ? activeView?.id : undefined;
+      const hidden =
+        doc.hiddenNodeIds.includes(node.nodeId) ||
+        (overrideScope === "view" && (activeView?.hiddenNodeIds ?? []).includes(node.nodeId));
       const collectSubtree = (rootId: number): number[] => {
         const out: number[] = [];
         const stack = [rootId];
@@ -377,9 +577,32 @@ export function PropertyInspector({
         return out;
       };
       const subtree = collectSubtree(node.nodeId);
-      const curRgba = doc.nodeColorOverrides[node.nodeId] ?? node.rgba;
-      const hasColorOverride = doc.nodeColorOverrides[node.nodeId] !== undefined;
-      const assignedLayer = doc.nodeLayerOverrides[node.nodeId];
+      const effColor =
+        (scopeViewId !== undefined ? activeView?.nodeColorOverrides?.[node.nodeId] : undefined) ??
+        doc.nodeColorOverrides[node.nodeId];
+      const curRgba = effColor ?? node.rgba;
+      const hasColorOverride = effColor !== undefined;
+      const curDisplayStyle: BodyDisplayOverride =
+        (scopeViewId !== undefined ? activeView?.nodeDisplayStyleOverrides?.[node.nodeId] : undefined) ??
+        doc.nodeDisplayStyleOverrides[node.nodeId] ??
+        "auto";
+      const curFillOpacity =
+        (scopeViewId !== undefined ? activeView?.nodeFillOpacityOverrides?.[node.nodeId] : undefined) ??
+        doc.nodeFillOpacityOverrides[node.nodeId] ??
+        1;
+      const curLineOpacity =
+        (scopeViewId !== undefined ? activeView?.nodeOpacityOverrides?.[node.nodeId] : undefined) ??
+        doc.nodeOpacityOverrides[node.nodeId] ??
+        1;
+      const curLw =
+        (scopeViewId !== undefined ? activeView?.nodeLineweightOverrides?.[node.nodeId] : undefined) ??
+        doc.nodeLineweightOverrides[node.nodeId];
+      const curLt =
+        (scopeViewId !== undefined ? activeView?.nodeLinetypeOverrides?.[node.nodeId] : undefined) ??
+        doc.nodeLinetypeOverrides[node.nodeId];
+      const assignedLayer =
+        (scopeViewId !== undefined ? activeView?.nodeLayerOverrides?.[node.nodeId] : undefined) ??
+        doc.nodeLayerOverrides[node.nodeId];
       body = (
         <div className="insp-body">
           <div className="insp-title">{node.name}</div>
@@ -397,19 +620,85 @@ export function PropertyInspector({
                 <div key={k}><strong>{k}:</strong> {v}</div>
               ))}
           </div>
+          <div className="mini-seg-group full" title="Override scope">
+            <button
+              type="button"
+              className={`mini-seg-btn ${overrideScope === "view" ? "active" : ""}`}
+              onClick={() => setOverrideScope("view")}
+            >
+              Active View
+            </button>
+            <button
+              type="button"
+              className={`mini-seg-btn ${overrideScope === "all" ? "active" : ""}`}
+              onClick={() => setOverrideScope("all")}
+            >
+              All Views
+            </button>
+          </div>
+          <label className="insp-row">
+            Body Style
+            <select
+              value={curDisplayStyle}
+              onChange={(e) => {
+                const val = e.target.value as BodyDisplayOverride;
+                setNodesDisplayStyleOverride(subtree, val === "auto" ? null : val, scopeViewId);
+              }}
+            >
+              {BODY_DISPLAY_OVERRIDE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="insp-row">
+            Body Opacity
+            <span className="inline-input-row" style={{ flex: 1, justifyContent: "flex-end" }}>
+              <input
+                type="range"
+                min={5}
+                max={100}
+                step={5}
+                value={Math.round(curFillOpacity * 100)}
+                onChange={(e) => {
+                  const val = Number(e.target.value) / 100;
+                  setNodesFillOpacityOverride(subtree, val >= 0.99 ? null : val, scopeViewId);
+                }}
+              />
+              <span className="muted-hint">{Math.round(curFillOpacity * 100)}%</span>
+            </span>
+          </label>
+          <label className="insp-row">
+            Line Opacity
+            <span className="inline-input-row" style={{ flex: 1, justifyContent: "flex-end" }}>
+              <input
+                type="range"
+                min={5}
+                max={100}
+                step={5}
+                value={Math.round(curLineOpacity * 100)}
+                onChange={(e) => {
+                  const val = Number(e.target.value) / 100;
+                  setNodesOpacityOverride(subtree, val >= 0.99 ? null : val, scopeViewId);
+                }}
+              />
+              <span className="muted-hint">{Math.round(curLineOpacity * 100)}%</span>
+            </span>
+          </label>
           <label className="insp-row">
             Color
             <span className="insp-btn-row" style={{ justifyContent: "flex-end", gap: 4 }}>
               <input
                 type="color"
                 value={rgbaToHex(curRgba)}
-                onChange={(e) => setNodesColorOverride(subtree, hexToRgba(e.target.value))}
+                onChange={(e) => setNodesColorOverride(subtree, hexToRgba(e.target.value), scopeViewId)}
               />
               {hasColorOverride && (
                 <button
                   type="button"
                   className="btn-mini"
-                  onClick={() => setNodesColorOverride(subtree, null)}
+                  onClick={() => setNodesColorOverride(subtree, null, scopeViewId)}
                   title="Reset color override"
                 >
                   ↺
@@ -418,13 +707,54 @@ export function PropertyInspector({
             </span>
           </label>
           <label className="insp-row">
+            Linetype
+            <select
+              value={curLt ?? ""}
+              onChange={(e) =>
+                setNodesLinetypeOverride(
+                  subtree,
+                  e.target.value === "" ? null : (e.target.value as LinetypeId),
+                  scopeViewId
+                )
+              }
+            >
+              <option value="">Auto</option>
+              {ALL_LINETYPES.map((lt) => (
+                <option key={lt.id} value={lt.id}>
+                  {lt.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="insp-row">
+            Lineweight
+            <select
+              value={curLw !== undefined ? String(curLw) : ""}
+              onChange={(e) =>
+                setNodesLineweightOverride(
+                  subtree,
+                  e.target.value === "" ? null : (Number(e.target.value) as IsoLineweightMm),
+                  scopeViewId
+                )
+              }
+            >
+              <option value="">Auto</option>
+              {LINEWEIGHTS.map((lw) => (
+                <option key={lw} value={lw}>
+                  {lw.toFixed(2)} mm
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="insp-row">
             Layer Override
             <select
               value={assignedLayer !== undefined ? String(assignedLayer) : ""}
               onChange={(e) =>
                 assignNodesToLayer(
                   subtree,
-                  e.target.value === "" ? null : Number(e.target.value)
+                  e.target.value === "" ? null : Number(e.target.value),
+                  scopeViewId
                 )
               }
             >
@@ -437,13 +767,19 @@ export function PropertyInspector({
             </select>
           </label>
           <div className="insp-btn-row">
-            <button className="btn" onClick={() => toggleNodesVisibility([node.nodeId], !hidden)}>
+            <button className="btn" onClick={() => toggleNodesVisibility(subtree, !hidden, scopeViewId)}>
               {hidden ? "Show" : "Hide"}
             </button>
             <button className="btn" onClick={() => isolateNodes([node.nodeId])}>
               Isolate
             </button>
           </div>
+          <button
+            className="btn danger"
+            onClick={() => resetNodesOverrides(subtree, scopeViewId)}
+          >
+            Reset Overrides
+          </button>
         </div>
       );
     }
@@ -456,6 +792,9 @@ export function PropertyInspector({
           <div className="insp-meta">
             Columns: {(table.columns ?? []).length || 6}
           </div>
+          {renderTextStyleControls("table", table, (patch) =>
+            upsertBomTable({ ...table, ...patch })
+          )}
           <button
             className="btn danger"
             onClick={() => {
@@ -620,6 +959,7 @@ export function PropertyInspector({
             />
           </label>
           <div className="insp-meta">Edit cells in Browser → BOM → Custom Tables.</div>
+          {renderTextStyleControls("table", tbl, (patch) => updateCustomTable(tbl.id, patch))}
           <button
             className="btn danger"
             onClick={() => {
@@ -713,17 +1053,6 @@ export function PropertyInspector({
             />
           </label>
           <label className="insp-row">
-            Size (mm)
-            <input
-              type="number"
-              min={1.5}
-              max={30}
-              step={0.5}
-              value={tn.fontSizeMm}
-              onChange={(e) => updateTextNote(tn.id, { fontSizeMm: Math.max(1.5, Number(e.target.value) || 4) })}
-            />
-          </label>
-          <label className="insp-row">
             Rotation°
             <input
               type="number"
@@ -746,19 +1075,12 @@ export function PropertyInspector({
           <label className="checkbox-row">
             <input
               type="checkbox"
-              checked={!!tn.bold}
-              onChange={(e) => updateTextNote(tn.id, { bold: e.target.checked })}
-            />
-            Bold
-          </label>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
               checked={!!tn.boxed}
               onChange={(e) => updateTextNote(tn.id, { boxed: e.target.checked })}
             />
             Box outline
           </label>
+          {renderTextStyleControls("general", tn, (patch) => updateTextNote(tn.id, patch))}
           <button
             className="btn danger"
             onClick={() => {
@@ -787,17 +1109,6 @@ export function PropertyInspector({
             />
           </label>
           <label className="insp-row">
-            Size (mm)
-            <input
-              type="number"
-              min={1.5}
-              max={20}
-              step={0.5}
-              value={ln.fontSizeMm}
-              onChange={(e) => updateLeaderNote(ln.id, { fontSizeMm: Math.max(1.5, Number(e.target.value) || 3.5) })}
-            />
-          </label>
-          <label className="insp-row">
             Arrow
             <select
               value={ln.arrowStyle ?? "closed_filled"}
@@ -814,6 +1125,10 @@ export function PropertyInspector({
             </select>
           </label>
           {renderLayerSelect(ln.layerId, (layerId) => updateLeaderNote(ln.id, { layerId }))}
+          {renderTextStyleControls("leader", ln, (patch) => updateLeaderNote(ln.id, patch))}
+          {renderStrokeStyleControls(ln.linetype, ln.opacity, (patch) =>
+            updateLeaderNote(ln.id, patch)
+          )}
           <button
             className="btn danger"
             onClick={() => {
@@ -934,6 +1249,9 @@ export function PropertyInspector({
             />
           </label>
           {renderLayerSelect(rc.layerId, (layerId) => updateRevisionCloud(rc.id, { layerId }))}
+          {renderStrokeStyleControls(rc.linetype, rc.opacity, (patch) =>
+            updateRevisionCloud(rc.id, patch)
+          )}
           <button
             className="btn danger"
             onClick={() => {
@@ -959,6 +1277,9 @@ export function PropertyInspector({
               onChange={(e) => upsertGeneralTable({ ...gt, title: e.target.value })}
             />
           </label>
+          {renderTextStyleControls("table", gt, (patch) =>
+            upsertGeneralTable({ ...gt, ...patch })
+          )}
           <button
             className="btn"
             onClick={() =>
@@ -1100,6 +1421,9 @@ export function PropertyInspector({
       body = (
         <div className="insp-body">
           <div className="insp-title">Revision Table ({rt.rows.length})</div>
+          {renderTextStyleControls("table", rt, (patch) =>
+            upsertRevisionTable({ ...rt, ...patch })
+          )}
           <button
             className="btn"
             onClick={() =>
@@ -1131,6 +1455,9 @@ export function PropertyInspector({
       body = (
         <div className="insp-body">
           <div className="insp-title">Hole Table ({ht.rows.length})</div>
+          {renderTextStyleControls("table", ht, (patch) =>
+            upsertHoleTable({ ...ht, ...patch })
+          )}
           <button className="btn danger" onClick={() => { deleteHoleTable(ht.id); setSelection(null); }}>
             Delete Table
           </button>
@@ -1326,7 +1653,19 @@ export function PropertyInspector({
 
   return (
     <aside className="right-rail">
-      <div className="panel-header">Properties</div>
+      <div className="panel-header insp-header-row">
+        <span>Properties</span>
+        {selection !== null && (
+          <button
+            type="button"
+            className="btn-mini"
+            onClick={() => clearSelection()}
+            title="Clear selection (Esc)"
+          >
+            Deselect
+          </button>
+        )}
+      </div>
       {body}
     </aside>
   );

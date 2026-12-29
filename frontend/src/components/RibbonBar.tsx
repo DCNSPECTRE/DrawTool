@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { isTauriRuntime, type ExportFormat } from "@/bridge/tauriBridge";
 import {
+  BrandLogo,
   IconAngle,
   IconArc,
   IconBalloon,
@@ -76,6 +77,7 @@ export interface RibbonBarProps {
   onOpenBaseViewDialog?: () => void;
   onEditView?: (viewId: number) => void;
   onPasteExcelTable?: () => void;
+  onOpenTextStyles?: () => void;
 }
 
 const TABS: Array<{ id: RibbonTab; label: string }> = [
@@ -116,6 +118,7 @@ export function RibbonBar({
   onOpenBaseViewDialog,
   onEditView,
   onPasteExcelTable,
+  onOpenTextStyles,
 }: RibbonBarProps) {
   const ribbonTab = useViewportStore((s) => s.ribbonTab);
   const setRibbonTab = useViewportStore((s) => s.setRibbonTab);
@@ -435,7 +438,7 @@ export function RibbonBar({
       <div className="qab">
         <div className="qab-left">
           <div className="app-brand">
-            <span className="app-logo-mark">DT</span>
+            <BrandLogo size={22} />
             <span className="app-logo-text">DrawTool</span>
           </div>
           <div className="qab-divider" />
@@ -799,6 +802,15 @@ export function RibbonBar({
                   <span className="rib-icon"><IconAngle /></span>
                   <span className="rib-label">+ Compass</span>
                 </button>
+                <button
+                  type="button"
+                  className="rib-btn accent"
+                  onClick={() => onOpenTextStyles?.()}
+                  title="Configure custom fonts, sizes, defaults, and text style presets"
+                >
+                  <span className="rib-icon"><IconSheet /></span>
+                  <span className="rib-label">Text Styles…</span>
+                </button>
               </div>
               <div className="rib-panel-title">Centerlines & Notes</div>
             </div>
@@ -924,6 +936,15 @@ export function RibbonBar({
                 <button type="button" className="rib-btn" onClick={() => onOpenTitleBlockDesigner("page")}>
                   <span className="rib-icon"><IconRect /></span>
                   <span className="rib-label">Margins & Outline</span>
+                </button>
+                <button
+                  type="button"
+                  className="rib-btn"
+                  onClick={() => onOpenTextStyles?.()}
+                  title="Configure default fonts, sizes, and presets for all text fields"
+                >
+                  <span className="rib-icon"><IconSheet /></span>
+                  <span className="rib-label">Text Styles…</span>
                 </button>
               </div>
               <div className="rib-panel-title">Title Blocks</div>

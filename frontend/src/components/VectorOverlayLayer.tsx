@@ -33,6 +33,7 @@ import {
   type SheetViewportTransformResult,
 } from "@/engine/sheetLayout";
 import { computeWrappedCustomTableLayout } from "@/engine/tableClipboard";
+import { resolveEntityTextStyle, type EntityTextStyleOverrides } from "@/engine/textStyleResolver";
 import { computeAlignedViewPosition } from "@/engine/viewAlignment";
 import { formatScaleRatio } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
@@ -94,6 +95,14 @@ function linetypeDash(lt: LinetypeId): string | undefined {
   switch (lt) {
     case "Hidden":
       return "8,5";
+    case "Dashed":
+      return "10,5";
+    case "Dotted":
+      return "2,4";
+    case "DashDot":
+      return "12,4,2,4";
+    case "LongDash":
+      return "18,5";
     case "Center":
       return "14,4,3,4";
     case "Phantom":
@@ -757,11 +766,16 @@ export function VectorOverlayLayer({
     grid: TableGridGeometry,
     isSel: boolean,
     onPointerDown: (e: React.PointerEvent) => void,
-    delta: Point2DMm = { x: 0, y: 0 }
+    delta: Point2DMm = { x: 0, y: 0 },
+    textStyleOverride?: EntityTextStyleOverrides
   ) => {
     const x0 = grid.x0 + delta.x;
     const yBottom = grid.yBottom + delta.y;
     const yTop = yBottom + grid.height;
+    const tblStyle = resolveEntityTextStyle(doc.textSettings, "table", textStyleOverride);
+    const tblFill = tblStyle.colorRgba !== undefined ? rgbaToCss(tblStyle.colorRgba) : "#0f172a";
+    const hdrFs = Math.max(5, (textStyleOverride?.fontSizeMm ? textStyleOverride.fontSizeMm * 1.09 : Math.max(2.35, tblStyle.fontSizeMm * 1.07)) * pxPerMm);
+    const cellFs = Math.max(4.5, (textStyleOverride?.fontSizeMm ?? tblStyle.fontSizeMm) * pxPerMm);
     return (
       <g
         key={key}
@@ -809,10 +823,11 @@ export function VectorOverlayLayer({
               <text
                 x={toSx(cx + 1.4)}
                 y={toSy(yTop - grid.rowHeight * 0.65)}
-                fill="#0f172a"
-                fontSize={Math.max(5, 2.35 * pxPerMm)}
+                fill={tblFill}
+                fontSize={hdrFs}
                 fontWeight={700}
-                fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                fontStyle={tblStyle.italic ? "italic" : undefined}
+                fontFamily={tblStyle.fontFamily}
               >
                 {h}
               </text>
@@ -830,9 +845,11 @@ export function VectorOverlayLayer({
                     key={`c-${ci}`}
                     x={toSx(cx + 1.4)}
                     y={toSy(y)}
-                    fill="#0f172a"
-                    fontSize={Math.max(4.5, 2.15 * pxPerMm)}
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fill={tblFill}
+                    fontSize={cellFs}
+                    fontWeight={tblStyle.bold ? 700 : 400}
+                    fontStyle={tblStyle.italic ? "italic" : undefined}
+                    fontFamily={tblStyle.fontFamily}
                   >
                     {val.slice(0, 28)}
                   </text>
@@ -1009,8 +1026,8 @@ export function VectorOverlayLayer({
             );
           })}
 
-        {/* 2D Sketch Entities */}
-        {showClipped && doc.sketchEntities
+        {/* 2D Sketch Entities (independent of view clip box) */}
+        {showUnclipped && doc.sketchEntities
           .filter((sk) => belongsHere(sk.viewId))
           .map((sk) => {
             const layer = doc.layers[sk.layerId];
@@ -1021,8 +1038,9 @@ export function VectorOverlayLayer({
               : layer?.colorOverrideRgba
               ? rgbaToCss(layer.colorOverrideRgba)
               : strokeDefault;
+            const strokeOp = isSel ? 1 : (sk.opacity ?? layer?.opacity ?? 1);
             const sw = Math.max(1.2, (layer?.lineweightMm ?? 0.25) * 4) + (isSel ? 1.2 : 0);
-            const dash = linetypeDash(layer?.linetype ?? "Continuous");
+            const dash = linetypeDash(sk.linetype ?? layer?.linetype ?? "Continuous");
             const onClick = (e: React.MouseEvent) => {
               if (!canSelectSvg) return;
               e.stopPropagation();
@@ -1037,6 +1055,7 @@ export function VectorOverlayLayer({
                   x2={mx(sk.p1.x)}
                   y2={my(sk.p1.y)}
                   stroke={stroke}
+                  strokeOpacity={strokeOp}
                   strokeWidth={sw}
                   strokeDasharray={dash}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
@@ -1056,6 +1075,7 @@ export function VectorOverlayLayer({
                   height={Math.abs(sk.p1.y - sk.p0.y) * mPx}
                   fill="none"
                   stroke={stroke}
+                  strokeOpacity={strokeOp}
                   strokeWidth={sw}
                   strokeDasharray={dash}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
@@ -1071,6 +1091,7 @@ export function VectorOverlayLayer({
                   points={mPts(sk.points)}
                   fill="none"
                   stroke={stroke}
+                  strokeOpacity={strokeOp}
                   strokeWidth={sw}
                   strokeDasharray={dash}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
@@ -1087,6 +1108,7 @@ export function VectorOverlayLayer({
                   r={Math.max(1, sk.radiusMm * mPx)}
                   fill="none"
                   stroke={stroke}
+                  strokeOpacity={strokeOp}
                   strokeWidth={sw}
                   strokeDasharray={dash}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
@@ -1108,6 +1130,7 @@ export function VectorOverlayLayer({
                   d={`M ${sx} ${sy} A ${rPx} ${rPx} 0 ${largeArc} ${sweep >= 0 ? 0 : 1} ${ex} ${ey}`}
                   fill="none"
                   stroke={stroke}
+                  strokeOpacity={strokeOp}
                   strokeWidth={sw}
                   strokeDasharray={dash}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
@@ -1122,6 +1145,7 @@ export function VectorOverlayLayer({
                   d={buildSplineSvgPath(sk.controlPoints, mx, my)}
                   fill="none"
                   stroke={stroke}
+                  strokeOpacity={strokeOp}
                   strokeWidth={sw}
                   strokeDasharray={dash}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
@@ -1245,32 +1269,47 @@ export function VectorOverlayLayer({
                 {prim.polygons.map((pg, i) => (
                   <polygon key={`dp-${i}`} points={mPts(pg)} fill={color} stroke="none" />
                 ))}
-                <text
-                  x={mx(prim.text.x)}
-                  y={my(prim.text.y)}
-                  fill={color}
-                  stroke={isSheet ? "#ffffff" : undefined}
-                  strokeWidth={isSheet ? 3 : undefined}
-                  paintOrder={isSheet ? "stroke" : undefined}
-                  strokeLinejoin="round"
-                  fontSize={Math.max(8.5, Math.min(18, prim.text.heightMm * mPx))}
-                  fontWeight={isSheet ? 600 : 500}
-                  textAnchor={
-                    prim.text.align === "center"
-                      ? "middle"
-                      : prim.text.align === "right"
-                      ? "end"
-                      : "start"
-                  }
-                  fontFamily="Inter, ui-monospace, SFMono-Regular, Menlo, sans-serif"
-                  transform={
-                    Math.abs(prim.text.rotationDeg) > 0.1
-                      ? `rotate(${-prim.text.rotationDeg} ${mx(prim.text.x)} ${my(prim.text.y)})`
-                      : undefined
-                  }
-                >
-                  {label}
-                </text>
+                {(() => {
+                  const dimStyle = resolveEntityTextStyle(doc.textSettings, "dimension", dim);
+                  const dimFill = isSel
+                    ? accentStroke
+                    : dimStyle.colorRgba !== undefined
+                    ? rgbaToCss(dimStyle.colorRgba)
+                    : color;
+                  const dimFs =
+                    dim.fontSizeMm !== undefined
+                      ? Math.max(7, dim.fontSizeMm * pxPerMm)
+                      : Math.max(8.5, Math.min(18, prim.text.heightMm * mPx));
+                  return (
+                    <text
+                      x={mx(prim.text.x)}
+                      y={my(prim.text.y)}
+                      fill={dimFill}
+                      stroke={isSheet ? "#ffffff" : "#0f172a"}
+                      strokeWidth={isSheet ? 2.5 : 3}
+                      paintOrder="stroke"
+                      strokeLinejoin="round"
+                      fontSize={dimFs}
+                      fontWeight={dimStyle.bold ? 700 : isSheet ? 600 : 500}
+                      fontStyle={dimStyle.italic ? "italic" : undefined}
+                      textAnchor={
+                        prim.text.align === "center"
+                          ? "middle"
+                          : prim.text.align === "right"
+                          ? "end"
+                          : "start"
+                      }
+                      fontFamily={dimStyle.fontFamily}
+                      transform={
+                        Math.abs(prim.text.rotationDeg) > 0.1
+                          ? `rotate(${-prim.text.rotationDeg} ${mx(prim.text.x)} ${my(prim.text.y)})`
+                          : undefined
+                      }
+                    >
+                      {label}
+                    </text>
+                  );
+                })()}
               </g>
             );
           })}
@@ -1375,31 +1414,50 @@ export function VectorOverlayLayer({
                 {b.shape === "split_circle" && (
                   <line x1={bx - r} y1={by} x2={bx + r} y2={by} stroke={color} strokeWidth={1.0} />
                 )}
-                <text
-                  x={bx}
-                  y={b.shape === "split_circle" ? by - r * 0.35 : by}
-                  fill={color}
-                  fontSize={Math.max(8, Math.min(13, r * 0.88))}
-                  fontWeight={700}
-                  textAnchor="middle"
-                  dominantBaseline="central"
-                  fontFamily="Inter, ui-monospace, SFMono-Regular, sans-serif"
-                >
-                  {displayLabel}
-                </text>
-                {b.shape === "split_circle" && (
-                  <text
-                    x={bx}
-                    y={by + r * 0.42}
-                    fill={color}
-                    fontSize={Math.max(7, r * 0.65)}
-                    textAnchor="middle"
-                    dominantBaseline="central"
-                    fontFamily="Inter, ui-monospace, SFMono-Regular, sans-serif"
-                  >
-                    {b.quantity ?? 1}
-                  </text>
-                )}
+                {(() => {
+                  const balStyle = resolveEntityTextStyle(doc.textSettings, "balloon", b);
+                  const balFill = isSel
+                    ? accentStroke
+                    : balStyle.colorRgba !== undefined
+                    ? rgbaToCss(balStyle.colorRgba)
+                    : color;
+                  const balFs =
+                    b.fontSizeMm !== undefined
+                      ? Math.max(7, b.fontSizeMm * pxPerMm)
+                      : Math.max(8, Math.min(13, r * 0.88));
+                  return (
+                    <>
+                      <text
+                        x={bx}
+                        y={b.shape === "split_circle" ? by - r * 0.35 : by}
+                        fill={balFill}
+                        fontSize={balFs}
+                        fontWeight={balStyle.bold ? 700 : 500}
+                        fontStyle={balStyle.italic ? "italic" : undefined}
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fontFamily={balStyle.fontFamily}
+                      >
+                        {displayLabel}
+                      </text>
+                      {b.shape === "split_circle" && (
+                        <text
+                          x={bx}
+                          y={by + r * 0.42}
+                          fill={balFill}
+                          fontSize={Math.max(6.5, balFs * 0.74)}
+                          fontWeight={balStyle.bold ? 600 : 400}
+                          fontStyle={balStyle.italic ? "italic" : undefined}
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fontFamily={balStyle.fontFamily}
+                        >
+                          {b.quantity ?? 1}
+                        </text>
+                      )}
+                    </>
+                  );
+                })()}
               </g>
             );
           })}
@@ -1891,6 +1949,10 @@ export function VectorOverlayLayer({
             {sheetLayout.titleBlockTexts.map((tt, i) => {
               const anchor =
                 tt.align === "center" ? "middle" : tt.align === "right" ? "end" : "start";
+              const tbStyle = resolveEntityTextStyle(doc.textSettings, "titleBlock", {
+                fontFamily: tt.fontFamily ?? activeSheet?.titleBlock.defaultFontFamily,
+                italic: tt.italic,
+              });
               const fs = Math.max(1.2, tt.heightMm * pxPerMm);
               const labelFs = Math.max(0.8, 1.5 * pxPerMm);
               return (
@@ -1903,7 +1965,7 @@ export function VectorOverlayLayer({
                       fontSize={labelFs}
                       textAnchor={anchor}
                       fontWeight={600}
-                      fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                      fontFamily={tbStyle.fontFamily}
                     >
                       {tt.label}
                     </text>
@@ -1911,11 +1973,12 @@ export function VectorOverlayLayer({
                   <text
                     x={toSx(tt.x)}
                     y={toSy(tt.y)}
-                    fill={tt.rgba ? rgbaToCss(tt.rgba) : "#0f172a"}
+                    fill={tt.rgba ? rgbaToCss(tt.rgba) : tbStyle.colorRgba !== undefined ? rgbaToCss(tbStyle.colorRgba) : "#0f172a"}
                     fontSize={fs}
                     textAnchor={anchor}
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
-                    fontWeight={tt.bold ? 700 : 400}
+                    fontFamily={tbStyle.fontFamily}
+                    fontWeight={tt.bold || tbStyle.bold ? 700 : 400}
+                    fontStyle={tbStyle.italic ? "italic" : undefined}
                   >
                     {tt.text}
                   </text>
@@ -1926,19 +1989,13 @@ export function VectorOverlayLayer({
         </g>
       )}
 
-      {/* Per-View Clipped Geometry + Unclipped Annotations (annotations stay crisp outside view frames) */}
-      {isSheet ? (
+      {/* Pass 1: Per-View Clipped Geometry (hatches / section cut-loops ONLY) */}
+      {isSheet &&
         sheetViews.map((sv) => (
-          <g key={`vp-layer-${sv.id}`}>
-            <g clipPath={`url(#vp-clip-${sv.id})`}>
-              {renderViewContent(sv, "clipped")}
-            </g>
-            <g>{renderViewContent(sv, "unclipped")}</g>
+          <g key={`vp-clip-layer-${sv.id}`} clipPath={`url(#vp-clip-${sv.id})`}>
+            {renderViewContent(sv, "clipped")}
           </g>
-        ))
-      ) : (
-        <g>{renderViewContent(activeView, "both")}</g>
-      )}
+        ))}
 
       {/* Dashed Alignment Guide Lines While Dragging Views */}
       {isSheet &&
@@ -2261,9 +2318,18 @@ export function VectorOverlayLayer({
                     }}
                   />
                 ))}
-            </g>
+              </g>
           );
         })}
+
+      {/* Pass 2: Independent Unclipped View Annotations (never clipped or occluded by view boxes) */}
+      <g className="independent-view-annotations">
+        {isSheet
+          ? sheetViews.map((sv) => (
+              <g key={`vp-annot-layer-${sv.id}`}>{renderViewContent(sv, "unclipped")}</g>
+            ))
+          : renderViewContent(activeView, "both")}
+      </g>
 
       {/* Sheet-Space Movable ISO 128-30 Projection Angle Symbols */}
       {isSheet &&
@@ -2362,7 +2428,13 @@ export function VectorOverlayLayer({
             const x = tn.positionMm.x + d.x;
             const y = tn.positionMm.y + d.y;
             const isSel = selection?.kind === "text_note" && selection.id === tn.id;
-            const fs = Math.max(8, tn.fontSizeMm * pxPerMm);
+            const tnStyle = resolveEntityTextStyle(doc.textSettings, "general", tn);
+            const tnFill = isSel
+              ? accentStroke
+              : tnStyle.colorRgba !== undefined
+              ? rgbaToCss(tnStyle.colorRgba)
+              : "#0f172a";
+            const fs = Math.max(8, (tn.fontSizeMm ?? tnStyle.fontSizeMm) * pxPerMm);
             return (
               <g
                 key={tn.id}
@@ -2388,11 +2460,12 @@ export function VectorOverlayLayer({
                 <text
                   x={toSx(x)}
                   y={toSy(y)}
-                  fill={isSel ? accentStroke : "#0f172a"}
+                  fill={tnFill}
                   fontSize={fs}
-                  fontWeight={tn.bold ? 700 : 500}
+                  fontWeight={tnStyle.bold ? 700 : 500}
+                  fontStyle={tnStyle.italic ? "italic" : undefined}
                   textAnchor={tn.align === "center" ? "middle" : tn.align === "right" ? "end" : "start"}
-                  fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                  fontFamily={tnStyle.fontFamily}
                 >
                   {tn.text}
                 </text>
@@ -2414,13 +2487,22 @@ export function VectorOverlayLayer({
             };
             const geom = buildLeaderNoteGeometry(moved);
             const isSel = selection?.kind === "leader_note" && selection.id === ln.id;
+            const lnStyle = resolveEntityTextStyle(doc.textSettings, "leader", ln);
             const col = isSel ? accentStroke : ln.rgba ? rgbaToCss(ln.rgba) : "#0f172a";
-            const fs = Math.max(8, ln.fontSizeMm * pxPerMm);
+            const textCol = isSel
+              ? accentStroke
+              : lnStyle.colorRgba !== undefined
+              ? rgbaToCss(lnStyle.colorRgba)
+              : col;
+            const strokeOp = isSel ? 1 : (ln.opacity ?? 1);
+            const dash = linetypeDash(ln.linetype ?? "Continuous");
+            const fs = Math.max(8, (ln.fontSizeMm ?? lnStyle.fontSizeMm) * pxPerMm);
             const sxTip = toSx(moved.arrowTipMm.x);
             const syTip = toSy(moved.arrowTipMm.y);
             return (
               <g
                 key={ln.id}
+                opacity={strokeOp}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
                 style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
@@ -2443,6 +2525,7 @@ export function VectorOverlayLayer({
                     y2={toSy(l.p1.y)}
                     stroke={col}
                     strokeWidth={isSel ? 1.8 : 1.2}
+                    strokeDasharray={dash}
                   />
                 ))}
                 {geom.arrowPolygon && (
@@ -2496,11 +2579,12 @@ export function VectorOverlayLayer({
                     key={`lt-${idx}`}
                     x={toSx(geom.textAnchor.x)}
                     y={toSy(geom.textAnchor.y - idx * geom.lineHeightMm)}
-                    fill={col}
+                    fill={textCol}
                     fontSize={fs}
-                    fontWeight={600}
+                    fontWeight={lnStyle.bold ? 700 : 500}
+                    fontStyle={lnStyle.italic ? "italic" : undefined}
                     textAnchor={geom.textAlign === "right" ? "end" : "start"}
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontFamily={lnStyle.fontFamily}
                   >
                     {lineStr}
                   </text>
@@ -2524,6 +2608,8 @@ export function VectorOverlayLayer({
             const geom = buildRevisionCloudGeometry(moved);
             const isSel = selection?.kind === "revision_cloud" && selection.id === rc.id;
             const col = isSel ? accentStroke : rc.rgba ? rgbaToCss(rc.rgba) : rc.inverted ? "#ef4444" : "#dc2626";
+            const strokeOp = isSel ? 1 : (rc.opacity ?? 1);
+            const dash = linetypeDash(rc.linetype ?? "Continuous");
             const ptsForLabel = moved.points && moved.points.length > 0 ? moved.points : [moved.p0, moved.p1];
             const maxX = Math.max(...ptsForLabel.map((p) => p.x));
             const maxY = Math.max(...ptsForLabel.map((p) => p.y));
@@ -2533,6 +2619,7 @@ export function VectorOverlayLayer({
             return (
               <g
                 key={rc.id}
+                opacity={strokeOp}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
                 style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
@@ -2552,6 +2639,7 @@ export function VectorOverlayLayer({
                   fill={moved.inverted ? "rgba(239,68,68,0.04)" : "rgba(220,38,38,0.04)"}
                   stroke={col}
                   strokeWidth={isSel ? 2.2 : 1.5}
+                  strokeDasharray={dash}
                 />
                 {moved.label && (
                   <text
@@ -2616,7 +2704,8 @@ export function VectorOverlayLayer({
                 setSelection({ kind: "bom", id: table.id });
                 startDrag(e, { kind: "bom", id: table.id, basePos: table.originMm });
               },
-              d
+              d,
+              table
             );
           })}
 
@@ -2626,7 +2715,13 @@ export function VectorOverlayLayer({
           .filter((t) => t.sheetId === activeSheet?.id)
           .map((table) => {
             const d = getSheetDragDelta("custom_table", table.id);
-            const lay = computeWrappedCustomTableLayout(table);
+            const tblStyle = resolveEntityTextStyle(doc.textSettings, "table", table);
+            const tblTextFill =
+              tblStyle.colorRgba !== undefined ? rgbaToCss(tblStyle.colorRgba) : "#0f172a";
+            const lay = computeWrappedCustomTableLayout({
+              ...table,
+              fontSizeMm: table.fontSizeMm ?? tblStyle.fontSizeMm,
+            });
             const x0 = lay.x0Mm + d.x;
             const yBottom = lay.yBottomMm + d.y;
             const yTop = lay.yTopMm + d.y;
@@ -2695,12 +2790,13 @@ export function VectorOverlayLayer({
                     <text
                       x={toSx(x0 + lay.totalWidthMm * 0.5)}
                       y={toSy(yTop - lay.titleHeightMm * 0.5)}
-                      fill={stroke}
+                      fill={isSel ? stroke : tblTextFill}
                       fontSize={titleFs}
                       fontWeight={700}
+                      fontStyle={tblStyle.italic ? "italic" : undefined}
                       textAnchor="middle"
                       dominantBaseline="central"
-                      fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                      fontFamily={tblStyle.fontFamily}
                     >
                       {table.title}
                     </text>
@@ -2759,11 +2855,12 @@ export function VectorOverlayLayer({
                       <text
                         x={toSx(colX + 1.2)}
                         y={toSy(firstLineY)}
-                        fill="#0f172a"
+                        fill={tblTextFill}
                         fontSize={cellFs}
                         fontWeight={700}
+                        fontStyle={tblStyle.italic ? "italic" : undefined}
                         clipPath={`url(#ct-col-${table.id}-${ci})`}
-                        fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                        fontFamily={tblStyle.fontFamily}
                       >
                         {lines.map((lineStr, li) => (
                           <tspan
@@ -2789,10 +2886,12 @@ export function VectorOverlayLayer({
                         key={`cell-${ri}-${ci}`}
                         x={toSx(colX + 1.2)}
                         y={toSy(firstLineY)}
-                        fill="#1e293b"
+                        fill={tblTextFill}
                         fontSize={cellFs}
+                        fontWeight={tblStyle.bold ? 700 : 400}
+                        fontStyle={tblStyle.italic ? "italic" : undefined}
                         clipPath={`url(#ct-col-${table.id}-${ci})`}
-                        fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                        fontFamily={tblStyle.fontFamily}
                       >
                         {lines.map((lineStr, li) => (
                           <tspan
@@ -2977,7 +3076,8 @@ export function VectorOverlayLayer({
                 setSelection({ kind: "revision_table", id: rt.id });
                 startDrag(e, { kind: "revision_table", id: rt.id, basePos: rt.originMm });
               },
-              getSheetDragDelta("revision_table", rt.id)
+              getSheetDragDelta("revision_table", rt.id),
+              rt
             )
           )}
 
@@ -2992,7 +3092,8 @@ export function VectorOverlayLayer({
               setSelection({ kind: "hole_table", id: ht.id });
               startDrag(e, { kind: "hole_table", id: ht.id, basePos: ht.originMm });
             },
-            getSheetDragDelta("hole_table", ht.id)
+            getSheetDragDelta("hole_table", ht.id),
+            ht
           )
         )}
 
@@ -3009,7 +3110,8 @@ export function VectorOverlayLayer({
                 setSelection({ kind: "general_table", id: gt.id });
                 startDrag(e, { kind: "general_table", id: gt.id, basePos: gt.originMm });
               },
-              getSheetDragDelta("general_table", gt.id)
+              getSheetDragDelta("general_table", gt.id),
+              gt
             )
           )}
     </svg>

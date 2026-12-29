@@ -327,7 +327,14 @@ export function CadViewport({
 
     return {
       setMeasuredDistanceMm: (d: number | null) => vp.setMeasuredDistanceMm(d),
-      selectEntity: (id: number | null) => vp.setSelectedEntityId(id),
+      selectEntity: (id: number | null) => {
+        if (id === null) {
+          vp.clearSelection();
+        } else {
+          vp.setSelectedEntityId(id);
+          vp.setHighlightedNodeIds([]);
+        }
+      },
       hitTestEntity: (pt) => {
         const hit = spatialIndex.hitTest(pt, tolMm, enabled);
         if (hit !== null && hiddenExpanded.has(hit)) return null;
@@ -464,8 +471,10 @@ export function CadViewport({
             nodeLayerOverrides: sv.nodeLayerOverrides,
             nodeColorOverrides: sv.nodeColorOverrides,
             nodeOpacityOverrides: sv.nodeOpacityOverrides,
+            nodeFillOpacityOverrides: sv.nodeFillOpacityOverrides,
             nodeLineweightOverrides: sv.nodeLineweightOverrides,
             nodeLinetypeOverrides: sv.nodeLinetypeOverrides,
+            nodeDisplayStyleOverrides: sv.nodeDisplayStyleOverrides,
           });
         }
       }
@@ -504,6 +513,13 @@ export function CadViewport({
         ? [0.95, 0.965, 0.98, 1.0]
         : [0.051, 0.067, 0.09, 1.0];
 
+      const modelHidden =
+        !isSheet && activeView?.hiddenNodeIds && activeView.hiddenNodeIds.length > 0
+          ? expandHiddenNodes(doc.xcafNodes, [...doc.hiddenNodeIds, ...activeView.hiddenNodeIds])
+          : hiddenExpanded;
+      const mergeRec = <T,>(a: Record<number, T> | undefined, b: Record<number, T> | undefined) =>
+        isSheet ? a : b ? { ...(a ?? {}), ...b } : a;
+
       renderer.render({
         snapshot,
         layers: doc.layers,
@@ -514,14 +530,16 @@ export function CadViewport({
         viewportHeightPx: canvas.height,
         snapCandidate,
         overlaySegments,
-        hiddenNodeIds: hiddenExpanded,
+        hiddenNodeIds: modelHidden,
         highlightedNodeIds: vp.highlightedNodeIds,
         selectedEntityId: vp.selectedEntityId,
-        nodeLayerOverrides: doc.nodeLayerOverrides,
-        nodeColorOverrides: doc.nodeColorOverrides,
-        nodeOpacityOverrides: doc.nodeOpacityOverrides,
-        nodeLineweightOverrides: doc.nodeLineweightOverrides,
-        nodeLinetypeOverrides: doc.nodeLinetypeOverrides,
+        nodeLayerOverrides: mergeRec(doc.nodeLayerOverrides, activeView?.nodeLayerOverrides),
+        nodeColorOverrides: mergeRec(doc.nodeColorOverrides, activeView?.nodeColorOverrides),
+        nodeOpacityOverrides: mergeRec(doc.nodeOpacityOverrides, activeView?.nodeOpacityOverrides),
+        nodeFillOpacityOverrides: mergeRec(doc.nodeFillOpacityOverrides, activeView?.nodeFillOpacityOverrides),
+        nodeLineweightOverrides: mergeRec(doc.nodeLineweightOverrides, activeView?.nodeLineweightOverrides),
+        nodeLinetypeOverrides: mergeRec(doc.nodeLinetypeOverrides, activeView?.nodeLinetypeOverrides),
+        nodeDisplayStyleOverrides: mergeRec(doc.nodeDisplayStyleOverrides, activeView?.nodeDisplayStyleOverrides),
         backgroundColor,
         sheetPaperRectMm: sheetCtx?.paperRect ?? null,
         sheetPaperColor: [1.0, 1.0, 1.0, 1.0],
@@ -588,8 +606,10 @@ export function CadViewport({
         state.doc.nodeLayerOverrides !== prev.doc.nodeLayerOverrides ||
         state.doc.nodeColorOverrides !== prev.doc.nodeColorOverrides ||
         state.doc.nodeOpacityOverrides !== prev.doc.nodeOpacityOverrides ||
+        state.doc.nodeFillOpacityOverrides !== prev.doc.nodeFillOpacityOverrides ||
         state.doc.nodeLineweightOverrides !== prev.doc.nodeLineweightOverrides ||
         state.doc.nodeLinetypeOverrides !== prev.doc.nodeLinetypeOverrides ||
+        state.doc.nodeDisplayStyleOverrides !== prev.doc.nodeDisplayStyleOverrides ||
         state.doc.activeViewId !== prev.doc.activeViewId ||
         state.doc.activeSheetId !== prev.doc.activeSheetId ||
         state.doc.sheets !== prev.doc.sheets ||
@@ -902,6 +922,11 @@ export function CadViewport({
           lockedToolViewIdRef.current = hitView.id;
         }
         pt = screenToModelMm(e.clientX, e.clientY, hitView.id);
+      } else if (!hitView && vp.activeTool === "select") {
+        vp.clearSelection();
+        setPreviewAnnotations([]);
+        scheduleRenderRef.current();
+        return;
       } else if (vp.activeTool !== "select" && !isSheetSpace && !lockedToolViewIdRef.current) {
         lockedToolViewIdRef.current = docStore.doc.activeViewId;
       }
@@ -1147,6 +1172,7 @@ export function CadViewport({
       const hitNode = spatialIndex.hitTest({ x: pt.x, y: pt.y }, tolMm, enabled);
       if (hitNode !== null && !hiddenExpanded.has(hitNode)) {
         vp.setSelectedEntityId(hitNode);
+        vp.setHighlightedNodeIds([]);
         setContextMenu({
           x: e.clientX,
           y: e.clientY,

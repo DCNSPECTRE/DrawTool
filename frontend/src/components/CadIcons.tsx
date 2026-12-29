@@ -16,6 +16,47 @@ const base = (size = 18, props: IconProps = {}) => ({
   ...props,
 });
 
+export function BrandLogo({ size = 22 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 64 64"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className="brand-logo-svg"
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id="dt-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#1e3a8a" />
+          <stop offset="55%" stopColor="#0f172a" />
+          <stop offset="100%" stopColor="#0c4a6e" />
+        </linearGradient>
+        <linearGradient id="dt-top" x1="16" y1="12" x2="48" y2="30" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#e0f2fe" />
+          <stop offset="100%" stopColor="#7dd3fc" />
+        </linearGradient>
+        <linearGradient id="dt-left" x1="14" y1="22" x2="32" y2="52" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#0284c7" />
+          <stop offset="100%" stopColor="#0369a1" />
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#dt-bg)" />
+      <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="13.25" stroke="#38bdf8" strokeOpacity="0.35" strokeWidth="1.5" />
+      <path d="M10 22H54M10 38H54M22 10V54M42 10V54" stroke="#38bdf8" strokeOpacity="0.14" strokeWidth="1" />
+      <polygon points="32,12 50,22.5 32,33 14,22.5" fill="url(#dt-top)" />
+      <polygon points="14,22.5 32,33 32,52 14,41.5" fill="url(#dt-left)" />
+      <polygon points="32,33 50,22.5 50,41.5 32,52" fill="#0f172a" fillOpacity="0.45" stroke="#e0f2fe" strokeWidth="2.2" strokeLinejoin="round" />
+      <path d="M32 33L42 38.8M41 27.7L41 46.7M32 42.5L50 32" stroke="#7dd3fc" strokeOpacity="0.55" strokeWidth="1.2" strokeDasharray="2.5 2.5" />
+      <path d="M32 12L50 22.5L50 41.5L32 52L14 41.5L14 22.5Z" stroke="#f8fafc" strokeWidth="2" strokeLinejoin="round" />
+      <path d="M14 22.5L32 33L50 22.5M32 33V52" stroke="#f8fafc" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
+      <circle cx="32" cy="33" r="3.4" fill="#f97316" stroke="#fff7ed" strokeWidth="1.4" />
+      <path d="M26 12H38M32 6V12" stroke="#f97316" strokeWidth="2" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 export const IconOpen = ({ size, ...p }: IconProps) => (
   <svg {...base(size, p)}>
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
