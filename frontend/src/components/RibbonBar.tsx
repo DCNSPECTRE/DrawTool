@@ -78,6 +78,7 @@ export interface RibbonBarProps {
   onEditView?: (viewId: number) => void;
   onPasteExcelTable?: () => void;
   onOpenTextStyles?: () => void;
+  onOpenStartScreen?: () => void;
 }
 
 const TABS: Array<{ id: RibbonTab; label: string }> = [
@@ -119,6 +120,7 @@ export function RibbonBar({
   onEditView,
   onPasteExcelTable,
   onOpenTextStyles,
+  onOpenStartScreen,
 }: RibbonBarProps) {
   const ribbonTab = useViewportStore((s) => s.ribbonTab);
   const setRibbonTab = useViewportStore((s) => s.setRibbonTab);
@@ -441,6 +443,15 @@ export function RibbonBar({
             <BrandLogo size={22} />
             <span className="app-logo-text">DrawTool</span>
           </div>
+          {onOpenStartScreen && (
+            <button
+              className="qab-btn"
+              title="Start Screen — New project, templates & recent files"
+              onClick={onOpenStartScreen}
+            >
+              <span>Start</span>
+            </button>
+          )}
           <div className="qab-divider" />
           <button className="qab-btn" title="Open 3D CAD Model (STEP/IGES/glTF/IFC)" disabled={isBusy} onClick={onOpenModel}>
             <IconOpen size={15} />

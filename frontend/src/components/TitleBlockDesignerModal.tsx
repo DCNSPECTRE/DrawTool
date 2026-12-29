@@ -26,8 +26,12 @@ import {
   CAD_FONT_FAMILIES,
   PAPER_DIMENSIONS_MM,
   resolveTitleBlockTokens,
+  type DisplayUnits,
   type PaperStandard,
+  type ProjectionAngleStandard,
   type TitleBlockField,
+  type TitleBlockLine,
+  type TitleBlockRect,
   type TitleBlockTemplate,
 } from "@/types/cad";
 
@@ -36,6 +40,20 @@ export interface TitleBlockDesignerModalProps {
   initialTab?: "design" | "import" | "page";
   onClose: () => void;
 }
+
+type StudioSelection =
+  | { kind: "field"; index: number }
+  | { kind: "line"; index: number }
+  | { kind: "rect"; index: number }
+  | { kind: "imageLogo" }
+  | { kind: "vectorLogo" }
+  | null;
+
+type DragTarget =
+  | { kind: "field"; index: number; offsetX: number; offsetY: number }
+  | { kind: "imageLogo"; offsetX: number; offsetY: number }
+  | { kind: "vectorLogo"; offsetX: number; offsetY: number }
+  | { kind: "rect"; index: number; offsetX: number; offsetY: number };
 
 const PAPER_OPTIONS: PaperStandard[] = [
   "ISO_A0", "ISO_A1", "ISO_A2", "ISO_A3", "ISO_A4",
@@ -68,8 +86,33 @@ function cloneTb(tb: TitleBlockTemplate): TitleBlockTemplate {
     lines: tb.lines ? tb.lines.map((l) => ({ ...l })) : [],
     rects: tb.rects ? tb.rects.map((r) => ({ ...r })) : [],
     logoBox: tb.logoBox ? { ...tb.logoBox } : undefined,
-    logoViewBox: tb.logoViewBox ? [...tb.logoViewBox] as [number, number, number, number] : undefined,
+    logoViewBox: tb.logoViewBox
+      ? ([...tb.logoViewBox] as [number, number, number, number])
+      : undefined,
+    logoImage: tb.logoImage ? { ...tb.logoImage } : undefined,
   };
+}
+
+function rgbaToHex(rgba: number | undefined, fallback = "#0f172a"): string {
+  if (rgba === undefined) return fallback;
+  const r = (rgba >>> 24) & 0xff;
+  const g = (rgba >>> 16) & 0xff;
+  const b = (rgba >>> 8) & 0xff;
+  return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+}
+
+function hexToRgba(hex: string, alpha = 255): number {
+  const clean = hex.replace("#", "").trim();
+  if (clean.length !== 6) return 0x0f172aff;
+  const r = Number.parseInt(clean.slice(0, 2), 16) & 0xff;
+  const g = Number.parseInt(clean.slice(2, 4), 16) & 0xff;
+  const b = Number.parseInt(clean.slice(4, 6), 16) & 0xff;
+  return ((r << 24) | (g << 16) | (b << 8) | (alpha & 0xff)) >>> 0;
+}
+
+function snapValue(val: number, stepMm: number): number {
+  if (stepMm <= 0) return Number(val.toFixed(1));
+  return Number((Math.round(val / stepMm) * stepMm).toFixed(1));
 }
 
 export function TitleBlockDesignerModal({
@@ -81,6 +124,8 @@ export function TitleBlockDesignerModal({
   const updateDocumentMetadata = useDocumentStore((s) => s.updateDocumentMetadata);
   const updateSheet = useDocumentStore((s) => s.updateSheet);
   const applyTitleBlockTemplate = useDocumentStore((s) => s.applyTitleBlockTemplate);
+  const setProjectionStandardDoc = useDocumentStore((s) => s.setProjectionStandard);
+  const setDisplayUnitsDoc = useDocumentStore((s) => s.setDisplayUnits);
   const setStatus = useViewportStore((s) => s.setStatusMessage);
 
   const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
@@ -90,9 +135,13 @@ export function TitleBlockDesignerModal({
   const [draft, setDraft] = useState<TitleBlockTemplate>(() =>
     activeSheet ? cloneTb(activeSheet.titleBlock) : cloneTb(BUILTIN_TITLE_BLOCK_PRESETS[0])
   );
+  const [undoStack, setUndoStack] = useState<TitleBlockTemplate[]>([]);
+  const [redoStack, setRedoStack] = useState<TitleBlockTemplate[]>([]);
   const [library, setLibrary] = useState<TitleBlockTemplate[]>([]);
-  const [selectedFieldIdx, setSelectedFieldIdx] = useState<number>(0);
+  const [selection, setSelection] = useState<StudioSelection>({ kind: "field", index: 0 });
   const [showRawTokens, setShowRawTokens] = useState(false);
+  const [snapMm, setSnapMm] = useState<number>(1);
+  const [zoomPct, setZoomPct] = useState<number>(100);
   const [notice, setNotice] = useState<string>("");
 
   // Document & sheet metadata draft
@@ -103,6 +152,10 @@ export function TitleBlockDesignerModal({
   const [sheetNumber, setSheetNumber] = useState(activeSheet?.number ?? "S-101");
   const [sheetName, setSheetName] = useState(activeSheet?.name ?? "Sheet 1");
   const [paperStandard, setPaperStandard] = useState<PaperStandard>(activeSheet?.paperStandard ?? "ISO_A1");
+  const [projectionStandard, setProjectionStandard] = useState<ProjectionAngleStandard>(
+    doc.projectionStandard ?? "third_angle"
+  );
+  const [displayUnits, setDisplayUnits] = useState<DisplayUnits>(doc.displayUnits ?? "mm");
   const [sheetW, setSheetW] = useState(activeSheet?.widthMm ?? 841);
   const [sheetH, setSheetH] = useState(activeSheet?.heightMm ?? 594);
 
@@ -111,14 +164,17 @@ export function TitleBlockDesignerModal({
   const [gridRows, setGridRows] = useState(3);
 
   const svgPreviewRef = useRef<SVGSVGElement | null>(null);
-  const dragFieldRef = useRef<{ idx: number; offsetX: number; offsetY: number } | null>(null);
+  const dragRef = useRef<DragTarget | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const imgLogoInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open || !activeSheet) return;
     setTab(initialTab);
     setDraft(cloneTb(activeSheet.titleBlock));
+    setUndoStack([]);
+    setRedoStack([]);
     setLibrary(loadCustomTitleBlockLibrary());
     setProjectName(doc.projectName);
     setAuthor(doc.author);
@@ -127,9 +183,11 @@ export function TitleBlockDesignerModal({
     setSheetNumber(activeSheet.number);
     setSheetName(activeSheet.name);
     setPaperStandard(activeSheet.paperStandard);
+    setProjectionStandard(activeSheet.titleBlock.projectionStandard ?? doc.projectionStandard ?? "third_angle");
+    setDisplayUnits(activeSheet.titleBlock.displayUnits ?? doc.displayUnits ?? "mm");
     setSheetW(activeSheet.widthMm);
     setSheetH(activeSheet.heightMm);
-    setSelectedFieldIdx(0);
+    setSelection(activeSheet.titleBlock.fields.length > 0 ? { kind: "field", index: 0 } : null);
     setNotice("");
   }, [open, initialTab, activeSheet, doc]);
 
@@ -137,7 +195,42 @@ export function TitleBlockDesignerModal({
 
   const tbW = draft.widthMm ?? 180;
   const tbH = draft.heightMm ?? 52;
-  const selectedField: TitleBlockField | undefined = draft.fields[selectedFieldIdx];
+  const selectedFieldIdx = selection?.kind === "field" ? selection.index : -1;
+  const selectedLineIdx = selection?.kind === "line" ? selection.index : -1;
+  const selectedRectIdx = selection?.kind === "rect" ? selection.index : -1;
+  const selectedField: TitleBlockField | undefined =
+    selectedFieldIdx >= 0 ? draft.fields[selectedFieldIdx] : undefined;
+  const selectedLine: TitleBlockLine | undefined =
+    selectedLineIdx >= 0 ? draft.lines?.[selectedLineIdx] : undefined;
+  const selectedRect: TitleBlockRect | undefined =
+    selectedRectIdx >= 0 ? draft.rects?.[selectedRectIdx] : undefined;
+
+  const commitDraft = (updater: (prev: TitleBlockTemplate) => TitleBlockTemplate, recordUndo = true) => {
+    setDraft((prev) => {
+      const next = updater(prev);
+      if (recordUndo) {
+        setUndoStack((u) => [...u.slice(-29), cloneTb(prev)]);
+        setRedoStack([]);
+      }
+      return next;
+    });
+  };
+
+  const handleUndo = () => {
+    if (undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    setUndoStack((u) => u.slice(0, -1));
+    setRedoStack((r) => [...r.slice(-29), cloneTb(draft)]);
+    setDraft(cloneTb(prev));
+  };
+
+  const handleRedo = () => {
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setRedoStack((r) => r.slice(0, -1));
+    setUndoStack((u) => [...u.slice(-29), cloneTb(draft)]);
+    setDraft(cloneTb(next));
+  };
 
   const tokenCtx = {
     projectName,
@@ -163,10 +256,12 @@ export function TitleBlockDesignerModal({
     } else {
       imported = parseTitleBlockTemplate(text);
     }
-    setDraft(cloneTb(imported));
-    setSelectedFieldIdx(0);
+    commitDraft(() => cloneTb(imported));
+    setSelection(imported.fields.length > 0 ? { kind: "field", index: 0 } : null);
     setTab("design");
-    setNotice(`Imported "${imported.name}" (${imported.lines?.length ?? 0} lines, ${imported.fields.length} fields)`);
+    setNotice(
+      `Imported "${imported.name}" (${imported.lines?.length ?? 0} lines, ${imported.fields.length} fields)`
+    );
   };
 
   const handleImportTemplate = async () => {
@@ -184,7 +279,7 @@ export function TitleBlockDesignerModal({
     }
   };
 
-  const handleImportLogo = async () => {
+  const handleImportSvgLogo = async () => {
     try {
       if (isTauriRuntime()) {
         const path = await openSvgLogoDialog();
@@ -195,12 +290,18 @@ export function TitleBlockDesignerModal({
           setNotice("No <path>, <polyline>, or <polygon> elements found in SVG logo.");
           return;
         }
-        setDraft((prev) => ({
+        commitDraft((prev) => ({
           ...prev,
           vectorLogoPaths: paths,
           logoViewBox: viewBox,
-          logoBox: prev.logoBox ?? { xMm: 2, yMm: Math.max(2, tbH - 18), widthMm: 36, heightMm: 15 },
+          logoBox: prev.logoBox ?? {
+            xMm: 3,
+            yMm: Math.max(2, tbH - 18),
+            widthMm: 36,
+            heightMm: 15,
+          },
         }));
+        setSelection({ kind: "vectorLogo" });
         setNotice(`Embedded SVG logo (${paths.length} vector paths)`);
       } else {
         logoInputRef.current?.click();
@@ -210,8 +311,44 @@ export function TitleBlockDesignerModal({
     }
   };
 
+  const handleImportImageLogoFile = (file: File) => {
+    if (file.size > 4 * 1024 * 1024) {
+      setNotice("Image logo is larger than 4 MB — please resize or compress it first.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!dataUrl) {
+        setNotice("Could not read image logo file.");
+        return;
+      }
+      commitDraft((prev) => ({
+        ...prev,
+        logoImage: {
+          dataUrl,
+          xMm: prev.logoImage?.xMm ?? 3,
+          yMm: prev.logoImage?.yMm ?? Math.max(2, tbH - 20),
+          widthMm: prev.logoImage?.widthMm ?? 36,
+          heightMm: prev.logoImage?.heightMm ?? 16,
+          opacity: prev.logoImage?.opacity ?? 1,
+          preserveAspect: prev.logoImage?.preserveAspect ?? true,
+        },
+      }));
+      setSelection({ kind: "imageLogo" });
+      setNotice(`Embedded image logo "${file.name}" — drag it directly on the canvas to position.`);
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleExportTemplate = async () => {
-    const json = serializeTitleBlockTemplate(draft);
+    const payload: TitleBlockTemplate = {
+      ...draft,
+      paperStandard,
+      projectionStandard,
+      displayUnits,
+    };
+    const json = serializeTitleBlockTemplate(payload);
     const defaultName = `${draft.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "title-block"}.edtb.json`;
     try {
       if (isTauriRuntime()) {
@@ -237,17 +374,26 @@ export function TitleBlockDesignerModal({
   const handleSaveToLibrary = () => {
     const saved = saveCustomTitleBlockToLibrary({
       ...draft,
-      id: draft.id.startsWith("iso-") || draft.id.startsWith("ansi-") || draft.id.startsWith("arch-") || draft.id.startsWith("minimal-")
-        ? `custom-${Date.now().toString(36)}`
-        : draft.id,
+      paperStandard,
+      projectionStandard,
+      displayUnits,
+      id:
+        draft.id.startsWith("iso-") ||
+        draft.id.startsWith("ansi-") ||
+        draft.id.startsWith("arch-") ||
+        draft.id.startsWith("minimal-")
+          ? `custom-${Date.now().toString(36)}`
+          : draft.id,
       sourceFormat: draft.sourceFormat === "builtin" ? "custom" : draft.sourceFormat,
     });
     setLibrary(saved);
-    setNotice(`Saved "${draft.name}" to your Title Block Library`);
+    setNotice(`Saved "${draft.name}" (${paperStandard}) to your Template Library`);
   };
 
   const handleApply = (applyToAll: boolean) => {
     updateDocumentMetadata({ projectName, author, revision, documentDateIso: dateIso });
+    setProjectionStandardDoc(projectionStandard);
+    setDisplayUnitsDoc(displayUnits);
     updateSheet(activeSheet.id, {
       number: sheetNumber,
       name: sheetName,
@@ -255,44 +401,197 @@ export function TitleBlockDesignerModal({
       widthMm: Math.max(50, Number(sheetW) || 841),
       heightMm: Math.max(50, Number(sheetH) || 594),
     });
-    applyTitleBlockTemplate(activeSheet.id, draft, applyToAll);
-    setStatus(applyToAll ? `Applied "${draft.name}" to all sheets` : `Applied "${draft.name}" to ${sheetNumber}`);
+    applyTitleBlockTemplate(
+      activeSheet.id,
+      { ...draft, paperStandard, projectionStandard, displayUnits },
+      applyToAll
+    );
+    setStatus(
+      applyToAll
+        ? `Applied "${draft.name}" to all sheets`
+        : `Applied "${draft.name}" to ${sheetNumber}`
+    );
     onClose();
   };
 
   const updateSelectedField = (patch: Partial<TitleBlockField>) => {
-    setDraft((prev) => ({
+    if (selectedFieldIdx < 0) return;
+    commitDraft((prev) => ({
       ...prev,
       fields: prev.fields.map((f, i) => (i === selectedFieldIdx ? { ...f, ...patch } : f)),
-    }));
+    }), false);
   };
 
-  const handlePreviewPointerDown = (idx: number, e: React.PointerEvent<SVGElement>) => {
+  const updateSelectedLine = (patch: Partial<TitleBlockLine>) => {
+    if (selectedLineIdx < 0) return;
+    commitDraft((prev) => ({
+      ...prev,
+      lines: (prev.lines ?? []).map((l, i) => (i === selectedLineIdx ? { ...l, ...patch } : l)),
+    }), false);
+  };
+
+  const updateSelectedRect = (patch: Partial<TitleBlockRect>) => {
+    if (selectedRectIdx < 0) return;
+    commitDraft((prev) => ({
+      ...prev,
+      rects: (prev.rects ?? []).map((r, i) => (i === selectedRectIdx ? { ...r, ...patch } : r)),
+    }), false);
+  };
+
+  const getPointerMm = (e: React.PointerEvent<SVGElement>): { x: number; y: number } | null => {
     const svg = svgPreviewRef.current;
-    if (!svg) return;
-    e.stopPropagation();
+    if (!svg) return null;
     const rect = svg.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
     const mmX = ((e.clientX - rect.left) / rect.width) * (tbW + 1.6) - 0.8;
     const mmY = tbH + 0.8 - ((e.clientY - rect.top) / rect.height) * (tbH + 1.6);
-    const f = draft.fields[idx];
-    setSelectedFieldIdx(idx);
-    dragFieldRef.current = { idx, offsetX: mmX - f.xMm, offsetY: mmY - f.yMm };
+    return { x: mmX, y: mmY };
+  };
+
+  const beginDrag = (target: DragTarget, e: React.PointerEvent<SVGElement>) => {
+    e.stopPropagation();
+    setUndoStack((u) => [...u.slice(-29), cloneTb(draft)]);
+    setRedoStack([]);
+    dragRef.current = target;
     (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
   };
 
   const handlePreviewPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-    if (!dragFieldRef.current || !svgPreviewRef.current) return;
-    const rect = svgPreviewRef.current.getBoundingClientRect();
-    const mmX = ((e.clientX - rect.left) / rect.width) * (tbW + 1.6) - 0.8;
-    const mmY = tbH + 0.8 - ((e.clientY - rect.top) / rect.height) * (tbH + 1.6);
-    const { idx, offsetX, offsetY } = dragFieldRef.current;
-    const nx = Number(Math.max(1, Math.min(tbW - 2, mmX - offsetX)).toFixed(1));
-    const ny = Number(Math.max(1, Math.min(tbH - 2, mmY - offsetY)).toFixed(1));
-    setDraft((prev) => ({
-      ...prev,
-      fields: prev.fields.map((f, i) => (i === idx ? { ...f, xMm: nx, yMm: ny } : f)),
-    }));
+    const drag = dragRef.current;
+    if (!drag) return;
+    const pt = getPointerMm(e);
+    if (!pt) return;
+
+    if (drag.kind === "field") {
+      const nx = snapValue(Math.max(1, Math.min(tbW - 2, pt.x - drag.offsetX)), snapMm);
+      const ny = snapValue(Math.max(1, Math.min(tbH - 2, pt.y - drag.offsetY)), snapMm);
+      setDraft((prev) => ({
+        ...prev,
+        fields: prev.fields.map((f, i) => (i === drag.index ? { ...f, xMm: nx, yMm: ny } : f)),
+      }));
+    } else if (drag.kind === "imageLogo") {
+      setDraft((prev) => {
+        if (!prev.logoImage) return prev;
+        const nx = snapValue(
+          Math.max(0, Math.min(tbW - prev.logoImage.widthMm, pt.x - drag.offsetX)),
+          snapMm
+        );
+        const ny = snapValue(
+          Math.max(0, Math.min(tbH - prev.logoImage.heightMm, pt.y - drag.offsetY)),
+          snapMm
+        );
+        return { ...prev, logoImage: { ...prev.logoImage, xMm: nx, yMm: ny } };
+      });
+    } else if (drag.kind === "vectorLogo") {
+      setDraft((prev) => {
+        if (!prev.logoBox) return prev;
+        const nx = snapValue(
+          Math.max(0, Math.min(tbW - prev.logoBox.widthMm, pt.x - drag.offsetX)),
+          snapMm
+        );
+        const ny = snapValue(
+          Math.max(0, Math.min(tbH - prev.logoBox.heightMm, pt.y - drag.offsetY)),
+          snapMm
+        );
+        return { ...prev, logoBox: { ...prev.logoBox, xMm: nx, yMm: ny } };
+      });
+    } else if (drag.kind === "rect") {
+      setDraft((prev) => ({
+        ...prev,
+        rects: (prev.rects ?? []).map((r, i) => {
+          if (i !== drag.index) return r;
+          const nx = snapValue(Math.max(0, Math.min(tbW - r.widthMm, pt.x - drag.offsetX)), snapMm);
+          const ny = snapValue(Math.max(0, Math.min(tbH - r.heightMm, pt.y - drag.offsetY)), snapMm);
+          return { ...r, xMm: nx, yMm: ny };
+        }),
+      }));
+    }
   };
+
+  const addRevStrip = () => {
+    const stripY = tbH - 8;
+    commitDraft((p) => ({
+      ...p,
+      lines: [
+        ...(p.lines ?? []),
+        { x0Mm: 0, y0Mm: stripY, x1Mm: tbW, y1Mm: stripY, lineweightMm: 0.35 },
+      ],
+      fields: [
+        ...p.fields,
+        {
+          key: `rev_strip_${p.fields.length + 1}`,
+          label: "REV",
+          templateText: "{{revision}}",
+          xMm: 4,
+          yMm: stripY + 2,
+          fontSizeMm: 2.6,
+          bold: true,
+        },
+        {
+          key: `rev_date_${p.fields.length + 2}`,
+          label: "DATE",
+          templateText: "{{date}}",
+          xMm: 24,
+          yMm: stripY + 2,
+          fontSizeMm: 2.4,
+        },
+        {
+          key: `rev_by_${p.fields.length + 3}`,
+          label: "AUTHOR",
+          templateText: "{{author}}",
+          xMm: 56,
+          yMm: stripY + 2,
+          fontSizeMm: 2.4,
+        },
+      ],
+    }));
+    setNotice("Added revision strip at top edge of title block.");
+  };
+
+  const addProjectionBox = () => {
+    const boxW = 28;
+    const boxH = 14;
+    const x0 = Math.max(2, tbW - boxW - 2);
+    const y0 = 2;
+    commitDraft((p) => ({
+      ...p,
+      rects: [
+        ...(p.rects ?? []),
+        { xMm: x0, yMm: y0, widthMm: boxW, heightMm: boxH, lineweightMm: 0.25 },
+      ],
+      fields: [
+        ...p.fields,
+        {
+          key: `proj_std_${p.fields.length + 1}`,
+          label: "PROJECTION",
+          templateText: projectionStandard === "first_angle" ? "1ST ANGLE" : "3RD ANGLE",
+          xMm: x0 + boxW / 2,
+          yMm: y0 + 5,
+          fontSizeMm: 2.4,
+          align: "center",
+          bold: true,
+        },
+      ],
+    }));
+    setNotice("Added projection standard box.");
+  };
+
+  // Grid lines for snap overlay
+  const gridStep = snapMm >= 1 ? Math.max(2, snapMm) : 0;
+  const gridXs: number[] = [];
+  const gridYs: number[] = [];
+  if (gridStep > 0) {
+    for (let x = gridStep; x < tbW; x += gridStep) gridXs.push(x);
+    for (let y = gridStep; y < tbH; y += gridStep) gridYs.push(y);
+  }
+
+  // Mini full-sheet preview geometry
+  const mL = draft.marginLeftMm ?? 15;
+  const mR = draft.marginRightMm ?? 10;
+  const mT = draft.marginTopMm ?? 10;
+  const mB = draft.marginBottomMm ?? 10;
+  const previewW = Math.max(50, sheetW);
+  const previewH = Math.max(50, sheetH);
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -300,26 +599,26 @@ export function TitleBlockDesignerModal({
         className="modal-card modal-xl"
         role="dialog"
         aria-modal="true"
-        aria-label="Title Block Designer & Importer"
+        aria-label="Custom Template & Title Block Studio"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <span>Title Block Designer & Importer</span>
+          <span>Custom Template &amp; Title Block Studio</span>
           <div className="modal-tabs">
             <button className={tab === "design" ? "active" : ""} onClick={() => setTab("design")}>
               Visual Designer
             </button>
             <button className={tab === "import" ? "active" : ""} onClick={() => setTab("import")}>
-              Presets & Import
+              Presets &amp; Import
             </button>
             <button className={tab === "page" ? "active" : ""} onClick={() => setTab("page")}>
-              Page Outline & Margins
+              Page Outline &amp; Margins
             </button>
           </div>
           <button className="btn-icon" onClick={onClose}>×</button>
         </div>
 
-        {/* Hidden browser file inputs for non-Tauri preview */}
+        {/* Hidden browser file inputs */}
         <input
           ref={fileInputRef}
           type="file"
@@ -346,14 +645,32 @@ export function TitleBlockDesignerModal({
                 setNotice("No vector paths found in SVG logo.");
                 return;
               }
-              setDraft((prev) => ({
+              commitDraft((prev) => ({
                 ...prev,
                 vectorLogoPaths: paths,
                 logoViewBox: viewBox,
-                logoBox: prev.logoBox ?? { xMm: 2, yMm: Math.max(2, tbH - 18), widthMm: 36, heightMm: 15 },
+                logoBox: prev.logoBox ?? {
+                  xMm: 3,
+                  yMm: Math.max(2, tbH - 18),
+                  widthMm: 36,
+                  heightMm: 15,
+                },
               }));
-              setNotice(`Embedded logo (${paths.length} paths)`);
+              setSelection({ kind: "vectorLogo" });
+              setNotice(`Embedded SVG logo (${paths.length} paths)`);
             });
+            e.target.value = "";
+          }}
+        />
+        <input
+          ref={imgLogoInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            handleImportImageLogoFile(file);
             e.target.value = "";
           }}
         />
@@ -371,13 +688,31 @@ export function TitleBlockDesignerModal({
               <div className="tb-tool-group">
                 <button
                   className="btn-mini"
-                  onClick={() =>
-                    setDraft((p) => ({
+                  disabled={undoStack.length === 0}
+                  onClick={handleUndo}
+                  title="Undo last edit"
+                >
+                  Undo
+                </button>
+                <button
+                  className="btn-mini"
+                  disabled={redoStack.length === 0}
+                  onClick={handleRedo}
+                  title="Redo edit"
+                >
+                  Redo
+                </button>
+                <span className="toolbar-sep" />
+                <button
+                  className="btn-mini"
+                  onClick={() => {
+                    const idx = draft.fields.length;
+                    commitDraft((p) => ({
                       ...p,
                       fields: [
                         ...p.fields,
                         {
-                          key: `custom_${p.fields.length + 1}`,
+                          key: `custom_${idx + 1}`,
                           label: "FIELD",
                           templateText: "{{project.name}}",
                           xMm: 6,
@@ -385,156 +720,434 @@ export function TitleBlockDesignerModal({
                           fontSizeMm: 3.0,
                         },
                       ],
-                    }))
-                  }
+                    }));
+                    setSelection({ kind: "field", index: idx });
+                  }}
                 >
                   + Field
                 </button>
                 <button
                   className="btn-mini"
-                  onClick={() =>
-                    setDraft((p) => ({
+                  onClick={() => {
+                    const idx = draft.lines?.length ?? 0;
+                    commitDraft((p) => ({
                       ...p,
-                      lines: [...(p.lines ?? []), { x0Mm: 0, y0Mm: tbH * 0.5, x1Mm: tbW, y1Mm: tbH * 0.5, lineweightMm: 0.25 }],
-                    }))
-                  }
+                      lines: [
+                        ...(p.lines ?? []),
+                        { x0Mm: 0, y0Mm: tbH * 0.5, x1Mm: tbW, y1Mm: tbH * 0.5, lineweightMm: 0.25 },
+                      ],
+                    }));
+                    setSelection({ kind: "line", index: idx });
+                  }}
                 >
                   + H-Line
                 </button>
                 <button
                   className="btn-mini"
-                  onClick={() =>
-                    setDraft((p) => ({
+                  onClick={() => {
+                    const idx = draft.lines?.length ?? 0;
+                    commitDraft((p) => ({
                       ...p,
-                      lines: [...(p.lines ?? []), { x0Mm: tbW * 0.5, y0Mm: 0, x1Mm: tbW * 0.5, y1Mm: tbH, lineweightMm: 0.25 }],
-                    }))
-                  }
+                      lines: [
+                        ...(p.lines ?? []),
+                        { x0Mm: tbW * 0.5, y0Mm: 0, x1Mm: tbW * 0.5, y1Mm: tbH, lineweightMm: 0.25 },
+                      ],
+                    }));
+                    setSelection({ kind: "line", index: idx });
+                  }}
                 >
                   + V-Line
                 </button>
                 <button
                   className="btn-mini"
-                  onClick={() =>
-                    setDraft((p) => ({
+                  onClick={() => {
+                    const idx = draft.rects?.length ?? 0;
+                    commitDraft((p) => ({
                       ...p,
-                      rects: [...(p.rects ?? []), { xMm: 2, yMm: 2, widthMm: tbW - 4, heightMm: tbH - 4, lineweightMm: 0.35 }],
-                    }))
-                  }
+                      rects: [
+                        ...(p.rects ?? []),
+                        { xMm: 4, yMm: 4, widthMm: Math.min(40, tbW - 8), heightMm: Math.min(18, tbH - 8), lineweightMm: 0.35 },
+                      ],
+                    }));
+                    setSelection({ kind: "rect", index: idx });
+                  }}
                 >
                   + Box
                 </button>
-                <button className="btn-mini" onClick={() => void handleImportLogo()}>
+                <button className="btn-mini" onClick={addRevStrip} title="Insert revision strip">
+                  + Rev Strip
+                </button>
+                <button className="btn-mini" onClick={addProjectionBox} title="Insert projection box">
+                  + Proj. Box
+                </button>
+                <button
+                  className="btn-mini"
+                  onClick={() => imgLogoInputRef.current?.click()}
+                  title="Import PNG / JPG / WEBP / SVG image logo"
+                >
+                  + Image Logo
+                </button>
+                <button className="btn-mini" onClick={() => void handleImportSvgLogo()}>
                   + SVG Logo
                 </button>
+                <span className="toolbar-sep" />
+                <label className="mini-lbl">
+                  Snap
+                  <select
+                    className="cad-select-mini"
+                    value={snapMm}
+                    onChange={(e) => setSnapMm(Number(e.target.value))}
+                  >
+                    <option value={0}>Off</option>
+                    <option value={1}>1 mm</option>
+                    <option value={2}>2 mm</option>
+                    <option value={5}>5 mm</option>
+                  </select>
+                </label>
+                <label className="mini-lbl">
+                  Zoom
+                  <select
+                    className="cad-select-mini"
+                    value={zoomPct}
+                    onChange={(e) => setZoomPct(Number(e.target.value))}
+                  >
+                    <option value={100}>Fit</option>
+                    <option value={120}>120%</option>
+                    <option value={160}>160%</option>
+                  </select>
+                </label>
                 <label className="checkbox-row compact">
-                  <input type="checkbox" checked={showRawTokens} onChange={(e) => setShowRawTokens(e.target.checked)} />
-                  Raw Tokens
+                  <input
+                    type="checkbox"
+                    checked={showRawTokens}
+                    onChange={(e) => setShowRawTokens(e.target.checked)}
+                  />
+                  Tokens
                 </label>
               </div>
             </div>
 
-            <svg
-              ref={svgPreviewRef}
-              className="tb-preview-svg"
-              viewBox={`-0.8 -0.8 ${tbW + 1.6} ${tbH + 1.6}`}
-              onPointerMove={handlePreviewPointerMove}
-              onPointerUp={() => { dragFieldRef.current = null; }}
-              onPointerLeave={() => { dragFieldRef.current = null; }}
-            >
-              <rect x={0} y={0} width={tbW} height={tbH} fill="#ffffff" stroke="#0f172a" strokeWidth={0.7} />
-              {(draft.rects ?? []).map((r, i) => (
-                <rect
-                  key={`pr-${i}`}
-                  x={r.xMm}
-                  y={tbH - r.yMm - r.heightMm}
-                  width={r.widthMm}
-                  height={r.heightMm}
-                  fill={r.fillRgba ? "#f8fafc" : "none"}
-                  stroke="#0f172a"
-                  strokeWidth={Math.max(0.25, r.lineweightMm ?? 0.35)}
-                />
-              ))}
-              {(draft.lines ?? []).map((l, i) => (
-                <line
-                  key={`pl-${i}`}
-                  x1={l.x0Mm}
-                  y1={tbH - l.y0Mm}
-                  x2={l.x1Mm}
-                  y2={tbH - l.y1Mm}
-                  stroke="#0f172a"
-                  strokeWidth={Math.max(0.2, l.lineweightMm ?? 0.25)}
-                />
-              ))}
-              {draft.vectorLogoPaths.length > 0 && draft.logoBox && (
+            <div className="tb-studio-canvas-row">
+              <div className="tb-canvas-scroll">
                 <svg
-                  x={draft.logoBox.xMm}
-                  y={tbH - draft.logoBox.yMm - draft.logoBox.heightMm}
-                  width={draft.logoBox.widthMm}
-                  height={draft.logoBox.heightMm}
-                  viewBox={(draft.logoViewBox ?? [0, 0, 100, 100]).join(" ")}
+                  ref={svgPreviewRef}
+                  className="tb-preview-svg"
+                  style={{ width: `${zoomPct}%`, maxWidth: zoomPct === 100 ? "100%" : "none" }}
+                  viewBox={`-0.8 -0.8 ${tbW + 1.6} ${tbH + 1.6}`}
+                  onPointerMove={handlePreviewPointerMove}
+                  onPointerUp={() => { dragRef.current = null; }}
+                  onPointerLeave={() => { dragRef.current = null; }}
+                >
+                  <rect x={0} y={0} width={tbW} height={tbH} fill="#ffffff" stroke="#0f172a" strokeWidth={0.7} />
+
+                  {/* Optional snap grid overlay */}
+                  {gridStep > 0 && (
+                    <g stroke="#e2e8f0" strokeWidth={0.12} pointerEvents="none">
+                      {gridXs.map((x) => (
+                        <line key={`gx-${x}`} x1={x} y1={0} x2={x} y2={tbH} />
+                      ))}
+                      {gridYs.map((y) => (
+                        <line key={`gy-${y}`} x1={0} y1={y} x2={tbW} y2={y} />
+                      ))}
+                    </g>
+                  )}
+
+                  {/* Rectangles */}
+                  {(draft.rects ?? []).map((r, i) => {
+                    const isSel = selection?.kind === "rect" && selection.index === i;
+                    return (
+                      <rect
+                        key={`pr-${i}`}
+                        x={r.xMm}
+                        y={tbH - r.yMm - r.heightMm}
+                        width={r.widthMm}
+                        height={r.heightMm}
+                        fill={r.fillRgba !== undefined ? rgbaToHex(r.fillRgba, "#f8fafc") : "transparent"}
+                        stroke={isSel ? "#0284c7" : rgbaToHex(r.strokeRgba, "#0f172a")}
+                        strokeWidth={Math.max(0.25, (r.lineweightMm ?? 0.35) + (isSel ? 0.25 : 0))}
+                        style={{ cursor: "move" }}
+                        onPointerDown={(e) => {
+                          setSelection({ kind: "rect", index: i });
+                          const pt = getPointerMm(e);
+                          if (!pt) return;
+                          beginDrag({ kind: "rect", index: i, offsetX: pt.x - r.xMm, offsetY: pt.y - r.yMm }, e);
+                        }}
+                      />
+                    );
+                  })}
+
+                  {/* Lines */}
+                  {(draft.lines ?? []).map((l, i) => {
+                    const isSel = selection?.kind === "line" && selection.index === i;
+                    return (
+                      <g
+                        key={`pl-${i}`}
+                        style={{ cursor: "pointer" }}
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          setSelection({ kind: "line", index: i });
+                        }}
+                      >
+                        <line
+                          x1={l.x0Mm}
+                          y1={tbH - l.y0Mm}
+                          x2={l.x1Mm}
+                          y2={tbH - l.y1Mm}
+                          stroke="transparent"
+                          strokeWidth={2.0}
+                        />
+                        <line
+                          x1={l.x0Mm}
+                          y1={tbH - l.y0Mm}
+                          x2={l.x1Mm}
+                          y2={tbH - l.y1Mm}
+                          stroke={isSel ? "#0284c7" : rgbaToHex(l.rgba, "#0f172a")}
+                          strokeWidth={Math.max(0.2, (l.lineweightMm ?? 0.25) + (isSel ? 0.3 : 0))}
+                          strokeDasharray={l.dashed ? "2 1.2" : undefined}
+                        />
+                      </g>
+                    );
+                  })}
+
+                  {/* Raster Image Logo */}
+                  {draft.logoImage?.dataUrl && (
+                    <g
+                      style={{ cursor: "move" }}
+                      onPointerDown={(e) => {
+                        setSelection({ kind: "imageLogo" });
+                        const pt = getPointerMm(e);
+                        if (!pt || !draft.logoImage) return;
+                        beginDrag(
+                          {
+                            kind: "imageLogo",
+                            offsetX: pt.x - draft.logoImage.xMm,
+                            offsetY: pt.y - draft.logoImage.yMm,
+                          },
+                          e
+                        );
+                      }}
+                    >
+                      <image
+                        href={draft.logoImage.dataUrl}
+                        x={draft.logoImage.xMm}
+                        y={tbH - draft.logoImage.yMm - draft.logoImage.heightMm}
+                        width={draft.logoImage.widthMm}
+                        height={draft.logoImage.heightMm}
+                        opacity={draft.logoImage.opacity ?? 1}
+                        preserveAspectRatio={
+                          draft.logoImage.preserveAspect === false ? "none" : "xMidYMid meet"
+                        }
+                      />
+                      {selection?.kind === "imageLogo" && (
+                        <rect
+                          x={draft.logoImage.xMm}
+                          y={tbH - draft.logoImage.yMm - draft.logoImage.heightMm}
+                          width={draft.logoImage.widthMm}
+                          height={draft.logoImage.heightMm}
+                          fill="none"
+                          stroke="#0284c7"
+                          strokeWidth={0.4}
+                          strokeDasharray="1.5 1"
+                        />
+                      )}
+                    </g>
+                  )}
+
+                  {/* Vector SVG Logo */}
+                  {draft.vectorLogoPaths.length > 0 && draft.logoBox && (
+                    <g
+                      style={{ cursor: "move" }}
+                      onPointerDown={(e) => {
+                        setSelection({ kind: "vectorLogo" });
+                        const pt = getPointerMm(e);
+                        if (!pt || !draft.logoBox) return;
+                        beginDrag(
+                          {
+                            kind: "vectorLogo",
+                            offsetX: pt.x - draft.logoBox.xMm,
+                            offsetY: pt.y - draft.logoBox.yMm,
+                          },
+                          e
+                        );
+                      }}
+                    >
+                      <svg
+                        x={draft.logoBox.xMm}
+                        y={tbH - draft.logoBox.yMm - draft.logoBox.heightMm}
+                        width={draft.logoBox.widthMm}
+                        height={draft.logoBox.heightMm}
+                        viewBox={(draft.logoViewBox ?? [0, 0, 100, 100]).join(" ")}
+                        preserveAspectRatio="xMidYMid meet"
+                      >
+                        {draft.vectorLogoPaths.map((d, i) => (
+                          <path key={i} d={d} fill="#0f172a" />
+                        ))}
+                      </svg>
+                      {selection?.kind === "vectorLogo" && (
+                        <rect
+                          x={draft.logoBox.xMm}
+                          y={tbH - draft.logoBox.yMm - draft.logoBox.heightMm}
+                          width={draft.logoBox.widthMm}
+                          height={draft.logoBox.heightMm}
+                          fill="none"
+                          stroke="#0284c7"
+                          strokeWidth={0.4}
+                          strokeDasharray="1.5 1"
+                        />
+                      )}
+                    </g>
+                  )}
+
+                  {/* Text Fields */}
+                  {draft.fields.map((f, idx) => {
+                    const isSel = selection?.kind === "field" && selection.index === idx;
+                    const display = showRawTokens
+                      ? f.templateText
+                      : resolveTitleBlockTokens(f.templateText, tokenCtx);
+                    const anchor =
+                      f.align === "center" ? "middle" : f.align === "right" ? "end" : "start";
+                    return (
+                      <g
+                        key={`${f.key}-${idx}`}
+                        style={{ cursor: "move" }}
+                        onPointerDown={(e) => {
+                          setSelection({ kind: "field", index: idx });
+                          const pt = getPointerMm(e);
+                          if (!pt) return;
+                          beginDrag(
+                            { kind: "field", index: idx, offsetX: pt.x - f.xMm, offsetY: pt.y - f.yMm },
+                            e
+                          );
+                        }}
+                      >
+                        {f.label && (
+                          <text
+                            x={f.xMm}
+                            y={tbH - f.yMm - f.fontSizeMm - 0.8}
+                            fill="#64748b"
+                            fontSize={1.5}
+                            textAnchor={anchor}
+                            fontWeight={600}
+                          >
+                            {f.label}
+                          </text>
+                        )}
+                        <text
+                          x={f.xMm}
+                          y={tbH - f.yMm}
+                          fill={isSel ? "#0284c7" : "#0f172a"}
+                          fontSize={Math.max(1.8, f.fontSizeMm)}
+                          fontFamily={f.fontFamily || draft.defaultFontFamily || undefined}
+                          textAnchor={anchor}
+                          fontWeight={f.bold ? 700 : 400}
+                          fontStyle={f.italic ? "italic" : "normal"}
+                        >
+                          {display || f.label || f.key}
+                        </text>
+                        {isSel && <circle cx={f.xMm} cy={tbH - f.yMm} r={1.1} fill="#0284c7" />}
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+
+              {/* Mini Full-Sheet Preview */}
+              <div className="tb-mini-sheet-wrap">
+                <div className="tb-mini-sheet-lbl">Sheet Preview ({paperStandard})</div>
+                <svg
+                  className="tb-mini-sheet-svg"
+                  viewBox={`0 0 ${previewW} ${previewH}`}
                   preserveAspectRatio="xMidYMid meet"
                 >
-                  {draft.vectorLogoPaths.map((d, i) => (
-                    <path key={i} d={d} fill="#0f172a" />
-                  ))}
+                  <rect x={0} y={0} width={previewW} height={previewH} fill="#fff" stroke="#64748b" strokeWidth={previewW * 0.005} />
+                  <rect
+                    x={mL}
+                    y={mT}
+                    width={Math.max(10, previewW - mL - mR)}
+                    height={Math.max(10, previewH - mT - mB)}
+                    fill="#f8fafc"
+                    stroke="#0f172a"
+                    strokeWidth={previewW * 0.005}
+                  />
+                  <rect
+                    x={previewW - mR - Math.min(tbW, previewW - mL - mR)}
+                    y={previewH - mB - Math.min(tbH, previewH - mT - mB)}
+                    width={Math.min(tbW, previewW - mL - mR)}
+                    height={Math.min(tbH, previewH - mT - mB)}
+                    fill="#bae6fd"
+                    stroke="#0284c7"
+                    strokeWidth={previewW * 0.004}
+                  />
                 </svg>
-              )}
-              {draft.fields.map((f, idx) => {
-                const isSel = idx === selectedFieldIdx;
-                const display = showRawTokens ? f.templateText : resolveTitleBlockTokens(f.templateText, tokenCtx);
-                const anchor = f.align === "center" ? "middle" : f.align === "right" ? "end" : "start";
-                return (
-                  <g
-                    key={`${f.key}-${idx}`}
-                    style={{ cursor: "move" }}
-                    onPointerDown={(e) => handlePreviewPointerDown(idx, e)}
-                  >
-                    {f.label && (
-                      <text
-                        x={f.xMm}
-                        y={tbH - f.yMm - f.fontSizeMm - 0.8}
-                        fill="#64748b"
-                        fontSize={1.5}
-                        textAnchor={anchor}
-                        fontWeight={600}
-                      >
-                        {f.label}
-                      </text>
-                    )}
-                    <text
-                      x={f.xMm}
-                      y={tbH - f.yMm}
-                      fill={isSel ? "#0284c7" : "#0f172a"}
-                      fontSize={Math.max(1.8, f.fontSizeMm)}
-                      textAnchor={anchor}
-                      fontWeight={f.bold ? 700 : 400}
-                    >
-                      {display || f.label || f.key}
-                    </text>
-                    {isSel && (
-                      <circle cx={f.xMm} cy={tbH - f.yMm} r={1.1} fill="#0284c7" />
-                    )}
-                  </g>
-                );
-              })}
-            </svg>
-            <div className="tb-hint">Tip: Drag any text field directly on the canvas to reposition it.</div>
+                <div className="tb-mini-sheet-meta">
+                  <span>{Math.round(previewW)} × {Math.round(previewH)} mm</span>
+                  <span>{projectionStandard === "first_angle" ? "1st Angle" : "3rd Angle"}</span>
+                </div>
+              </div>
+            </div>
+            <div className="tb-hint">
+              Tip: Click any field, line, box, or logo to inspect &amp; style it. Drag fields, boxes, and logos directly on the canvas (snaps to {snapMm > 0 ? `${snapMm} mm grid` : "free placement"}).
+            </div>
           </div>
 
           {/* Tab Panels */}
           {tab === "design" && (
             <div className="tb-split">
               <div className="tb-col">
-                <div className="tb-subhdr">Fields ({draft.fields.length})</div>
+                <div className="tb-subhdr">
+                  Elements ({draft.fields.length}F · {draft.lines?.length ?? 0}L · {draft.rects?.length ?? 0}B)
+                </div>
                 <div className="tb-field-list">
+                  {draft.logoImage?.dataUrl && (
+                    <button
+                      className={`tb-field-pill ${selection?.kind === "imageLogo" ? "active" : ""}`}
+                      onClick={() => setSelection({ kind: "imageLogo" })}
+                    >
+                      <span>Image Logo</span>
+                      <span className="tb-field-xy">
+                        ({draft.logoImage.xMm.toFixed(0)}, {draft.logoImage.yMm.toFixed(0)})
+                      </span>
+                    </button>
+                  )}
+                  {draft.vectorLogoPaths.length > 0 && draft.logoBox && (
+                    <button
+                      className={`tb-field-pill ${selection?.kind === "vectorLogo" ? "active" : ""}`}
+                      onClick={() => setSelection({ kind: "vectorLogo" })}
+                    >
+                      <span>SVG Logo</span>
+                      <span className="tb-field-xy">
+                        ({draft.logoBox.xMm.toFixed(0)}, {draft.logoBox.yMm.toFixed(0)})
+                      </span>
+                    </button>
+                  )}
                   {draft.fields.map((f, idx) => (
                     <button
                       key={`${f.key}-${idx}`}
-                      className={`tb-field-pill ${idx === selectedFieldIdx ? "active" : ""}`}
-                      onClick={() => setSelectedFieldIdx(idx)}
+                      className={`tb-field-pill ${selection?.kind === "field" && selection.index === idx ? "active" : ""}`}
+                      onClick={() => setSelection({ kind: "field", index: idx })}
                     >
                       <span>{f.label || f.key}</span>
                       <span className="tb-field-xy">({f.xMm.toFixed(0)}, {f.yMm.toFixed(0)})</span>
+                    </button>
+                  ))}
+                  {(draft.rects ?? []).map((r, idx) => (
+                    <button
+                      key={`rect-${idx}`}
+                      className={`tb-field-pill ${selection?.kind === "rect" && selection.index === idx ? "active" : ""}`}
+                      onClick={() => setSelection({ kind: "rect", index: idx })}
+                    >
+                      <span>Box #{idx + 1}</span>
+                      <span className="tb-field-xy">{r.widthMm.toFixed(0)}×{r.heightMm.toFixed(0)}</span>
+                    </button>
+                  ))}
+                  {(draft.lines ?? []).map((l, idx) => (
+                    <button
+                      key={`line-${idx}`}
+                      className={`tb-field-pill ${selection?.kind === "line" && selection.index === idx ? "active" : ""}`}
+                      onClick={() => setSelection({ kind: "line", index: idx })}
+                    >
+                      <span>{Math.abs(l.y1Mm - l.y0Mm) < 0.5 ? `H-Line #${idx + 1}` : Math.abs(l.x1Mm - l.x0Mm) < 0.5 ? `V-Line #${idx + 1}` : `Line #${idx + 1}`}</span>
+                      <span className="tb-field-xy">{(l.lineweightMm ?? 0.25).toFixed(2)}mm</span>
                     </button>
                   ))}
                 </div>
@@ -552,8 +1165,8 @@ export function TitleBlockDesignerModal({
                         cols: gridCols,
                         rows: gridRows,
                       });
-                      setDraft(next);
-                      setSelectedFieldIdx(0);
+                      commitDraft(() => ({ ...next, logoImage: draft.logoImage }));
+                      setSelection(next.fields.length > 0 ? { kind: "field", index: 0 } : null);
                       setNotice(`Generated ${gridCols}×${gridRows} grid title block`);
                     }}
                   >
@@ -563,101 +1176,239 @@ export function TitleBlockDesignerModal({
               </div>
 
               <div className="tb-col">
-                <div className="tb-subhdr">Selected Field</div>
-                {selectedField ? (
-                  <div className="form-grid">
-                    <label>
-                      Header Label
-                      <input value={selectedField.label ?? ""} onChange={(e) => updateSelectedField({ label: e.target.value || undefined })} />
-                    </label>
-                    <label>
-                      Font Size (mm)
-                      <input type="number" step={0.2} min={1.2} max={18} value={selectedField.fontSizeMm} onChange={(e) => updateSelectedField({ fontSizeMm: Math.max(1.2, Number(e.target.value) || 3) })} />
-                    </label>
-                    <label className="span-2">
-                      Text / Token Template
-                      <input value={selectedField.templateText} onChange={(e) => updateSelectedField({ templateText: e.target.value })} />
-                    </label>
-                    <label>
-                      X (mm)
-                      <input type="number" step={0.5} value={selectedField.xMm} onChange={(e) => updateSelectedField({ xMm: Number(e.target.value) || 0 })} />
-                    </label>
-                    <label>
-                      Y (mm)
-                      <input type="number" step={0.5} value={selectedField.yMm} onChange={(e) => updateSelectedField({ yMm: Number(e.target.value) || 0 })} />
-                    </label>
-                    <label>
-                      Font Family
-                      <select
-                        value={selectedField.fontFamily ?? ""}
-                        onChange={(e) => updateSelectedField({ fontFamily: e.target.value || undefined })}
-                      >
-                        <option value="">Template Default</option>
-                        {CAD_FONT_FAMILIES.map((ff) => (
-                          <option key={ff.value} value={ff.value}>{ff.label}</option>
-                        ))}
-                        {selectedField.fontFamily &&
-                          !CAD_FONT_FAMILIES.some((ff) => ff.value === selectedField.fontFamily) && (
-                            <option value={selectedField.fontFamily}>Custom: {selectedField.fontFamily}</option>
-                          )}
-                      </select>
-                    </label>
-                    <label>
-                      Align
-                      <select value={selectedField.align ?? "left"} onChange={(e) => updateSelectedField({ align: e.target.value as "left" | "center" | "right" })}>
-                        <option value="left">Left</option>
-                        <option value="center">Center</option>
-                        <option value="right">Right</option>
-                      </select>
-                    </label>
-                    <div className="style-toggle-row" style={{ alignSelf: "end", paddingBottom: 4 }}>
-                      <label className="checkbox-row">
-                        <input type="checkbox" checked={!!selectedField.bold} onChange={(e) => updateSelectedField({ bold: e.target.checked })} />
-                        Bold
+                {selection?.kind === "field" && selectedField && (
+                  <>
+                    <div className="tb-subhdr">Selected Field</div>
+                    <div className="form-grid">
+                      <label>
+                        Header Label
+                        <input value={selectedField.label ?? ""} onChange={(e) => updateSelectedField({ label: e.target.value || undefined })} />
                       </label>
+                      <label>
+                        Font Size (mm)
+                        <input type="number" step={0.2} min={1.2} max={18} value={selectedField.fontSizeMm} onChange={(e) => updateSelectedField({ fontSizeMm: Math.max(1.2, Number(e.target.value) || 3) })} />
+                      </label>
+                      <label className="span-2">
+                        Text / Token Template
+                        <input value={selectedField.templateText} onChange={(e) => updateSelectedField({ templateText: e.target.value })} />
+                      </label>
+                      <label>
+                        X (mm)
+                        <input type="number" step={0.5} value={selectedField.xMm} onChange={(e) => updateSelectedField({ xMm: Number(e.target.value) || 0 })} />
+                      </label>
+                      <label>
+                        Y (mm)
+                        <input type="number" step={0.5} value={selectedField.yMm} onChange={(e) => updateSelectedField({ yMm: Number(e.target.value) || 0 })} />
+                      </label>
+                      <label>
+                        Font Family
+                        <select
+                          value={selectedField.fontFamily ?? ""}
+                          onChange={(e) => updateSelectedField({ fontFamily: e.target.value || undefined })}
+                        >
+                          <option value="">Template Default</option>
+                          {CAD_FONT_FAMILIES.map((ff) => (
+                            <option key={ff.value} value={ff.value}>{ff.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label>
+                        Align
+                        <select value={selectedField.align ?? "left"} onChange={(e) => updateSelectedField({ align: e.target.value as "left" | "center" | "right" })}>
+                          <option value="left">Left</option>
+                          <option value="center">Center</option>
+                          <option value="right">Right</option>
+                        </select>
+                      </label>
+                      <div className="style-toggle-row" style={{ alignSelf: "end", paddingBottom: 4 }}>
+                        <label className="checkbox-row">
+                          <input type="checkbox" checked={!!selectedField.bold} onChange={(e) => updateSelectedField({ bold: e.target.checked })} />
+                          Bold
+                        </label>
+                        <label className="checkbox-row">
+                          <input type="checkbox" checked={!!selectedField.italic} onChange={(e) => updateSelectedField({ italic: e.target.checked })} />
+                          Italic
+                        </label>
+                      </div>
+                    </div>
+                    <div className="token-chips">
+                      {TOKEN_CHIPS.map((tok) => (
+                        <button
+                          key={tok}
+                          type="button"
+                          className="token-chip"
+                          onClick={() =>
+                            updateSelectedField({
+                              templateText: `${selectedField.templateText}${selectedField.templateText ? " " : ""}${tok}`,
+                            })
+                          }
+                        >
+                          {tok}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="tb-inline-actions">
+                      <button
+                        className="btn danger btn-mini"
+                        onClick={() => {
+                          commitDraft((p) => ({
+                            ...p,
+                            fields: p.fields.filter((_, i) => i !== selectedFieldIdx),
+                          }));
+                          setSelection(null);
+                        }}
+                      >
+                        Delete Field
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {selection?.kind === "line" && selectedLine && (
+                  <>
+                    <div className="tb-subhdr">Selected Line #{selectedLineIdx + 1}</div>
+                    <div className="form-grid">
+                      <label>X0 (mm)<input type="number" step={0.5} value={selectedLine.x0Mm} onChange={(e) => updateSelectedLine({ x0Mm: Number(e.target.value) || 0 })} /></label>
+                      <label>Y0 (mm)<input type="number" step={0.5} value={selectedLine.y0Mm} onChange={(e) => updateSelectedLine({ y0Mm: Number(e.target.value) || 0 })} /></label>
+                      <label>X1 (mm)<input type="number" step={0.5} value={selectedLine.x1Mm} onChange={(e) => updateSelectedLine({ x1Mm: Number(e.target.value) || 0 })} /></label>
+                      <label>Y1 (mm)<input type="number" step={0.5} value={selectedLine.y1Mm} onChange={(e) => updateSelectedLine({ y1Mm: Number(e.target.value) || 0 })} /></label>
+                      <label>Weight (mm)<input type="number" step={0.05} min={0.1} max={2.0} value={selectedLine.lineweightMm ?? 0.25} onChange={(e) => updateSelectedLine({ lineweightMm: Math.max(0.1, Number(e.target.value) || 0.25) })} /></label>
+                      <label>Color<input type="color" value={rgbaToHex(selectedLine.rgba, "#0f172a")} onChange={(e) => updateSelectedLine({ rgba: hexToRgba(e.target.value) })} /></label>
                       <label className="checkbox-row">
-                        <input type="checkbox" checked={!!selectedField.italic} onChange={(e) => updateSelectedField({ italic: e.target.checked })} />
-                        Italic
+                        <input type="checkbox" checked={!!selectedLine.dashed} onChange={(e) => updateSelectedLine({ dashed: e.target.checked })} />
+                        Dashed line
                       </label>
                     </div>
-                  </div>
-                ) : (
-                  <div className="empty-hint">Select or add a field.</div>
-                )}
-                <div className="token-chips">
-                  {TOKEN_CHIPS.map((tok) => (
-                    <button
-                      key={tok}
-                      type="button"
-                      className="token-chip"
-                      onClick={() => selectedField && updateSelectedField({ templateText: `${selectedField.templateText}${selectedField.templateText ? " " : ""}${tok}` })}
-                    >
-                      {tok}
-                    </button>
-                  ))}
-                </div>
-                {selectedField && (
-                  <div className="tb-inline-actions">
-                    <button
-                      className="btn danger btn-mini"
-                      onClick={() => {
-                        setDraft((p) => ({
-                          ...p,
-                          fields: p.fields.filter((_, i) => i !== selectedFieldIdx),
-                        }));
-                        setSelectedFieldIdx(0);
-                      }}
-                    >
-                      Delete Field
-                    </button>
-                    {draft.vectorLogoPaths.length > 0 && (
+                    <div className="tb-inline-actions">
                       <button
                         className="btn btn-mini"
-                        onClick={() => setDraft((p) => ({ ...p, vectorLogoPaths: [] }))}
+                        onClick={() => {
+                          const idx = draft.lines?.length ?? 0;
+                          commitDraft((p) => ({
+                            ...p,
+                            lines: [...(p.lines ?? []), { ...selectedLine, y0Mm: Math.min(tbH, selectedLine.y0Mm + 4), y1Mm: Math.min(tbH, selectedLine.y1Mm + 4) }],
+                          }));
+                          setSelection({ kind: "line", index: idx });
+                        }}
                       >
-                        Clear Logo
+                        Duplicate Line
                       </button>
-                    )}
+                      <button
+                        className="btn danger btn-mini"
+                        onClick={() => {
+                          commitDraft((p) => ({
+                            ...p,
+                            lines: (p.lines ?? []).filter((_, i) => i !== selectedLineIdx),
+                          }));
+                          setSelection(null);
+                        }}
+                      >
+                        Delete Line
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {selection?.kind === "rect" && selectedRect && (
+                  <>
+                    <div className="tb-subhdr">Selected Box #{selectedRectIdx + 1}</div>
+                    <div className="form-grid">
+                      <label>X (mm)<input type="number" step={0.5} value={selectedRect.xMm} onChange={(e) => updateSelectedRect({ xMm: Number(e.target.value) || 0 })} /></label>
+                      <label>Y (mm)<input type="number" step={0.5} value={selectedRect.yMm} onChange={(e) => updateSelectedRect({ yMm: Number(e.target.value) || 0 })} /></label>
+                      <label>Width (mm)<input type="number" step={0.5} min={1} value={selectedRect.widthMm} onChange={(e) => updateSelectedRect({ widthMm: Math.max(1, Number(e.target.value) || 1) })} /></label>
+                      <label>Height (mm)<input type="number" step={0.5} min={1} value={selectedRect.heightMm} onChange={(e) => updateSelectedRect({ heightMm: Math.max(1, Number(e.target.value) || 1) })} /></label>
+                      <label>Weight (mm)<input type="number" step={0.05} min={0.1} max={2.0} value={selectedRect.lineweightMm ?? 0.35} onChange={(e) => updateSelectedRect({ lineweightMm: Math.max(0.1, Number(e.target.value) || 0.35) })} /></label>
+                      <label>Stroke<input type="color" value={rgbaToHex(selectedRect.strokeRgba, "#0f172a")} onChange={(e) => updateSelectedRect({ strokeRgba: hexToRgba(e.target.value) })} /></label>
+                      <label>Fill<input type="color" value={rgbaToHex(selectedRect.fillRgba, "#f1f5f9")} onChange={(e) => updateSelectedRect({ fillRgba: hexToRgba(e.target.value) })} /></label>
+                      <button className="btn-mini" style={{ alignSelf: "end" }} onClick={() => updateSelectedRect({ fillRgba: undefined })}>No Fill</button>
+                    </div>
+                    <div className="tb-inline-actions">
+                      <button
+                        className="btn danger btn-mini"
+                        onClick={() => {
+                          commitDraft((p) => ({
+                            ...p,
+                            rects: (p.rects ?? []).filter((_, i) => i !== selectedRectIdx),
+                          }));
+                          setSelection(null);
+                        }}
+                      >
+                        Delete Box
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {selection?.kind === "imageLogo" && draft.logoImage && (
+                  <>
+                    <div className="tb-subhdr">Image Logo (PNG / JPG / WEBP / SVG)</div>
+                    <div className="form-grid">
+                      <label>X (mm)<input type="number" step={0.5} value={draft.logoImage.xMm} onChange={(e) => commitDraft((p) => p.logoImage ? { ...p, logoImage: { ...p.logoImage, xMm: Number(e.target.value) || 0 } } : p, false)} /></label>
+                      <label>Y (mm)<input type="number" step={0.5} value={draft.logoImage.yMm} onChange={(e) => commitDraft((p) => p.logoImage ? { ...p, logoImage: { ...p.logoImage, yMm: Number(e.target.value) || 0 } } : p, false)} /></label>
+                      <label>Width (mm)<input type="number" step={1} min={2} value={draft.logoImage.widthMm} onChange={(e) => commitDraft((p) => p.logoImage ? { ...p, logoImage: { ...p.logoImage, widthMm: Math.max(2, Number(e.target.value) || 10) } } : p, false)} /></label>
+                      <label>Height (mm)<input type="number" step={1} min={2} value={draft.logoImage.heightMm} onChange={(e) => commitDraft((p) => p.logoImage ? { ...p, logoImage: { ...p.logoImage, heightMm: Math.max(2, Number(e.target.value) || 10) } } : p, false)} /></label>
+                      <label className="span-2">
+                        Opacity ({Math.round((draft.logoImage.opacity ?? 1) * 100)}%)
+                        <input
+                          type="range"
+                          min={0.1}
+                          max={1}
+                          step={0.05}
+                          value={draft.logoImage.opacity ?? 1}
+                          onChange={(e) => commitDraft((p) => p.logoImage ? { ...p, logoImage: { ...p.logoImage, opacity: Number(e.target.value) } } : p, false)}
+                        />
+                      </label>
+                      <label className="checkbox-row span-2">
+                        <input
+                          type="checkbox"
+                          checked={draft.logoImage.preserveAspect !== false}
+                          onChange={(e) => commitDraft((p) => p.logoImage ? { ...p, logoImage: { ...p.logoImage, preserveAspect: e.target.checked } } : p)}
+                        />
+                        Preserve aspect ratio
+                      </label>
+                    </div>
+                    <div className="tb-inline-actions">
+                      <button className="btn btn-mini" onClick={() => imgLogoInputRef.current?.click()}>Replace Image…</button>
+                      <button
+                        className="btn danger btn-mini"
+                        onClick={() => {
+                          commitDraft((p) => ({ ...p, logoImage: undefined }));
+                          setSelection(null);
+                        }}
+                      >
+                        Remove Image Logo
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {selection?.kind === "vectorLogo" && draft.logoBox && (
+                  <>
+                    <div className="tb-subhdr">Vector SVG Logo</div>
+                    <div className="form-grid">
+                      <label>X (mm)<input type="number" step={0.5} value={draft.logoBox.xMm} onChange={(e) => commitDraft((p) => p.logoBox ? { ...p, logoBox: { ...p.logoBox, xMm: Number(e.target.value) || 0 } } : p, false)} /></label>
+                      <label>Y (mm)<input type="number" step={0.5} value={draft.logoBox.yMm} onChange={(e) => commitDraft((p) => p.logoBox ? { ...p, logoBox: { ...p.logoBox, yMm: Number(e.target.value) || 0 } } : p, false)} /></label>
+                      <label>Width (mm)<input type="number" step={1} min={2} value={draft.logoBox.widthMm} onChange={(e) => commitDraft((p) => p.logoBox ? { ...p, logoBox: { ...p.logoBox, widthMm: Math.max(2, Number(e.target.value) || 10) } } : p, false)} /></label>
+                      <label>Height (mm)<input type="number" step={1} min={2} value={draft.logoBox.heightMm} onChange={(e) => commitDraft((p) => p.logoBox ? { ...p, logoBox: { ...p.logoBox, heightMm: Math.max(2, Number(e.target.value) || 10) } } : p, false)} /></label>
+                    </div>
+                    <div className="tb-inline-actions">
+                      <button className="btn btn-mini" onClick={() => void handleImportSvgLogo()}>Replace SVG…</button>
+                      <button
+                        className="btn danger btn-mini"
+                        onClick={() => {
+                          commitDraft((p) => ({ ...p, vectorLogoPaths: [], logoBox: undefined }));
+                          setSelection(null);
+                        }}
+                      >
+                        Remove SVG Logo
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {!selection && (
+                  <div className="empty-hint">
+                    Select any field, line, box, or logo on the canvas or from the list on the left to inspect and edit it.
                   </div>
                 )}
               </div>
@@ -670,11 +1421,14 @@ export function TitleBlockDesignerModal({
                 <button className="btn primary" onClick={() => void handleImportTemplate()}>
                   Import Title Block (DXF / SVG / .edtb.json)…
                 </button>
-                <button className="btn" onClick={() => void handleImportLogo()}>
+                <button className="btn" onClick={() => imgLogoInputRef.current?.click()}>
+                  Import Image Logo (PNG/JPG)…
+                </button>
+                <button className="btn" onClick={() => void handleImportSvgLogo()}>
                   Embed Vector SVG Logo…
                 </button>
                 <button className="btn" onClick={handleSaveToLibrary}>
-                  Save to Library
+                  Save Template to Library
                 </button>
                 <button className="btn" onClick={() => void handleExportTemplate()}>
                   Export .edtb.json…
@@ -687,8 +1441,8 @@ export function TitleBlockDesignerModal({
                     key={preset.id}
                     className={`tb-preset-card ${draft.id === preset.id ? "active" : ""}`}
                     onClick={() => {
-                      setDraft(cloneTb(preset));
-                      setSelectedFieldIdx(0);
+                      commitDraft(() => cloneTb(preset));
+                      setSelection(preset.fields.length > 0 ? { kind: "field", index: 0 } : null);
                       setNotice(`Loaded preset: ${preset.name}`);
                     }}
                   >
@@ -699,7 +1453,9 @@ export function TitleBlockDesignerModal({
               </div>
               <div className="tb-subhdr">Saved Custom Templates ({library.length})</div>
               {library.length === 0 ? (
-                <div className="empty-hint">No custom templates saved yet. Import a DXF/SVG or customize a preset and click Save to Library.</div>
+                <div className="empty-hint">
+                  No custom templates saved yet. Import a logo or DXF/SVG, customize your title block, and click Save Template to Library. Saved templates also appear on the Start Screen.
+                </div>
               ) : (
                 <div className="tb-preset-grid">
                   {library.map((item) => (
@@ -707,13 +1463,24 @@ export function TitleBlockDesignerModal({
                       <button
                         className="tb-preset-load"
                         onClick={() => {
-                          setDraft(cloneTb(item));
-                          setSelectedFieldIdx(0);
+                          commitDraft(() => cloneTb(item));
+                          if (item.paperStandard) {
+                            setPaperStandard(item.paperStandard);
+                            const d = PAPER_DIMENSIONS_MM[item.paperStandard];
+                            setSheetW(d.widthMm);
+                            setSheetH(d.heightMm);
+                          }
+                          if (item.projectionStandard) setProjectionStandard(item.projectionStandard);
+                          if (item.displayUnits) setDisplayUnits(item.displayUnits);
+                          setSelection(item.fields.length > 0 ? { kind: "field", index: 0 } : null);
                           setNotice(`Loaded custom template: ${item.name}`);
                         }}
                       >
                         <strong>{item.name}</strong>
-                        <span>{item.sourceFormat ?? "custom"} · {item.fields.length} fields</span>
+                        <span>
+                          {item.paperStandard ?? item.sourceFormat ?? "custom"} · {item.fields.length} fields
+                          {item.logoImage?.dataUrl || item.vectorLogoPaths.length > 0 ? " · Logo" : ""}
+                        </span>
                       </button>
                       <button
                         className="btn-icon-sm"
@@ -748,6 +1515,28 @@ export function TitleBlockDesignerModal({
                   }}
                 >
                   {PAPER_OPTIONS.map((p) => <option key={p} value={p}>{p}</option>)}
+                </select>
+              </label>
+              <label>
+                Projection Standard
+                <select
+                  value={projectionStandard}
+                  onChange={(e) => setProjectionStandard(e.target.value as ProjectionAngleStandard)}
+                >
+                  <option value="third_angle">Third Angle (ANSI / AS)</option>
+                  <option value="first_angle">First Angle (ISO / DIN)</option>
+                </select>
+              </label>
+              <label>
+                Display Units
+                <select
+                  value={displayUnits}
+                  onChange={(e) => setDisplayUnits(e.target.value as DisplayUnits)}
+                >
+                  <option value="mm">Millimeters (mm)</option>
+                  <option value="cm">Centimeters (cm)</option>
+                  <option value="m">Meters (m)</option>
+                  <option value="in">Inches (in)</option>
                 </select>
               </label>
               <label>
@@ -840,10 +1629,6 @@ export function TitleBlockDesignerModal({
                   {CAD_FONT_FAMILIES.map((ff) => (
                     <option key={ff.value} value={ff.value}>{ff.label}</option>
                   ))}
-                  {draft.defaultFontFamily &&
-                    !CAD_FONT_FAMILIES.some((ff) => ff.value === draft.defaultFontFamily) && (
-                      <option value={draft.defaultFontFamily}>Custom: {draft.defaultFontFamily}</option>
-                    )}
                 </select>
               </label>
             </div>
@@ -851,6 +1636,8 @@ export function TitleBlockDesignerModal({
         </div>
 
         <div className="modal-footer">
+          <button className="btn" onClick={handleSaveToLibrary}>Save to Library</button>
+          <span style={{ flex: 1 }} />
           <button className="btn" onClick={onClose}>Cancel</button>
           <button className="btn" onClick={() => handleApply(true)}>Apply to All Sheets</button>
           <button className="btn primary" onClick={() => handleApply(false)}>Apply to Sheet</button>

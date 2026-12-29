@@ -345,6 +345,7 @@ uniform vec2 uCameraOffsetShade;
 uniform float uPxPerMm;
 uniform int uDisplayMode;
 uniform float uRotationRad;
+uniform vec2 uRotCenterShade;
 uniform vec2 uViewOriginMm;
 uniform vec2 uShadeOriginMm;
 uniform float uViewScale;
@@ -415,7 +416,8 @@ void main() {
   if (abs(uRotationRad) >= 1e-6) {
     float c = cos(uRotationRad);
     float s = sin(uRotationRad);
-    p = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+    vec2 d = p - uRotCenterShade;
+    p = uRotCenterShade + vec2(d.x * c - d.y * s, d.x * s + d.y * c);
   }
   vec2 posPx = (p - uCameraOffsetShade) * uPxPerMm;
   vec2 ndc = posPx / (0.5 * uViewportSizePx);
@@ -655,6 +657,7 @@ export class WebGL2CadRenderer {
   private readonly usPxPerMm: WebGLUniformLocation | null;
   private readonly usDisplayMode: WebGLUniformLocation | null;
   private readonly usRotationRad: WebGLUniformLocation | null;
+  private readonly usRotCenterShade: WebGLUniformLocation | null;
   private readonly usViewOriginMm: WebGLUniformLocation | null;
   private readonly usShadeOriginMm: WebGLUniformLocation | null;
   private readonly usViewScale: WebGLUniformLocation | null;
@@ -713,6 +716,7 @@ export class WebGL2CadRenderer {
     this.usPxPerMm = gl.getUniformLocation(this.shadeProgram, "uPxPerMm");
     this.usDisplayMode = gl.getUniformLocation(this.shadeProgram, "uDisplayMode");
     this.usRotationRad = gl.getUniformLocation(this.shadeProgram, "uRotationRad");
+    this.usRotCenterShade = gl.getUniformLocation(this.shadeProgram, "uRotCenterShade");
     this.usViewOriginMm = gl.getUniformLocation(this.shadeProgram, "uViewOriginMm");
     this.usShadeOriginMm = gl.getUniformLocation(this.shadeProgram, "uShadeOriginMm");
     this.usViewScale = gl.getUniformLocation(this.shadeProgram, "uViewScale");
@@ -1216,6 +1220,7 @@ export class WebGL2CadRenderer {
       buf.shadeVertCount = vertCount;
     } else if (!shade || shade.triangleCount === 0) {
       buf.shadeVertCount = 0;
+      buf.shadeRevision = snapshot.revision;
     }
 
     let scissored = false;
@@ -1238,6 +1243,10 @@ export class WebGL2CadRenderer {
     const clipCx = clipCircle ? clipCircle[0] : 0;
     const clipCy = clipCircle ? clipCircle[1] : 0;
     const clipR = clipCircle ? clipCircle[2] : 0;
+
+    // Shared 2D rotation pivot for BOTH shaded faces and wireframe edges
+    const cx = 0.5 * (snapshot.bbox2d[0] + snapshot.bbox2d[2]);
+    const cy = 0.5 * (snapshot.bbox2d[1] + snapshot.bbox2d[3]);
 
     // Clear depth per view pass so overlapping views never fight each other in Z
     gl.depthMask(true);
@@ -1263,6 +1272,7 @@ export class WebGL2CadRenderer {
       gl.uniform1f(this.usPxPerMm, pxPerMm * modelScale);
       gl.uniform1i(this.usDisplayMode, modeCode);
       gl.uniform1f(this.usRotationRad, rotRad);
+      gl.uniform2f(this.usRotCenterShade, cx - buf.shadeOriginX, cy - buf.shadeOriginY);
       gl.uniform2f(this.usViewOriginMm, modelOriginX, modelOriginY);
       gl.uniform2f(this.usShadeOriginMm, buf.shadeOriginX, buf.shadeOriginY);
       gl.uniform1f(this.usViewScale, modelScale);
@@ -1293,8 +1303,6 @@ export class WebGL2CadRenderer {
 
     // 2) Edge wireframe pass
     if (buf.uploadedCount > 0) {
-      const cx = 0.5 * (snapshot.bbox2d[0] + snapshot.bbox2d[2]);
-      const cy = 0.5 * (snapshot.bbox2d[1] + snapshot.bbox2d[3]);
       gl.useProgram(this.program);
       gl.uniform1i(this.uLayerLutTex, 0);
       gl.uniform1i(this.uEntityStateTex, 1);

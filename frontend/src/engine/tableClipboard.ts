@@ -190,6 +190,20 @@ export function wrapTableCellText(
   return out.length > 0 ? out : [""];
 }
 
+export interface ComputedTableCell {
+  section: "header" | "body";
+  row: number;
+  col: number;
+  rowSpan: number;
+  colSpan: number;
+  xMm: number;
+  yTopMm: number;
+  widthMm: number;
+  heightMm: number;
+  lines: string[];
+  centered: boolean;
+}
+
 export interface WrappedCustomTableLayout {
   x0Mm: number;
   yBottomMm: number;
@@ -199,6 +213,8 @@ export interface WrappedCustomTableLayout {
   showTitle: boolean;
   titleHeightMm: number;
   headerHeightMm: number;
+  headerRowHeightsMm: number[];
+  headerRowYTopsMm: number[];
   fontSizeMm: number;
   lineHeightMm: number;
   colXsMm: number[];
@@ -208,6 +224,70 @@ export interface WrappedCustomTableLayout {
   rowHeightsMm: number[];
   rowYTopsMm: number[];
   headerYTopMm: number;
+  headerCells: ComputedTableCell[];
+  bodyCells: ComputedTableCell[];
+  hasMergesOrMultiHeader: boolean;
+}
+
+function buildSectionCells(
+  section: "header" | "body",
+  rawMatrix: string[][],
+  colCount: number,
+  colXsMm: number[],
+  colWidthsMm: number[],
+  rowYTopsMm: number[],
+  rowHeightsMm: number[],
+  fontSizeMm: number,
+  merges: ReadonlyArray<{ section: "header" | "body"; row: number; col: number; rowSpan: number; colSpan: number }>
+): ComputedTableCell[] {
+  const rowCount = rawMatrix.length;
+  const covered = new Set<string>();
+  const mergeMap = new Map<string, { rowSpan: number; colSpan: number }>();
+
+  for (const m of merges) {
+    if (m.section !== section) continue;
+    if (m.row < 0 || m.col < 0 || m.row >= rowCount || m.col >= colCount) continue;
+    const rs = Math.max(1, Math.min(m.rowSpan, rowCount - m.row));
+    const cs = Math.max(1, Math.min(m.colSpan, colCount - m.col));
+    if (rs === 1 && cs === 1) continue;
+    const key = `${m.row}:${m.col}`;
+    if (covered.has(key)) continue;
+    mergeMap.set(key, { rowSpan: rs, colSpan: cs });
+    for (let dr = 0; dr < rs; dr++) {
+      for (let dc = 0; dc < cs; dc++) {
+        if (dr === 0 && dc === 0) continue;
+        covered.add(`${m.row + dr}:${m.col + dc}`);
+      }
+    }
+  }
+
+  const cells: ComputedTableCell[] = [];
+  for (let r = 0; r < rowCount; r++) {
+    for (let c = 0; c < colCount; c++) {
+      const key = `${r}:${c}`;
+      if (covered.has(key)) continue;
+      const span = mergeMap.get(key) ?? { rowSpan: 1, colSpan: 1 };
+      let widthMm = 0;
+      for (let dc = 0; dc < span.colSpan; dc++) widthMm += colWidthsMm[c + dc] ?? 0;
+      let heightMm = 0;
+      for (let dr = 0; dr < span.rowSpan; dr++) heightMm += rowHeightsMm[r + dr] ?? 0;
+      const text = rawMatrix[r]?.[c] ?? "";
+      cells.push({
+        section,
+        row: r,
+        col: c,
+        rowSpan: span.rowSpan,
+        colSpan: span.colSpan,
+        xMm: colXsMm[c],
+        yTopMm: rowYTopsMm[r],
+        widthMm,
+        heightMm,
+        lines: wrapTableCellText(text, widthMm, fontSizeMm),
+        centered: section === "header" && (span.colSpan > 1 || r < rowCount - 1),
+      });
+    }
+  }
+  return cells;
 }
 
 /**
@@ -219,6 +299,7 @@ export function computeWrappedCustomTableLayout(table: CustomTable): WrappedCust
   const minRowH = Math.max(table.rowHeightMm ?? 5.5, fontSizeMm + 2.4);
   const padV = Math.max(1.1, fontSizeMm * 0.55);
 
+  const colCount = table.columns.length;
   const colWidthsMm = table.columns.map((c) => Math.max(8, c.widthMm || 24));
   const colXsMm: number[] = [];
   let cx = table.originMm.x;
@@ -228,17 +309,87 @@ export function computeWrappedCustomTableLayout(table: CustomTable): WrappedCust
   }
   const totalWidthMm = colWidthsMm.reduce((a, b) => a + b, 0);
 
+  const extraHdrs = table.extraHeaderRows ?? [];
+  const allHeaderMatrix: string[][] = [
+    ...extraHdrs.map((r) => table.columns.map((_, ci) => r[ci] ?? "")),
+    table.columns.map((c) => c.header),
+  ];
+  const merges = table.mergedCells ?? [];
+  const hasMergesOrMultiHeader = extraHdrs.length > 0 || merges.length > 0;
+
+  // Compute header row heights considering merged widths (so wide spanning headers don't artificially inflate row height)
+  const headerCovered = new Set<string>();
+  const headerMergeMap = new Map<string, { rowSpan: number; colSpan: number }>();
+  for (const m of merges) {
+    if (m.section !== "header") continue;
+    if (m.row < 0 || m.col < 0 || m.row >= allHeaderMatrix.length || m.col >= colCount) continue;
+    const rs = Math.max(1, Math.min(m.rowSpan, allHeaderMatrix.length - m.row));
+    const cs = Math.max(1, Math.min(m.colSpan, colCount - m.col));
+    if (rs === 1 && cs === 1) continue;
+    headerMergeMap.set(`${m.row}:${m.col}`, { rowSpan: rs, colSpan: cs });
+    for (let dr = 0; dr < rs; dr++) {
+      for (let dc = 0; dc < cs; dc++) {
+        if (dr === 0 && dc === 0) continue;
+        headerCovered.add(`${m.row + dr}:${m.col + dc}`);
+      }
+    }
+  }
+
+  const headerRowHeightsMm = allHeaderMatrix.map((row, r) => {
+    let maxLines = 1;
+    for (let c = 0; c < colCount; c++) {
+      if (headerCovered.has(`${r}:${c}`)) continue;
+      const span = headerMergeMap.get(`${r}:${c}`);
+      const spanCols = span?.colSpan ?? 1;
+      let w = 0;
+      for (let dc = 0; dc < spanCols; dc++) w += colWidthsMm[c + dc] ?? 0;
+      const lines = wrapTableCellText(row[c] ?? "", w, fontSizeMm);
+      if (!span || span.rowSpan === 1) {
+        maxLines = Math.max(maxLines, lines.length);
+      }
+    }
+    return Math.max(minRowH, maxLines * lineHeightMm + padV * 2);
+  });
+  const headerHeightMm = headerRowHeightsMm.reduce((a, b) => a + b, 0);
+
   const wrappedHeaders = table.columns.map((c, ci) =>
     wrapTableCellText(c.header, colWidthsMm[ci], fontSizeMm)
   );
-  const maxHeaderLines = Math.max(1, ...wrappedHeaders.map((l) => l.length));
-  const headerHeightMm = Math.max(minRowH, maxHeaderLines * lineHeightMm + padV * 2);
+
+  // Body row heights considering merged widths
+  const bodyCovered = new Set<string>();
+  const bodyMergeMap = new Map<string, { rowSpan: number; colSpan: number }>();
+  for (const m of merges) {
+    if (m.section !== "body") continue;
+    if (m.row < 0 || m.col < 0 || m.row >= table.rows.length || m.col >= colCount) continue;
+    const rs = Math.max(1, Math.min(m.rowSpan, table.rows.length - m.row));
+    const cs = Math.max(1, Math.min(m.colSpan, colCount - m.col));
+    if (rs === 1 && cs === 1) continue;
+    bodyMergeMap.set(`${m.row}:${m.col}`, { rowSpan: rs, colSpan: cs });
+    for (let dr = 0; dr < rs; dr++) {
+      for (let dc = 0; dc < cs; dc++) {
+        if (dr === 0 && dc === 0) continue;
+        bodyCovered.add(`${m.row + dr}:${m.col + dc}`);
+      }
+    }
+  }
 
   const wrappedRows: string[][][] = table.rows.map((r) =>
     table.columns.map((_, ci) => wrapTableCellText(r[ci] ?? "", colWidthsMm[ci], fontSizeMm))
   );
-  const rowHeightsMm = wrappedRows.map((cells) => {
-    const maxLines = Math.max(1, ...cells.map((l) => l.length));
+  const rowHeightsMm = table.rows.map((r, ri) => {
+    let maxLines = 1;
+    for (let ci = 0; ci < colCount; ci++) {
+      if (bodyCovered.has(`${ri}:${ci}`)) continue;
+      const span = bodyMergeMap.get(`${ri}:${ci}`);
+      const spanCols = span?.colSpan ?? 1;
+      let w = 0;
+      for (let dc = 0; dc < spanCols; dc++) w += colWidthsMm[ci + dc] ?? 0;
+      const lines = wrapTableCellText(r[ci] ?? "", w, fontSizeMm);
+      if (!span || span.rowSpan === 1) {
+        maxLines = Math.max(maxLines, lines.length);
+      }
+    }
     return Math.max(minRowH, maxLines * lineHeightMm + padV * 2);
   });
 
@@ -250,12 +401,42 @@ export function computeWrappedCustomTableLayout(table: CustomTable): WrappedCust
   const yTopMm = yBottomMm + totalHeightMm;
   const headerYTopMm = yTopMm - titleHeightMm;
 
+  const headerRowYTopsMm: number[] = [];
+  let hy = headerYTopMm;
+  for (const hh of headerRowHeightsMm) {
+    headerRowYTopsMm.push(hy);
+    hy -= hh;
+  }
+
   const rowYTopsMm: number[] = [];
   let ry = headerYTopMm - headerHeightMm;
   for (const rh of rowHeightsMm) {
     rowYTopsMm.push(ry);
     ry -= rh;
   }
+
+  const headerCells = buildSectionCells(
+    "header",
+    allHeaderMatrix,
+    colCount,
+    colXsMm,
+    colWidthsMm,
+    headerRowYTopsMm,
+    headerRowHeightsMm,
+    fontSizeMm,
+    merges
+  );
+  const bodyCells = buildSectionCells(
+    "body",
+    table.rows,
+    colCount,
+    colXsMm,
+    colWidthsMm,
+    rowYTopsMm,
+    rowHeightsMm,
+    fontSizeMm,
+    merges
+  );
 
   return {
     x0Mm: table.originMm.x,
@@ -266,6 +447,8 @@ export function computeWrappedCustomTableLayout(table: CustomTable): WrappedCust
     showTitle,
     titleHeightMm,
     headerHeightMm,
+    headerRowHeightsMm,
+    headerRowYTopsMm,
     fontSizeMm,
     lineHeightMm,
     colXsMm,
@@ -275,5 +458,8 @@ export function computeWrappedCustomTableLayout(table: CustomTable): WrappedCust
     rowHeightsMm,
     rowYTopsMm,
     headerYTopMm,
+    headerCells,
+    bodyCells,
+    hasMergesOrMultiHeader,
   };
 }

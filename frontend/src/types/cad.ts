@@ -420,13 +420,25 @@ export interface CustomTableColumn {
   widthMm: number;
 }
 
+export interface TableMergedCell {
+  section: "header" | "body";
+  /** 0-indexed row within section (for header, 0..extraHeaderRows.length where last row is main column headers) */
+  row: number;
+  col: number;
+  rowSpan: number;
+  colSpan: number;
+}
+
 export interface CustomTable {
   id: string;
   sheetId: string;
   title: string;
   originMm: Point2DMm;
   columns: CustomTableColumn[];
+  /** Optional extra group-header rows rendered above the primary column header row */
+  extraHeaderRows?: string[][];
   rows: string[][];
+  mergedCells?: TableMergedCell[];
   rowHeightMm?: number;
   fontSizeMm?: number;
   fontFamily?: string;
@@ -764,6 +776,16 @@ export interface TitleBlockField {
   rgba?: number;
 }
 
+export interface TitleBlockImageLogo {
+  dataUrl: string;
+  xMm: number;
+  yMm: number;
+  widthMm: number;
+  heightMm: number;
+  opacity?: number;
+  preserveAspect?: boolean;
+}
+
 export interface TitleBlockTemplate {
   id: string;
   name: string;
@@ -788,6 +810,10 @@ export interface TitleBlockTemplate {
   rects?: TitleBlockRect[];
   logoBox?: { xMm: number; yMm: number; widthMm: number; heightMm: number };
   logoViewBox?: [number, number, number, number];
+  logoImage?: TitleBlockImageLogo;
+  paperStandard?: PaperStandard;
+  projectionStandard?: ProjectionAngleStandard;
+  displayUnits?: DisplayUnits;
   sourceFormat?: "builtin" | "custom" | "dxf" | "svg" | "edtb";
 }
 
