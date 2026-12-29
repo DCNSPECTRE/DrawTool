@@ -572,7 +572,7 @@ export function buildExportOverlayPayload(
           italic: tblStyle.italic,
         });
       }
-      // Header bottom divider + row dividers
+      // Header bottom divider (strong rule separating header block from body)
       const headerBottom = tbl.headerYTopMm - tbl.headerHeightMm;
       lines.push({
         x0,
@@ -581,45 +581,32 @@ export function buildExportOverlayPayload(
         y1: headerBottom,
         rgba: COLOR_DARK,
         layerId: tblLayer,
-        lineweightMm: 0.25,
+        lineweightMm: 0.28,
         linetype: "Continuous",
       });
-      for (let ri = 0; ri < tbl.rowYTopsMm.length - 1; ri++) {
-        const y = tbl.rowYTopsMm[ri] - tbl.rowHeightsMm[ri];
-        lines.push({
-          x0,
-          y0: y,
-          x1: x0 + tbl.totalWidthMm,
-          y1: y,
+      // Header cells (supports multi-row & merged headings)
+      for (const cell of tbl.headerCells) {
+        polylines.push({
+          points: rectToPolyline(cell.xMm, cell.yTopMm - cell.heightMm, cell.widthMm, cell.heightMm),
+          closed: true,
           rgba: COLOR_MUTED,
           layerId: tblLayer,
           lineweightMm: 0.18,
           linetype: "Continuous",
         });
-      }
-      // Vertical column dividers + wrapped headers
-      for (let ci = 0; ci < tbl.colXsMm.length; ci++) {
-        const cx = tbl.colXsMm[ci];
-        if (ci > 0) {
-          lines.push({
-            x0: cx,
-            y0: tbl.headerYTopMm,
-            x1: cx,
-            y1: tbl.yBottomMm,
-            rgba: COLOR_MUTED,
-            layerId: tblLayer,
-            lineweightMm: 0.18,
-            linetype: "Continuous",
-          });
-        }
-        tbl.wrappedHeaders[ci].forEach((ln, li) => {
+        const totalTextH = cell.lines.length * tbl.lineHeightMm;
+        const topBase = cell.centered
+          ? cell.yTopMm - Math.max(padV, (cell.heightMm - totalTextH) * 0.5) - tbl.fontSizeMm * 0.85
+          : cell.yTopMm - padV - tbl.fontSizeMm * 0.85;
+        cell.lines.forEach((ln, li) => {
+          if (!ln) return;
           texts.push({
-            x: cx + 1.2,
-            y: tbl.headerYTopMm - padV - tbl.fontSizeMm * 0.85 - li * tbl.lineHeightMm,
+            x: cell.centered ? cell.xMm + cell.widthMm * 0.5 : cell.xMm + 1.2,
+            y: topBase - li * tbl.lineHeightMm,
             text: ln,
             heightMm: tbl.fontSizeMm,
             rotationDeg: 0,
-            align: "left",
+            align: cell.centered ? "center" : "left",
             rgba: tblRgba,
             layerId: tblLayer,
             fontFamily: tblStyle.fontFamily,
@@ -628,29 +615,33 @@ export function buildExportOverlayPayload(
           });
         });
       }
-      // Wrapped cell values
-      tbl.wrappedRows.forEach((rowCells, ri) => {
-        const rowTop = tbl.rowYTopsMm[ri];
-        rowCells.forEach((cellLines, ci) => {
-          const colX = tbl.colXsMm[ci];
-          cellLines.forEach((ln, li) => {
-            if (!ln) return;
-            texts.push({
-              x: colX + 1.2,
-              y: rowTop - padV - tbl.fontSizeMm * 0.85 - li * tbl.lineHeightMm,
-              text: ln,
-              heightMm: tbl.fontSizeMm,
-              rotationDeg: 0,
-              align: "left",
-              rgba: tblRgba,
-              layerId: tblLayer,
-              fontFamily: tblStyle.fontFamily,
-              bold: tblStyle.bold,
-              italic: tblStyle.italic,
-            });
+      // Body cells (supports merged cells with no internal dividers)
+      for (const cell of tbl.bodyCells) {
+        polylines.push({
+          points: rectToPolyline(cell.xMm, cell.yTopMm - cell.heightMm, cell.widthMm, cell.heightMm),
+          closed: true,
+          rgba: COLOR_MUTED,
+          layerId: tblLayer,
+          lineweightMm: 0.18,
+          linetype: "Continuous",
+        });
+        cell.lines.forEach((ln, li) => {
+          if (!ln) return;
+          texts.push({
+            x: cell.xMm + 1.2,
+            y: cell.yTopMm - padV - tbl.fontSizeMm * 0.85 - li * tbl.lineHeightMm,
+            text: ln,
+            heightMm: tbl.fontSizeMm,
+            rotationDeg: 0,
+            align: "left",
+            rgba: tblRgba,
+            layerId: tblLayer,
+            fontFamily: tblStyle.fontFamily,
+            bold: tblStyle.bold,
+            italic: tblStyle.italic,
           });
         });
-      });
+      }
     }
 
     // Circular Detail borders & 2-line Inventor view captions with zone cross-references

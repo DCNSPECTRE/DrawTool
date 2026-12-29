@@ -1,4 +1,9 @@
-import { generateAutoLayersFromXcaf } from "@/engine/autoLayering";
+import { useState } from "react";
+import {
+  AUTO_LAYER_STRATEGIES,
+  generateSmartAutoLayers,
+  type AutoLayerStrategy,
+} from "@/engine/autoLayering";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import { ALL_LINETYPES, type IsoLineweightMm, type LinetypeId } from "@/types/cad";
@@ -23,17 +28,24 @@ function cssHexToPackedRgba(hex: string): number {
 export function LayerManagerPanel() {
   const layers = useDocumentStore((s) => s.doc.layers);
   const xcafNodes = useDocumentStore((s) => s.doc.xcafNodes);
+  const nodeColorOverrides = useDocumentStore((s) => s.doc.nodeColorOverrides);
   const addLayer = useDocumentStore((s) => s.addLayer);
   const updateLayer = useDocumentStore((s) => s.updateLayer);
   const deleteLayer = useDocumentStore((s) => s.deleteLayer);
   const setLayerColorOverride = useDocumentStore((s) => s.setLayerColorOverride);
+  const setNodesColorOverride = useDocumentStore((s) => s.setNodesColorOverride);
   const applyAutoColorAndLayers = useDocumentStore((s) => s.applyAutoColorAndLayers);
 
   const activeLayerId = useViewportStore((s) => s.activeLayerId);
   const setActiveLayerId = useViewportStore((s) => s.setActiveLayerId);
   const setStatus = useViewportStore((s) => s.setStatusMessage);
 
+  const [strategy, setStrategy] = useState<AutoLayerStrategy>("smart_category");
+
   const layerList = Object.values(layers).sort((a, b) => a.id - b.id);
+  const hasAnyColors =
+    layerList.some((l) => l.colorOverrideRgba !== null) ||
+    Object.keys(nodeColorOverrides).length > 0;
 
   const handleAddLayer = () => {
     const id = addLayer({
@@ -55,16 +67,21 @@ export function LayerManagerPanel() {
       setStatus("Auto Color & Layer: import a 3D model first");
       return;
     }
-    const result = generateAutoLayersFromXcaf(xcafNodes, layers);
-    const colorMap = new Map<number, number>();
-    for (const node of xcafNodes) {
-      if (node.isAssembly || node.suppressed) continue;
-      if (node.rgba) colorMap.set(node.nodeId, node.rgba >>> 0);
-    }
-    applyAutoColorAndLayers(result.layers, result.nodeLayerMap, colorMap);
+    const result = generateSmartAutoLayers(xcafNodes, layers, strategy);
+    applyAutoColorAndLayers(result.layers, result.nodeLayerMap, undefined);
+    const stratLabel = AUTO_LAYER_STRATEGIES.find((s) => s.id === strategy)?.label ?? strategy;
     setStatus(
-      `Auto-applied ${Object.keys(result.layers).length} layers and colors to ${result.nodeLayerMap.size} parts`
+      `Auto-colored (${stratLabel}): ${Object.keys(result.layers).length - 1} layers assigned to ${result.nodeLayerMap.size} parts`
     );
+  };
+
+  const handleClearColors = () => {
+    for (const l of layerList) {
+      if (l.colorOverrideRgba !== null) setLayerColorOverride(l.id, null);
+    }
+    const ids = Object.keys(nodeColorOverrides).map(Number).filter(Number.isFinite);
+    if (ids.length > 0) setNodesColorOverride(ids, null);
+    setStatus("Cleared all layer & node color overrides");
   };
 
   return (
@@ -75,15 +92,47 @@ export function LayerManagerPanel() {
           <button className="btn-mini" onClick={handleAddLayer} title="Add layer">
             + Layer
           </button>
-          <button
-            className="btn-mini"
-            onClick={handleAutoLayer}
-            disabled={xcafNodes.length === 0}
-            title="Auto-create layers and apply colors from 3D model appearances"
-          >
-            Auto Color &amp; Layer
-          </button>
+          {hasAnyColors && (
+            <button
+              className="btn-mini"
+              onClick={handleClearColors}
+              title="Reset all layer and node color overrides back to default/B&W"
+            >
+              Clear Colors
+            </button>
+          )}
         </div>
+      </div>
+      <div className="layer-auto-row">
+        <select
+          className="mini-select"
+          value={strategy}
+          onChange={(e) => setStrategy(e.target.value as AutoLayerStrategy)}
+          title="Auto-color grouping strategy"
+        >
+          {AUTO_LAYER_STRATEGIES.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.label}
+            </option>
+          ))}
+        </select>
+        <button
+          className="btn-mini"
+          onClick={handleAutoLayer}
+          disabled={xcafNodes.length === 0}
+          title="Group parts into semantic CAD layers with distinct print-friendly colors"
+        >
+          Auto Color &amp; Layer
+        </button>
+      </div>
+      <div
+        className="layer-legend-bar"
+        title="Layer flags: V = Visible, F = Freeze (hides & skips snap/export), L = Lock (read-only), P = Plot (include in PDF/SVG/DXF export)"
+      >
+        <span><strong>V</strong> Visible</span>
+        <span><strong>F</strong> Freeze</span>
+        <span><strong>L</strong> Lock</span>
+        <span><strong>P</strong> Plot</span>
       </div>
       <div className="layer-scroll">
         <ul className="layer-list">

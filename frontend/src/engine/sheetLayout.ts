@@ -47,6 +47,13 @@ export interface SheetLogoGeometry {
   paths: string[];
 }
 
+export interface SheetImageLogoGeometry {
+  box: SheetRectMm;
+  dataUrl: string;
+  opacity: number;
+  preserveAspect: boolean;
+}
+
 export interface SheetLayoutGeometry {
   outerRect: SheetRectMm;
   borderRect: SheetRectMm;
@@ -61,6 +68,7 @@ export interface SheetLayoutGeometry {
   titleBlockLines: SheetLineMm[];
   titleBlockTexts: SheetTextMm[];
   titleBlockLogo?: SheetLogoGeometry;
+  titleBlockLogoImage?: SheetImageLogoGeometry;
   marginLeftMm: number;
   marginRightMm: number;
   marginTopMm: number;
@@ -260,6 +268,22 @@ export function computeSheetLayout(
     };
   }
 
+  let titleBlockLogoImage: SheetImageLogoGeometry | undefined;
+  if (tb.logoImage && tb.logoImage.dataUrl) {
+    const li = tb.logoImage;
+    titleBlockLogoImage = {
+      box: {
+        x: tbX + li.xMm * scaleX,
+        y: tbY + li.yMm * scaleY,
+        width: li.widthMm * scaleX,
+        height: li.heightMm * scaleY,
+      },
+      dataUrl: li.dataUrl,
+      opacity: Math.max(0.05, Math.min(1, li.opacity ?? 1)),
+      preserveAspect: li.preserveAspect !== false,
+    };
+  }
+
   // Primary model viewport inside the border, above the title block
   const viewportRect: SheetRectMm = {
     x: borderX + 6,
@@ -282,6 +306,7 @@ export function computeSheetLayout(
     titleBlockLines,
     titleBlockTexts,
     titleBlockLogo,
+    titleBlockLogoImage,
     marginLeftMm,
     marginRightMm,
     marginTopMm,

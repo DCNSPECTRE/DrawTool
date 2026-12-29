@@ -29,6 +29,7 @@ import { ModelBrowser } from "@/components/ModelBrowser";
 import { PropertyInspector } from "@/components/PropertyInspector";
 import { RibbonBar } from "@/components/RibbonBar";
 import { SheetBar } from "@/components/SheetBar";
+import { StartScreenModal, type StartNewProjectOptions } from "@/components/StartScreenModal";
 import { TableEditorModal } from "@/components/TableEditorModal";
 import { TextStyleSettingsModal } from "@/components/TextStyleSettingsModal";
 import { TitleBlockDesignerModal } from "@/components/TitleBlockDesignerModal";
@@ -40,6 +41,7 @@ import {
   buildEdrawSavePayload,
   deriveDefaultProjectFilename,
 } from "@/engine/projectSerializer";
+import { recordRecentProject, shouldShowSplashOnStartup } from "@/engine/recentProjects";
 import { decodeShadeBuffer } from "@/engine/shadeDecoder";
 import { computeSheetLayout } from "@/engine/sheetLayout";
 import {
@@ -49,12 +51,13 @@ import {
 } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
-import type {
-  CutSectionLoop,
-  DrawingView,
-  ProjectionTier,
-  StandardViewOrientation,
-  XcafTreeNode,
+import {
+  PAPER_DIMENSIONS_MM,
+  type CutSectionLoop,
+  type DrawingView,
+  type ProjectionTier,
+  type StandardViewOrientation,
+  type XcafTreeNode,
 } from "@/types/cad";
 import type { ToolId } from "@/types/tools";
 
@@ -150,6 +153,7 @@ export function App() {
     tableId: null,
   });
   const [textStylesOpen, setTextStylesOpen] = useState(false);
+  const [splashOpen, setSplashOpen] = useState<boolean>(() => shouldShowSplashOnStartup());
 
   const openTbDesigner = useCallback((initialTab: TitleBlockTab = "design") => {
     setTbInitialTab(initialTab);
@@ -159,6 +163,10 @@ export function App() {
   const loadCompanionShade = useCallback(async (ed2dPath: string, viewId: number) => {
     try {
       const shadeBuf = await readShadeBinary(ed2dPath);
+      const currentView = useDocumentStore.getState().doc.views.find((v) => v.id === viewId);
+      if (currentView && currentView.ed2dPath && currentView.ed2dPath !== ed2dPath) {
+        return; // Stale response from an earlier orientation/projection
+      }
       if (shadeBuf && shadeBuf.byteLength >= 32) {
         const mesh = decodeShadeBuffer(shadeBuf);
         geometryStore.setViewShadedMesh(viewId, mesh);
@@ -166,8 +174,10 @@ export function App() {
         geometryStore.setViewShadedMesh(viewId, null);
       }
     } catch {
-      // Clear stale shade mesh when companion is unavailable or unreadable
-      geometryStore.setViewShadedMesh(viewId, null);
+      const currentView = useDocumentStore.getState().doc.views.find((v) => v.id === viewId);
+      if (!currentView || !currentView.ed2dPath || currentView.ed2dPath === ed2dPath) {
+        geometryStore.setViewShadedMesh(viewId, null);
+      }
     }
   }, []);
 
@@ -395,6 +405,14 @@ export function App() {
       const payload = buildEdrawSavePayload(useDocumentStore.getState().doc);
       await saveEdrawProject(target, payload);
       useDocumentStore.getState().setEdrawProjectPath(target);
+      const savedDoc = useDocumentStore.getState().doc;
+      const savedSheet =
+        savedDoc.sheets.find((s) => s.id === savedDoc.activeSheetId) ?? savedDoc.sheets[0];
+      recordRecentProject({
+        path: target,
+        name: savedDoc.projectName,
+        paperStandard: savedSheet?.paperStandard,
+      });
       useViewportStore.getState().setStatusMessage(`Saved project: ${target}`);
     } catch (err) {
       useViewportStore
@@ -906,6 +924,7 @@ export function App() {
       const target = e.target as HTMLElement | null;
       if (e.key === "Escape") {
         const anyModalOpen =
+          splashOpen ||
           titleBlockOpen ||
           Boolean(viewDialog) ||
           tableEditor.open ||
@@ -1022,6 +1041,7 @@ export function App() {
         onEditView={(id) => setViewDialog({ mode: "edit", viewId: id })}
         onPasteExcelTable={() => setTableEditor({ open: true, tableId: null })}
         onOpenTextStyles={() => setTextStylesOpen(true)}
+        onOpenStartScreen={() => setSplashOpen(true)}
       />
       <main className="workspace">
         {leftBrowserOpen && (
@@ -1059,6 +1079,72 @@ export function App() {
         )}
       </main>
       <SheetBar onOpenTitleBlockModal={() => openTbDesigner("design")} />
+      <StartScreenModal
+        open={splashOpen}
+        onClose={() => setSplashOpen(false)}
+        onStartNewProject={(opts: StartNewProjectOptions) => {
+          const ds = useDocumentStore.getState();
+          const vp = useViewportStore.getState();
+          geometryStore.clearAllViews();
+          vp.clearSelection();
+          ds.resetForTests();
+          const sheet = ds.doc.sheets[0];
+          const dims = PAPER_DIMENSIONS_MM[opts.paperStandard];
+          ds.updateDocumentMetadata({
+            projectName: opts.projectName,
+            documentDateIso: new Date().toISOString().slice(0, 10),
+          });
+          ds.setProjectionStandard(opts.projectionStandard);
+          ds.setDisplayUnits(opts.displayUnits);
+          if (sheet) {
+            ds.updateSheet(sheet.id, {
+              paperStandard: opts.paperStandard,
+              widthMm: dims.widthMm,
+              heightMm: dims.heightMm,
+            });
+            ds.applyTitleBlockTemplate(sheet.id, opts.template, true);
+            vp.setWorkspaceMode("sheet", sheet.id);
+            const canvas = document.querySelector<HTMLCanvasElement>(".cad-canvas");
+            if (canvas) {
+              vp.fitBounds([0, 0, dims.widthMm, dims.heightMm], canvas.clientWidth, canvas.clientHeight);
+            }
+          }
+          vp.setStatusMessage(
+            `New drawing "${opts.projectName}" (${opts.paperStandard}, ${opts.template.name})`
+          );
+          setSplashOpen(false);
+        }}
+        onOpenModel={() => {
+          setSplashOpen(false);
+          void handleOpenModel();
+        }}
+        onOpenEdraw={() => {
+          setSplashOpen(false);
+          void handleOpenEdrawDialog();
+        }}
+        onOpenRecentProject={(path) => {
+          setSplashOpen(false);
+          void openEdrawFromPath(path);
+        }}
+        onOpenTemplateEditor={() => {
+          setSplashOpen(false);
+          openTbDesigner("design");
+        }}
+        onExploreDemo={() => {
+          setSplashOpen(false);
+          const vp = useViewportStore.getState();
+          const ds = useDocumentStore.getState();
+          const activeView = ds.doc.views.find((v) => v.id === ds.doc.activeViewId) ?? ds.doc.views[0];
+          if (activeView) {
+            geometryStore.loadDemoProjectionForOrientation(
+              activeView.id,
+              activeView.orientation ?? "top",
+              activeView.viewMatrix
+            );
+          }
+          vp.setStatusMessage("Loaded built-in demo model — switch between Model & Sheet anytime");
+        }}
+      />
       <TitleBlockDesignerModal
         open={titleBlockOpen}
         initialTab={tbInitialTab}

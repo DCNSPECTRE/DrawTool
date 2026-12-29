@@ -1946,6 +1946,20 @@ export function VectorOverlayLayer({
                 </svg>
               );
             })()}
+            {sheetLayout.titleBlockLogoImage && (() => {
+              const { box, dataUrl, opacity, preserveAspect } = sheetLayout.titleBlockLogoImage;
+              return (
+                <image
+                  href={dataUrl}
+                  x={toSx(box.x)}
+                  y={toSy(box.y + box.height)}
+                  width={Math.max(1, box.width * pxPerMm)}
+                  height={Math.max(1, box.height * pxPerMm)}
+                  opacity={opacity}
+                  preserveAspectRatio={preserveAspect ? "xMidYMid meet" : "none"}
+                />
+              );
+            })()}
             {sheetLayout.titleBlockTexts.map((tt, i) => {
               const anchor =
                 tt.align === "center" ? "middle" : tt.align === "right" ? "end" : "start";
@@ -2802,7 +2816,7 @@ export function VectorOverlayLayer({
                     </text>
                   </>
                 )}
-                {/* Header background + bottom rule */}
+                {/* Header background */}
                 <rect
                   x={toSx(x0)}
                   y={toSy(headerYTop)}
@@ -2811,61 +2825,42 @@ export function VectorOverlayLayer({
                   fill="#f8fafc"
                   stroke="none"
                 />
-                <line
-                  x1={toSx(x0)}
-                  y1={toSy(headerYTop - lay.headerHeightMm)}
-                  x2={toSx(x0 + lay.totalWidthMm)}
-                  y2={toSy(headerYTop - lay.headerHeightMm)}
-                  stroke={stroke}
-                  strokeWidth={0.9}
-                />
-                {/* Horizontal row dividers */}
-                {lay.rowYTopsMm.map((ryTop, ri) => {
-                  const yDiv = ryTop + d.y - lay.rowHeightsMm[ri];
-                  if (ri === lay.rowYTopsMm.length - 1) return null;
+                {/* Header cells (supports multi-row & merged headings) */}
+                {lay.headerCells.map((cell) => {
+                  const cx = cell.xMm + d.x;
+                  const cyTop = cell.yTopMm + d.y;
+                  const cw = cell.widthMm;
+                  const ch = cell.heightMm;
+                  const totalTextH = cell.lines.length * lay.lineHeightMm;
+                  const firstLineY = cell.centered
+                    ? cyTop - Math.max(padV, (ch - totalTextH) * 0.5) - lay.fontSizeMm * 0.85
+                    : cyTop - padV - lay.fontSizeMm * 0.85;
+                  const tx = cell.centered ? toSx(cx + cw * 0.5) : toSx(cx + 1.2);
                   return (
-                    <line
-                      key={`hr-${ri}`}
-                      x1={toSx(x0)}
-                      y1={toSy(yDiv)}
-                      x2={toSx(x0 + lay.totalWidthMm)}
-                      y2={toSy(yDiv)}
-                      stroke={gridStroke}
-                      strokeWidth={0.6}
-                    />
-                  );
-                })}
-                {/* Vertical column dividers + wrapped headers */}
-                {lay.colXsMm.map((colXBase, ci) => {
-                  const colX = colXBase + d.x;
-                  const lines = lay.wrappedHeaders[ci] ?? [""];
-                  const firstLineY = headerYTop - padV - lay.fontSizeMm * 0.85;
-                  return (
-                    <g key={`cc-${table.columns[ci]?.id ?? ci}`}>
-                      {ci > 0 && (
-                        <line
-                          x1={toSx(colX)}
-                          y1={toSy(headerYTop)}
-                          x2={toSx(colX)}
-                          y2={toSy(yBottom)}
-                          stroke={gridStroke}
-                          strokeWidth={0.6}
-                        />
-                      )}
+                    <g key={`hc-${cell.row}-${cell.col}`}>
+                      <rect
+                        x={toSx(cx)}
+                        y={toSy(cyTop)}
+                        width={Math.max(1, cw * pxPerMm)}
+                        height={Math.max(1, ch * pxPerMm)}
+                        fill={cell.rowSpan > 1 || cell.colSpan > 1 ? "#eef2f7" : "none"}
+                        stroke={gridStroke}
+                        strokeWidth={0.65}
+                      />
                       <text
-                        x={toSx(colX + 1.2)}
+                        x={tx}
                         y={toSy(firstLineY)}
                         fill={tblTextFill}
                         fontSize={cellFs}
                         fontWeight={700}
                         fontStyle={tblStyle.italic ? "italic" : undefined}
-                        clipPath={`url(#ct-col-${table.id}-${ci})`}
+                        textAnchor={cell.centered ? "middle" : "start"}
                         fontFamily={tblStyle.fontFamily}
                       >
-                        {lines.map((lineStr, li) => (
+                        {cell.lines.map((lineStr, li) => (
                           <tspan
                             key={li}
-                            x={toSx(colX + 1.2)}
+                            x={tx}
                             dy={li === 0 ? 0 : lay.lineHeightMm * pxPerMm}
                           >
                             {lineStr}
@@ -2875,36 +2870,54 @@ export function VectorOverlayLayer({
                     </g>
                   );
                 })}
-                {/* Wrapped multi-line cell rows */}
-                {lay.wrappedRows.map((cells, ri) => {
-                  const ryTop = lay.rowYTopsMm[ri] + d.y;
-                  const firstLineY = ryTop - padV - lay.fontSizeMm * 0.85;
-                  return cells.map((lines, ci) => {
-                    const colX = lay.colXsMm[ci] + d.x;
-                    return (
+                {/* Strong rule separating header block from body */}
+                <line
+                  x1={toSx(x0)}
+                  y1={toSy(headerYTop - lay.headerHeightMm)}
+                  x2={toSx(x0 + lay.totalWidthMm)}
+                  y2={toSy(headerYTop - lay.headerHeightMm)}
+                  stroke={stroke}
+                  strokeWidth={1.0}
+                />
+                {/* Body cells (supports merged cells with no internal dividers) */}
+                {lay.bodyCells.map((cell) => {
+                  const cx = cell.xMm + d.x;
+                  const cyTop = cell.yTopMm + d.y;
+                  const cw = cell.widthMm;
+                  const ch = cell.heightMm;
+                  const firstLineY = cyTop - padV - lay.fontSizeMm * 0.85;
+                  return (
+                    <g key={`bc-${cell.row}-${cell.col}`}>
+                      <rect
+                        x={toSx(cx)}
+                        y={toSy(cyTop)}
+                        width={Math.max(1, cw * pxPerMm)}
+                        height={Math.max(1, ch * pxPerMm)}
+                        fill="none"
+                        stroke={gridStroke}
+                        strokeWidth={0.55}
+                      />
                       <text
-                        key={`cell-${ri}-${ci}`}
-                        x={toSx(colX + 1.2)}
+                        x={toSx(cx + 1.2)}
                         y={toSy(firstLineY)}
                         fill={tblTextFill}
                         fontSize={cellFs}
                         fontWeight={tblStyle.bold ? 700 : 400}
                         fontStyle={tblStyle.italic ? "italic" : undefined}
-                        clipPath={`url(#ct-col-${table.id}-${ci})`}
                         fontFamily={tblStyle.fontFamily}
                       >
-                        {lines.map((lineStr, li) => (
+                        {cell.lines.map((lineStr, li) => (
                           <tspan
                             key={li}
-                            x={toSx(colX + 1.2)}
+                            x={toSx(cx + 1.2)}
                             dy={li === 0 ? 0 : lay.lineHeightMm * pxPerMm}
                           >
                             {lineStr}
                           </tspan>
                         ))}
                       </text>
-                    );
-                  });
+                    </g>
+                  );
                 })}
               </g>
             );

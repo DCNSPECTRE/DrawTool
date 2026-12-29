@@ -16,6 +16,7 @@ function cloneTemplate(t: TitleBlockTemplate): TitleBlockTemplate {
     rects: t.rects?.map((r) => ({ ...r })),
     logoBox: t.logoBox ? { ...t.logoBox } : undefined,
     logoViewBox: t.logoViewBox ? [...t.logoViewBox] as [number, number, number, number] : undefined,
+    logoImage: t.logoImage ? { ...t.logoImage } : undefined,
   };
 }
 
