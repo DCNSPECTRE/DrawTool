@@ -99,6 +99,8 @@ struct OverlayViewTransform {
   double origin_y_mm = 0.0;
   double scale = 1.0;
   double rotation_deg = 0.0;
+  bool has_rot_center = false;
+  std::array<double, 2> rot_center_mm{0.0, 0.0};
   std::string display_style = "wireframe_color";
   bool has_clip = false;
   std::array<double, 4> clip_rect_mm{0.0, 0.0, 0.0, 0.0};
@@ -318,6 +320,14 @@ bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) 
     }
     out_vt.scale = vt.value("scale", 1.0);
     out_vt.rotation_deg = vt.value("rotationDeg", 0.0);
+    if (vt.contains("rotCenterMm") && vt["rotCenterMm"].is_array() &&
+        vt["rotCenterMm"].size() >= 2) {
+      out_vt.has_rot_center = true;
+      out_vt.rot_center_mm = {
+          vt["rotCenterMm"][0].get<double>(),
+          vt["rotCenterMm"][1].get<double>(),
+      };
+    }
     out_vt.display_style = vt.value("displayStyle", "wireframe_color");
     if (vt.contains("clipRectMm") && vt["clipRectMm"].is_array() &&
         vt["clipRectMm"].size() >= 4) {
@@ -845,8 +855,12 @@ void appendShadedPolygonsForView(const std::filesystem::path& ed2d_path,
   const double rad = vt.rotation_deg * (kPi / 180.0);
   const double cos_r = std::cos(rad);
   const double sin_r = std::sin(rad);
-  const double cx = 0.5 * (data.header.bbox_2d[0] + data.header.bbox_2d[2]);
-  const double cy = 0.5 * (data.header.bbox_2d[1] + data.header.bbox_2d[3]);
+  const double cx = vt.has_rot_center
+                        ? vt.rot_center_mm[0]
+                        : 0.5 * (data.header.bbox_2d[0] + data.header.bbox_2d[2]);
+  const double cy = vt.has_rot_center
+                        ? vt.rot_center_mm[1]
+                        : 0.5 * (data.header.bbox_2d[1] + data.header.bbox_2d[3]);
 
   auto xformPt = [&](double mx, double my) -> std::array<double, 2> {
     if (std::abs(rad) > 1e-6) {
@@ -1079,7 +1093,7 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
     if (is_hidden) {
       linetype = "Hidden";
     } else if ((seg.style_flags & format::kStyleFlagSectionCut) != 0) {
-      linetype = "Section";
+      linetype = "Continuous";
       lw_mm = std::max(lw_mm, 0.5);
     } else if ((seg.style_flags & format::kStyleFlagSilhouette) != 0) {
       lw_mm = std::max(lw_mm, 0.35);

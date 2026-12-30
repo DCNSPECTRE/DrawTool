@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { geometryStore } from "@/engine/geometryStore";
-import { computeViewFrameSizeForScale, resizeViewRectKeepingCenter } from "@/engine/sheetLayout";
+import {
+  computeDetailFrameSizeForScale,
+  computeViewFrameSizeForScale,
+  resizeViewRectKeepingCenter,
+} from "@/engine/sheetLayout";
 import {
   CAD_SCALE_PRESETS,
   formatScaleRatio,
@@ -1562,7 +1566,26 @@ export function PropertyInspector({
             type="number"
             step={15}
             value={inspectedView.rotationDeg ?? 0}
-            onChange={(e) => updateView(inspectedView.id, { rotationDeg: Number(e.target.value) || 0 })}
+            onChange={(e) => {
+              const nextRot = Number(e.target.value) || 0;
+              const patch: Partial<typeof inspectedView> = { rotationDeg: nextRot };
+              const snap = geometryStore.getViewSnapshot(inspectedView.id);
+              if (
+                rect &&
+                inspectedView.kind !== "detail" &&
+                snap &&
+                snap.segmentCount > 0
+              ) {
+                patch.viewportRectMm = resizeViewRectKeepingCenter(
+                  rect,
+                  snap.bbox2d,
+                  inspectedView.scale,
+                  28,
+                  nextRot
+                );
+              }
+              updateView(inspectedView.id, patch);
+            }}
           />
         </label>
         {rect && (
@@ -1573,13 +1596,40 @@ export function PropertyInspector({
             <button
               className="btn"
               onClick={() => {
+                if (inspectedView.kind === "detail" && inspectedView.detailRadiusMm) {
+                  const sz = computeDetailFrameSizeForScale(
+                    inspectedView.detailRadiusMm,
+                    inspectedView.scale,
+                    20
+                  );
+                  updateView(inspectedView.id, {
+                    viewportRectMm: {
+                      x: Number((rect.x + (rect.width - sz.width) * 0.5).toFixed(2)),
+                      y: Number((rect.y + (rect.height - sz.height) * 0.5).toFixed(2)),
+                      width: sz.width,
+                      height: sz.height,
+                    },
+                  });
+                  return;
+                }
                 const snap = geometryStore.getViewSnapshot(inspectedView.id);
                 if (snap && snap.segmentCount > 0) {
                   updateView(inspectedView.id, {
-                    viewportRectMm: resizeViewRectKeepingCenter(rect, snap.bbox2d, inspectedView.scale),
+                    viewportRectMm: resizeViewRectKeepingCenter(
+                      rect,
+                      snap.bbox2d,
+                      inspectedView.scale,
+                      28,
+                      inspectedView.rotationDeg ?? 0
+                    ),
                   });
                 } else {
-                  const sz = computeViewFrameSizeForScale([0, 0, 48000, 24000], inspectedView.scale);
+                  const sz = computeViewFrameSizeForScale(
+                    [0, 0, 48000, 24000],
+                    inspectedView.scale,
+                    28,
+                    inspectedView.rotationDeg ?? 0
+                  );
                   updateView(inspectedView.id, {
                     viewportRectMm: {
                       x: rect.x + (rect.width - sz.width) * 0.5,

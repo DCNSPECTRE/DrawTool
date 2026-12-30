@@ -172,6 +172,19 @@ pub async fn load_edraw_cache(
     .map_err(|e| e.to_string())?
 }
 
+fn ed2d_filename_for_cache(cache_path: &str, view_id: u32) -> String {
+    let stem = PathBuf::from(cache_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(12)
+        .collect::<String>();
+    let prefix = if stem.is_empty() { "model" } else { &stem };
+    format!("{prefix}_view_{view_id}.ed2d")
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn project_view_binary(
@@ -187,7 +200,7 @@ pub async fn project_view_binary(
     let sidecar = sidecar.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let cache_dir = resolve_cache_dir(&app)?;
-        let ed2d_path = cache_dir.join(format!("view_{view_id}.ed2d"));
+        let ed2d_path = cache_dir.join(ed2d_filename_for_cache(&cache_path, view_id));
         let _proj = sidecar
             .project_view(
                 &cache_path,
@@ -216,7 +229,7 @@ pub async fn project_view_ext(
     let sidecar = sidecar.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let cache_dir = resolve_cache_dir(&app)?;
-        let ed2d_path = cache_dir.join(format!("view_{}.ed2d", params.view_id));
+        let ed2d_path = cache_dir.join(ed2d_filename_for_cache(&params.cache_path, params.view_id));
         let ed2d_str = ed2d_path.to_string_lossy().into_owned();
         let mode = params.mode.as_deref().unwrap_or("FastPreview");
 

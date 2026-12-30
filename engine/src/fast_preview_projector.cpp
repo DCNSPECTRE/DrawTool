@@ -121,7 +121,9 @@ class FastPreviewProjector final : public IProjector {
       bool cancelled = false;
       detail::runSectionProjection(scene, options, hidden_set, cancel_flag,
                                    all_segments, result.cut_loops,
-                                   result.cut_loops_json, cancelled);
+                                   result.cut_loops_json, cancelled,
+                                   options.live_scene != nullptr ? &shaded_tris : nullptr);
+      built_shade = (options.live_scene != nullptr);
       if (cancelled || cancel_flag.load(std::memory_order_relaxed)) {
         result.ok = true;
         result.cancelled = true;
@@ -219,7 +221,9 @@ class FastPreviewProjector final : public IProjector {
         for (auto& chunk : per_instance_z) {
           segs_z.insert(segs_z.end(), chunk.begin(), chunk.end());
         }
-        detail::buildShadedTriangles(options, hidden_set, cancel_flag, shaded_tris);
+        // Build triangles in raw projected coordinates so Z-buffer classification matches segs_z
+        detail::buildShadedTriangles(options, hidden_set, cancel_flag, shaded_tris,
+                                     false, /*apply_post_clips=*/false);
         built_shade = true;
         if (!cancel_flag.load(std::memory_order_relaxed) && !shaded_tris.empty()) {
           detail::classifyHiddenSegmentsWithZBuffer(segs_z, shaded_tris, all_segments);
@@ -237,20 +241,30 @@ class FastPreviewProjector final : public IProjector {
       }
     }
 
+    // Apply detail circular clip and break compression identically to both edges and shaded faces
     detail::clipSegmentsDetailCircle(all_segments, options.detail_clip);
     detail::applyBreakViewCompression(all_segments, options.break_view);
+    if (built_shade) {
+      detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
+      detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
+    }
 
     const auto t_end = std::chrono::steady_clock::now();
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(t_end - t_start).count();
     detail::dedupAndWriteEd2d(options.view_id, all_segments, output_ed2d_path,
                               result, elapsed_ms);
-    if (result.ok && !result.cancelled && options.live_scene != nullptr) {
-      if (built_shade) {
-        detail::writeShadedMeshFromTriangles(options.view_id, shaded_tris, output_ed2d_path);
+    if (result.ok && !result.cancelled) {
+      if (options.live_scene != nullptr) {
+        if (built_shade) {
+          detail::writeShadedMeshFromTriangles(options.view_id, shaded_tris, output_ed2d_path);
+        } else {
+          detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
+                                           cancel_flag);
+        }
       } else {
-        detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
-                                         cancel_flag);
+        std::error_code rm_ec;
+        std::filesystem::remove(output_ed2d_path.string() + ".shade", rm_ec);
       }
     }
     return result;

@@ -580,7 +580,8 @@ void applyBreakViewCompression(std::vector<format::Segment2DRecord>& segs,
     for (const auto& iv : merged) {
       if (v > iv.end_mm + 1e-9 ||
           (is_right_edge_of_break && std::abs(v - iv.end_mm) <= 1e-9)) {
-        shift += (iv.end_mm - iv.start_mm) - gap;
+        const double eff_gap = std::min(gap, iv.end_mm - iv.start_mm);
+        shift += (iv.end_mm - iv.start_mm) - eff_gap;
       } else {
         break;
       }
@@ -678,46 +679,40 @@ void applyBreakViewCompression(std::vector<format::Segment2DRecord>& segs,
   segs = std::move(out);
 }
 
-bool runSectionProjection(const CachedScene& scene,
-                          const ProjectionOptions& options,
-                          const std::unordered_set<uint32_t>& hidden_set,
-                          const std::atomic<bool>& cancel_flag,
-                          std::vector<format::Segment2DRecord>& out_segments,
-                          std::vector<CutSectionLoop>& out_cut_loops,
-                          std::string& out_cut_loops_json,
-                          bool& out_cancelled) {
-  out_segments.clear();
-  out_cut_loops.clear();
-  out_cut_loops_json.clear();
-  out_cancelled = false;
+namespace {
 
-  const auto& sec = options.section;
-  if (sec.kind == SectionKind::None || sec.cutting_polyline.size() < 2) {
-    return false;
-  }
+struct SectionPlaneSeg {
+  Vec3 origin;
+  Vec3 tangent_u;
+  Vec3 normal;
+  Vec3 up_v;
+  double length;
+  double u_offset;
+};
 
-  const Mat3Basis parent = orthonormalizeMatrixRows(sec.parent_view_matrix);
+struct SectionBasis {
+  bool upright_vertical = false;
+  Vec3 sec_u{1.0, 0.0, 0.0};
+  Vec3 sec_v{0.0, 1.0, 0.0};
+  Vec3 sec_w{0.0, 0.0, 1.0};
+};
+
+std::vector<SectionPlaneSeg> buildSectionPlanes(const Mat3Basis& parent,
+                                                const SectionPlaneParams& sec) {
   const double ptx = sec.parent_view_matrix[3];
   const double pty = sec.parent_view_matrix[7];
   const double ptz = sec.parent_view_matrix[11];
 
   auto parentToWorld = [&](double px, double py) -> Vec3 {
-    // Inverse of parent view transform assuming zero elevation on cutting line
     return add3(add3(scale3(parent.u, px - ptx), scale3(parent.v, py - pty)),
                 scale3(parent.w, -ptz));
   };
 
-  struct SectionPlaneSeg {
-    Vec3 origin;
-    Vec3 tangent_u;
-    Vec3 normal;
-    Vec3 up_v;
-    double length;
-    double u_offset;
-  };
-
   std::vector<SectionPlaneSeg> planes;
   double u_cursor = 0.0;
+  bool has_first_tw = false;
+  Vec3 first_tw{1.0, 0.0, 0.0};
+
   for (size_t i = 0; i + 1 < sec.cutting_polyline.size(); ++i) {
     const auto& p0 = sec.cutting_polyline[i];
     const auto& p1 = sec.cutting_polyline[i + 1];
@@ -726,17 +721,98 @@ bool runSectionProjection(const CachedScene& scene,
     const double len = std::hypot(dx, dy);
     if (len < 1e-6) continue;
 
-    Vec3 o = parentToWorld(p0[0], p0[1]);
     Vec3 tw = normalize3(add3(scale3(parent.u, dx), scale3(parent.v, dy)), parent.u);
-    Vec3 nw = normalize3(cross3(tw, parent.w), parent.v);
+    if (!has_first_tw) {
+      first_tw = tw;
+      has_first_tw = true;
+    } else if (std::abs(dot3(tw, first_tw)) < 0.25) {
+      // Skip perpendicular jog/step segments in offset sections so no sideways panel is unfolded
+      continue;
+    }
+
+    Vec3 o = parentToWorld(p0[0], p0[1]);
+    // Right-handed section normal matching buildSectionCalloutGeometry arrow direction (-uy, ux)
+    Vec3 nw = normalize3(cross3(parent.w, tw), parent.v);
     if (sec.flip) {
       nw = scale3(nw, -1.0);
     }
     planes.push_back({o, tw, nw, parent.w, len, u_cursor});
     u_cursor += len;
   }
+  return planes;
+}
 
+SectionBasis computeSectionFrame(const Mat3Basis& parent,
+                                 const std::vector<SectionPlaneSeg>& planes,
+                                 const SectionPlaneParams& sec) {
+  SectionBasis basis;
+  if (planes.size() != 1 || sec.cutting_polyline.size() < 2) {
+    return basis;
+  }
+  const auto& p0 = sec.cutting_polyline.front();
+  const auto& p1 = sec.cutting_polyline.back();
+  const double dx = p1[0] - p0[0];
+  const double dy = p1[1] - p0[1];
+  const bool vertical_cut = std::abs(dy) > std::abs(dx);
+  const bool upright_elevation =
+      std::abs(parent.w[2]) < 0.5 && std::abs(parent.v[2]) > 0.7;
+  if (vertical_cut && upright_elevation) {
+    basis.upright_vertical = true;
+    basis.sec_v = (parent.v[2] >= 0.0) ? parent.v : scale3(parent.v, -1.0);
+    basis.sec_w = scale3(planes[0].normal, -1.0);  // toward viewer
+    basis.sec_u = normalize3(cross3(basis.sec_v, basis.sec_w), parent.w);
+  }
+  return basis;
+}
+
+Vec3 projectPointToSectionView(const Vec3& wp,
+                               const SectionPlaneSeg& pl,
+                               const SectionBasis& basis,
+                               double x_sign) {
+  const Vec3 rel = sub3(wp, pl.origin);
+  if (basis.upright_vertical) {
+    return {
+        dot3(rel, basis.sec_u),
+        dot3(rel, basis.sec_v),
+        -dot3(rel, pl.normal),
+    };
+  }
+  return {
+      (dot3(rel, pl.tangent_u) + pl.u_offset) * x_sign,
+      dot3(rel, pl.up_v),
+      -dot3(rel, pl.normal),
+  };
+}
+
+}  // namespace
+
+bool runSectionProjection(const CachedScene& scene,
+                          const ProjectionOptions& options,
+                          const std::unordered_set<uint32_t>& hidden_set,
+                          const std::atomic<bool>& cancel_flag,
+                          std::vector<format::Segment2DRecord>& out_segments,
+                          std::vector<CutSectionLoop>& out_cut_loops,
+                          std::string& out_cut_loops_json,
+                          bool& out_cancelled,
+                          std::vector<RawShadeTri>* out_shaded_tris) {
+  out_segments.clear();
+  out_cut_loops.clear();
+  out_cut_loops_json.clear();
+  if (out_shaded_tris != nullptr) out_shaded_tris->clear();
+  out_cancelled = false;
+
+  const auto& sec = options.section;
+  if (sec.kind == SectionKind::None || sec.cutting_polyline.size() < 2) {
+    return false;
+  }
+
+  const Mat3Basis parent = orthonormalizeMatrixRows(sec.parent_view_matrix);
+  const auto planes = buildSectionPlanes(parent, sec);
   if (planes.empty()) return false;
+
+  const SectionBasis basis = computeSectionFrame(parent, planes, sec);
+  double u_cursor = 0.0;
+  for (const auto& pl : planes) u_cursor += pl.length;
 
   const bool is_multi_seg = planes.size() > 1;
   const bool has_depth = sec.depth_mm > 1e-6;
@@ -745,6 +821,7 @@ bool runSectionProjection(const CachedScene& scene,
   const double x_sign = sec.flip ? -1.0 : 1.0;
 
   std::map<std::pair<uint32_t, uint32_t>, std::vector<RawCutSeg2D>> cut_groups;
+  std::vector<SegmentWithZ> segs_z;
 
   // 1) Zero-TKBO cut-face intersection using lazy Poly_Triangulation on live_scene
   if (options.live_scene != nullptr) {
@@ -806,26 +883,34 @@ bool runSectionProjection(const CachedScene& scene,
                                             hp0, hp1)) {
               continue;
             }
-            std::array<double, 2> q0{
-                dot3(sub3(hp0, pl.origin), pl.tangent_u),
-                dot3(sub3(hp0, pl.origin), pl.up_v),
-            };
-            std::array<double, 2> q1{
-                dot3(sub3(hp1, pl.origin), pl.tangent_u),
-                dot3(sub3(hp1, pl.origin), pl.up_v),
-            };
-            if (is_multi_seg) {
-              if (!clip2DSegmentU(q0, q1, 0.0, pl.length)) continue;
+            if (is_multi_seg || is_half) {
+              double u0 = dot3(sub3(hp0, pl.origin), pl.tangent_u);
+              double u1 = dot3(sub3(hp1, pl.origin), pl.tangent_u);
+              const double u_lo = is_half ? (half_split_u - pl.u_offset) : 0.0;
+              const double u_hi = is_multi_seg ? pl.length : 1e12;
+              double t0 = 0.0, t1 = 1.0;
+              const double du = u1 - u0;
+              if (std::abs(du) < 1e-12) {
+                if (u0 < u_lo - 1e-6 || u0 > u_hi + 1e-6) continue;
+              } else {
+                double ta = (u_lo - u0) / du;
+                double tb = (u_hi - u0) / du;
+                if (ta > tb) std::swap(ta, tb);
+                t0 = std::max(t0, ta);
+                t1 = std::min(t1, tb);
+                if (t1 <= t0 + 1e-9) continue;
+              }
+              const Vec3 d = sub3(hp1, hp0);
+              const Vec3 nhp0 = add3(hp0, scale3(d, t0));
+              const Vec3 nhp1 = add3(hp0, scale3(d, t1));
+              hp0 = nhp0;
+              hp1 = nhp1;
             }
-            q0[0] += pl.u_offset;
-            q1[0] += pl.u_offset;
 
-            if (is_half) {
-              if (!clip2DSegmentU(q0, q1, half_split_u, 1e12)) continue;
-            }
-
-            q0[0] *= x_sign;
-            q1[0] *= x_sign;
+            const Vec3 pr0 = projectPointToSectionView(hp0, pl, basis, x_sign);
+            const Vec3 pr1 = projectPointToSectionView(hp1, pl, basis, x_sign);
+            const std::array<double, 2> q0{pr0[0], pr0[1]};
+            const std::array<double, 2> q1{pr1[0], pr1[1]};
 
             group.push_back({q0, q1});
 
@@ -839,7 +924,7 @@ bool runSectionProjection(const CachedScene& scene,
             seg.entity_id = inst.node_id;
             seg.style_flags =
                 format::kStyleFlagSectionCut | (5u << format::kStyleLineweightShift);
-            out_segments.push_back(seg);
+            segs_z.push_back({seg, 0.0, 0.0, 0.0, 0.0});
           }
         }
       }
@@ -850,6 +935,48 @@ bool runSectionProjection(const CachedScene& scene,
   if (options.on_progress) {
     options.on_progress(75.0f, "Projecting section background edges...");
   }
+  auto pushProjectedEdge = [&](const Vec3& a3,
+                               const Vec3& b3,
+                               const SectionPlaneSeg& pl,
+                               const format::InstanceRecord& inst) {
+    const Vec3 pr0 = projectPointToSectionView(a3, pl, basis, x_sign);
+    const Vec3 pr1 = projectPointToSectionView(b3, pl, basis, x_sign);
+    const double dx = pr1[0] - pr0[0];
+    const double dy = pr1[1] - pr0[1];
+    if ((dx * dx + dy * dy) < 1e-4) return;
+    format::Segment2DRecord seg{};
+    seg.x0 = pr0[0];
+    seg.y0 = pr0[1];
+    seg.x1 = pr1[0];
+    seg.y1 = pr1[1];
+    seg.rgba = inst.rgba;
+    seg.layer_id = inst.layer_id;
+    seg.entity_id = inst.node_id;
+    seg.style_flags = 3u << format::kStyleLineweightShift;
+    segs_z.push_back({seg, pr0[2], pr1[2], 0.0, 0.0});
+  };
+
+  auto clip3DAlongU = [&](Vec3& a, Vec3& b, const SectionPlaneSeg& pl,
+                          double u_lo, double u_hi) -> bool {
+    const double u0 = dot3(sub3(a, pl.origin), pl.tangent_u);
+    const double u1 = dot3(sub3(b, pl.origin), pl.tangent_u);
+    const double du = u1 - u0;
+    if (std::abs(du) < 1e-12) {
+      return u0 >= u_lo - 1e-6 && u0 <= u_hi + 1e-6;
+    }
+    double ta = (u_lo - u0) / du;
+    double tb = (u_hi - u0) / du;
+    if (ta > tb) std::swap(ta, tb);
+    const double t0 = std::max(0.0, ta);
+    const double t1 = std::min(1.0, tb);
+    if (t1 <= t0 + 1e-9) return false;
+    const Vec3 oa = a;
+    const Vec3 d = sub3(b, oa);
+    a = add3(oa, scale3(d, t0));
+    b = add3(oa, scale3(d, t1));
+    return true;
+  };
+
   for (const auto& inst : scene.instances) {
     if (cancel_flag.load(std::memory_order_relaxed)) {
       out_cancelled = true;
@@ -866,87 +993,53 @@ bool runSectionProjection(const CachedScene& scene,
       const Vec3 orig_w1 = transformPoint(inst.matrix, edge.p1[0], edge.p1[1], edge.p1[2]);
 
       for (const auto& pl : planes) {
-        Vec3 w0 = orig_w0;
-        Vec3 w1 = orig_w1;
-
-        if (!is_half) {
+        if (is_half) {
+          // Uncut exterior on u < half_split_u
+          Vec3 uw0 = orig_w0;
+          Vec3 uw1 = orig_w1;
+          if (clip3DAlongU(uw0, uw1, pl, is_multi_seg ? 0.0 : -1e12, half_split_u - pl.u_offset)) {
+            pushProjectedEdge(uw0, uw1, pl, inst);
+          }
+          // Sectioned interior on u >= half_split_u
+          Vec3 cw0 = orig_w0;
+          Vec3 cw1 = orig_w1;
+          if (clipSegmentAgainstHalfSpace(cw0, cw1, pl.origin, pl.normal, 0.0,
+                                          has_depth, sec.depth_mm) &&
+              clip3DAlongU(cw0, cw1, pl, half_split_u - pl.u_offset, is_multi_seg ? pl.length : 1e12)) {
+            pushProjectedEdge(cw0, cw1, pl, inst);
+          }
+        } else {
+          Vec3 w0 = orig_w0;
+          Vec3 w1 = orig_w1;
           if (!clipSegmentAgainstHalfSpace(w0, w1, pl.origin, pl.normal, 0.0,
                                            has_depth, sec.depth_mm)) {
             continue;
           }
-        }
-
-        std::array<double, 2> q0{
-            dot3(sub3(w0, pl.origin), pl.tangent_u),
-            dot3(sub3(w0, pl.origin), pl.up_v),
-        };
-        std::array<double, 2> q1{
-            dot3(sub3(w1, pl.origin), pl.tangent_u),
-            dot3(sub3(w1, pl.origin), pl.up_v),
-        };
-
-        if (is_multi_seg) {
-          if (!clip2DSegmentU(q0, q1, 0.0, pl.length)) continue;
-        }
-        q0[0] += pl.u_offset;
-        q1[0] += pl.u_offset;
-
-        if (is_half) {
-          // For Half section, keep full exterior on u < half_split_u and sectioned half on u >= half_split_u
-          std::array<double, 2> uncut0 = q0;
-          std::array<double, 2> uncut1 = q1;
-          if (clip2DSegmentU(uncut0, uncut1, -1e12, half_split_u)) {
-            const double dx = uncut1[0] - uncut0[0];
-            const double dy = uncut1[1] - uncut0[1];
-            if ((dx * dx + dy * dy) >= 1e-4) {
-              format::Segment2DRecord seg{};
-              seg.x0 = uncut0[0] * x_sign;
-              seg.y0 = uncut0[1];
-              seg.x1 = uncut1[0] * x_sign;
-              seg.y1 = uncut1[1];
-              seg.rgba = inst.rgba;
-              seg.layer_id = inst.layer_id;
-              seg.entity_id = inst.node_id;
-              seg.style_flags = 3u << format::kStyleLineweightShift;
-              out_segments.push_back(seg);
-            }
-          }
-
-          Vec3 cw0 = orig_w0;
-          Vec3 cw1 = orig_w1;
-          if (!clipSegmentAgainstHalfSpace(cw0, cw1, pl.origin, pl.normal, 0.0,
-                                           has_depth, sec.depth_mm)) {
+          if (is_multi_seg && !clip3DAlongU(w0, w1, pl, 0.0, pl.length)) {
             continue;
           }
-          std::array<double, 2> cq0{
-              pl.u_offset + dot3(sub3(cw0, pl.origin), pl.tangent_u),
-              dot3(sub3(cw0, pl.origin), pl.up_v),
-          };
-          std::array<double, 2> cq1{
-              pl.u_offset + dot3(sub3(cw1, pl.origin), pl.tangent_u),
-              dot3(sub3(cw1, pl.origin), pl.up_v),
-          };
-          if (!clip2DSegmentU(cq0, cq1, half_split_u, 1e12)) continue;
-          q0 = cq0;
-          q1 = cq1;
+          pushProjectedEdge(w0, w1, pl, inst);
         }
-
-        const double dx = q1[0] - q0[0];
-        const double dy = q1[1] - q0[1];
-        if ((dx * dx + dy * dy) < 1e-4) continue;
-
-        format::Segment2DRecord seg{};
-        seg.x0 = q0[0] * x_sign;
-        seg.y0 = q0[1];
-        seg.x1 = q1[0] * x_sign;
-        seg.y1 = q1[1];
-        seg.rgba = inst.rgba;
-        seg.layer_id = inst.layer_id;
-        seg.entity_id = inst.node_id;
-        seg.style_flags = 3u << format::kStyleLineweightShift;
-        out_segments.push_back(seg);
       }
     }
+  }
+
+  // 3) Build shaded section triangles in raw section space and run Z-buffer hidden-line classification
+  if (options.live_scene != nullptr && !cancel_flag.load(std::memory_order_relaxed)) {
+    std::vector<RawShadeTri> tris;
+    buildShadedTriangles(options, hidden_set, cancel_flag, tris, false, /*apply_post_clips=*/false);
+    if (!cancel_flag.load(std::memory_order_relaxed) && !tris.empty()) {
+      classifyHiddenSegmentsWithZBuffer(segs_z, tris, out_segments);
+    } else {
+      out_segments.reserve(segs_z.size());
+      for (const auto& s : segs_z) out_segments.push_back(s.seg);
+    }
+    if (out_shaded_tris != nullptr) {
+      *out_shaded_tris = std::move(tris);
+    }
+  } else {
+    out_segments.reserve(segs_z.size());
+    for (const auto& s : segs_z) out_segments.push_back(s.seg);
   }
 
   out_cut_loops = stitchCutLoops(cut_groups);
@@ -1193,11 +1286,169 @@ uint32_t applyMatteLighting(uint32_t base_rgba, const Vec3& v0, const Vec3& v1, 
 
 }  // namespace
 
+void clipTrianglesDetailCircle(std::vector<RawShadeTri>& tris,
+                               const DetailClipParams& clip) {
+  if (!clip.enabled || clip.radius_mm <= 1e-6 || tris.empty()) return;
+  const double cx = clip.center_x_mm;
+  const double cy = clip.center_y_mm;
+  const double r = clip.radius_mm;
+  const double r2 = r * r;
+
+  std::vector<RawShadeTri> out;
+  out.reserve(tris.size());
+  for (const auto& t : tris) {
+    const double tminx = std::min({t.x0, t.x1, t.x2});
+    const double tmaxx = std::max({t.x0, t.x1, t.x2});
+    const double tminy = std::min({t.y0, t.y1, t.y2});
+    const double tmaxy = std::max({t.y0, t.y1, t.y2});
+    if (tmaxx < cx - r || tminx > cx + r || tmaxy < cy - r || tminy > cy + r) {
+      continue;
+    }
+    const double d0 = (t.x0 - cx) * (t.x0 - cx) + (t.y0 - cy) * (t.y0 - cy);
+    const double d1 = (t.x1 - cx) * (t.x1 - cx) + (t.y1 - cy) * (t.y1 - cy);
+    const double d2 = (t.x2 - cx) * (t.x2 - cx) + (t.y2 - cy) * (t.y2 - cy);
+    if (d0 <= r2 && d1 <= r2 && d2 <= r2) {
+      out.push_back(t);
+      continue;
+    }
+    std::vector<Vec3> poly{
+        {t.x0, t.y0, t.z0},
+        {t.x1, t.y1, t.z1},
+        {t.x2, t.y2, t.z2},
+    };
+    clipPoly2DCircleApprox(poly, cx, cy, r);
+    for (size_t k = 1; k + 1 < poly.size(); ++k) {
+      const auto& a = poly[0];
+      const auto& b = poly[k];
+      const auto& c = poly[k + 1];
+      const double area2 =
+          std::abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]));
+      if (area2 < 1e-4) continue;
+      out.push_back({a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2],
+                     (a[2] + b[2] + c[2]) / 3.0, area2, t.rgba, t.entity_id, t.layer_id});
+    }
+  }
+  tris.swap(out);
+}
+
+void applyBreakViewCompressionToTriangles(std::vector<RawShadeTri>& tris,
+                                          const BreakViewParams& brk) {
+  if (brk.axis == BreakAxis::None || brk.intervals.empty() || tris.empty()) return;
+
+  std::vector<BreakInterval> intervals;
+  intervals.reserve(brk.intervals.size());
+  for (const auto& iv : brk.intervals) {
+    if (std::isfinite(iv.start_mm) && std::isfinite(iv.end_mm) &&
+        iv.end_mm > iv.start_mm + 1e-6) {
+      intervals.push_back(iv);
+    }
+  }
+  if (intervals.empty()) return;
+
+  std::sort(intervals.begin(), intervals.end(),
+            [](const BreakInterval& a, const BreakInterval& b) {
+              return a.start_mm < b.start_mm;
+            });
+
+  std::vector<BreakInterval> merged;
+  for (const auto& iv : intervals) {
+    if (merged.empty() || iv.start_mm > merged.back().end_mm) {
+      merged.push_back(iv);
+    } else {
+      merged.back().end_mm = std::max(merged.back().end_mm, iv.end_mm);
+    }
+  }
+
+  struct Band {
+    double lo;
+    double hi;
+    double shift;
+  };
+  const double gap = std::max(0.0, brk.gap_mm);
+  const double neg_inf = -std::numeric_limits<double>::infinity();
+  const double pos_inf = std::numeric_limits<double>::infinity();
+  std::vector<Band> bands;
+  bands.reserve(merged.size() + 1);
+
+  double cur_lo = neg_inf;
+  double cum_shift = 0.0;
+  for (const auto& iv : merged) {
+    bands.push_back({cur_lo, iv.start_mm, cum_shift});
+    cur_lo = iv.end_mm;
+    const double eff_gap = std::min(gap, iv.end_mm - iv.start_mm);
+    cum_shift += (iv.end_mm - iv.start_mm) - eff_gap;
+  }
+  bands.push_back({cur_lo, pos_inf, cum_shift});
+
+  const int axis_idx = (brk.axis == BreakAxis::X) ? 0 : 1;
+
+  auto clipBand = [&](std::vector<Vec3>& poly, double bound, bool keep_greater) {
+    if (poly.empty()) return;
+    std::vector<Vec3> res;
+    res.reserve(poly.size() + 2);
+    const auto eval = [&](const Vec3& p) -> double {
+      return keep_greater ? (p[axis_idx] - bound) : (bound - p[axis_idx]);
+    };
+    Vec3 prev = poly.back();
+    double prev_d = eval(prev);
+    bool prev_in = prev_d >= -1e-7;
+    for (const auto& cur : poly) {
+      const double cur_d = eval(cur);
+      const bool cur_in = cur_d >= -1e-7;
+      if (cur_in != prev_in) {
+        const double denom = prev_d - cur_d;
+        const double t = std::abs(denom) > 1e-12 ? std::clamp(prev_d / denom, 0.0, 1.0) : 0.0;
+        res.push_back(add3(prev, scale3(sub3(cur, prev), t)));
+      }
+      if (cur_in) res.push_back(cur);
+      prev = cur;
+      prev_d = cur_d;
+      prev_in = cur_in;
+    }
+    poly.swap(res);
+  };
+
+  std::vector<RawShadeTri> out;
+  out.reserve(tris.size());
+  for (const auto& t : tris) {
+    const double c0 = axis_idx == 0 ? t.x0 : t.y0;
+    const double c1 = axis_idx == 0 ? t.x1 : t.y1;
+    const double c2 = axis_idx == 0 ? t.x2 : t.y2;
+    const double tri_min = std::min({c0, c1, c2});
+    const double tri_max = std::max({c0, c1, c2});
+
+    for (const auto& b : bands) {
+      if (tri_max < b.lo - 1e-7 || tri_min > b.hi + 1e-7) continue;
+      std::vector<Vec3> poly{
+          {t.x0, t.y0, t.z0},
+          {t.x1, t.y1, t.z1},
+          {t.x2, t.y2, t.z2},
+      };
+      if (std::isfinite(b.lo)) clipBand(poly, b.lo, true);
+      if (std::isfinite(b.hi)) clipBand(poly, b.hi, false);
+      if (poly.size() < 3) continue;
+      for (auto& v : poly) v[axis_idx] -= b.shift;
+      for (size_t k = 1; k + 1 < poly.size(); ++k) {
+        const auto& p0 = poly[0];
+        const auto& p1 = poly[k];
+        const auto& p2 = poly[k + 1];
+        const double area2 = std::abs(
+            (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]));
+        if (area2 < 1e-4) continue;
+        out.push_back({p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], p2[0], p2[1], p2[2],
+                       (p0[2] + p1[2] + p2[2]) / 3.0, area2, t.rgba, t.entity_id, t.layer_id});
+      }
+    }
+  }
+  tris.swap(out);
+}
+
 void buildShadedTriangles(const ProjectionOptions& options,
                           const std::unordered_set<uint32_t>& hidden_set,
                           const std::atomic<bool>& cancel_flag,
                           std::vector<RawShadeTri>& out_tris,
-                          bool /*for_zbuffer_only*/) {
+                          bool /*for_zbuffer_only*/,
+                          bool apply_post_clips) {
   out_tris.clear();
   if (!options.live_scene) return;
   if (cancel_flag.load(std::memory_order_relaxed)) return;
@@ -1225,67 +1476,24 @@ void buildShadedTriangles(const ProjectionOptions& options,
     };
   };
 
-  // Optional true 3D section cutting planes (matching runSectionProjection)
-  struct ShadeSectionPlane {
-    Vec3 origin;
-    Vec3 tangent_u;
-    Vec3 normal;
-    Vec3 up_v;
-    double length;
-    double u_offset;
-  };
+  // Optional true 3D section cutting planes (shared helper matching runSectionProjection)
   const auto& sec = options.section;
   const bool use_section = (sec.kind != SectionKind::None && sec.cutting_polyline.size() >= 2);
   const bool sec_has_depth = sec.depth_mm > 1e-6;
+  const bool is_half = (sec.kind == SectionKind::Half);
   const double sec_x_sign = sec.flip ? -1.0 : 1.0;
-  std::vector<ShadeSectionPlane> sec_planes;
+  std::vector<SectionPlaneSeg> sec_planes;
+  SectionBasis sec_basis;
+  double half_split_u = 0.0;
   if (use_section) {
     const Mat3Basis parent = orthonormalizeMatrixRows(sec.parent_view_matrix);
-    const double ptx = sec.parent_view_matrix[3];
-    const double pty = sec.parent_view_matrix[7];
-    const double ptz = sec.parent_view_matrix[11];
-    auto parentToWorld = [&](double px, double py) -> Vec3 {
-      return add3(add3(scale3(parent.u, px - ptx), scale3(parent.v, py - pty)),
-                  scale3(parent.w, -ptz));
-    };
+    sec_planes = buildSectionPlanes(parent, sec);
+    sec_basis = computeSectionFrame(parent, sec_planes, sec);
     double u_cursor = 0.0;
-    for (size_t i = 0; i + 1 < sec.cutting_polyline.size(); ++i) {
-      const auto& p0 = sec.cutting_polyline[i];
-      const auto& p1 = sec.cutting_polyline[i + 1];
-      const double dx = p1[0] - p0[0];
-      const double dy = p1[1] - p0[1];
-      const double len = std::hypot(dx, dy);
-      if (len < 1e-6) continue;
-      Vec3 o = parentToWorld(p0[0], p0[1]);
-      Vec3 tw = normalize3(add3(scale3(parent.u, dx), scale3(parent.v, dy)), parent.u);
-      Vec3 nw = normalize3(cross3(tw, parent.w), parent.v);
-      if (sec.flip) nw = scale3(nw, -1.0);
-      sec_planes.push_back({o, tw, nw, parent.w, len, u_cursor});
-      u_cursor += len;
-    }
+    for (const auto& pl : sec_planes) u_cursor += pl.length;
+    half_split_u = 0.5 * u_cursor;
   }
   const bool is_multi_seg = sec_planes.size() > 1;
-
-  const bool use_detail = options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6;
-  const double det_cx = options.detail_clip.center_x_mm;
-  const double det_cy = options.detail_clip.center_y_mm;
-  const double det_r = options.detail_clip.radius_mm;
-  const double det_r2 = det_r * det_r;
-
-  const bool use_break = options.break_view.axis != BreakAxis::None &&
-                         !options.break_view.intervals.empty();
-  auto shiftBreakCoord = [&](double coord) -> double {
-    double shift = 0.0;
-    for (const auto& iv : options.break_view.intervals) {
-      const double lo = std::min(iv.start_mm, iv.end_mm);
-      const double hi = std::max(iv.start_mm, iv.end_mm);
-      const double span = hi - lo;
-      if (span > options.break_view.gap_mm && coord > hi) {
-        shift += (span - options.break_view.gap_mm);
-      }
-    }
-    return coord - shift;
-  };
 
   constexpr size_t kMaxTris = 600000;
   constexpr size_t kCollectCap = 1200000;
@@ -1293,53 +1501,11 @@ void buildShadedTriangles(const ProjectionOptions& options,
   std::vector<RawShadeTri> tris;
   tris.reserve(8192);
 
-  auto emitProjectedTri = [&](const Vec3& p0, const Vec3& p1, const Vec3& p2,
+  auto emitProjectedTri = [&](const Vec3& v0, const Vec3& v1, const Vec3& v2,
                               uint32_t base_rgba, uint32_t node_id, uint32_t layer_id) {
     if (tris.size() >= kCollectCap) return;
-
-    Vec3 v0 = p0, v1 = p1, v2 = p2;
-    if (use_break) {
-      if (options.break_view.axis == BreakAxis::X) {
-        v0[0] = shiftBreakCoord(v0[0]);
-        v1[0] = shiftBreakCoord(v1[0]);
-        v2[0] = shiftBreakCoord(v2[0]);
-      } else {
-        v0[1] = shiftBreakCoord(v0[1]);
-        v1[1] = shiftBreakCoord(v1[1]);
-        v2[1] = shiftBreakCoord(v2[1]);
-      }
-    }
-
-    if (use_detail) {
-      const double tminx = std::min({v0[0], v1[0], v2[0]});
-      const double tmaxx = std::max({v0[0], v1[0], v2[0]});
-      const double tminy = std::min({v0[1], v1[1], v2[1]});
-      const double tmaxy = std::max({v0[1], v1[1], v2[1]});
-      if (tmaxx < det_cx - det_r || tminx > det_cx + det_r ||
-          tmaxy < det_cy - det_r || tminy > det_cy + det_r) {
-        return;
-      }
-      const double d0 = (v0[0] - det_cx) * (v0[0] - det_cx) + (v0[1] - det_cy) * (v0[1] - det_cy);
-      const double d1 = (v1[0] - det_cx) * (v1[0] - det_cx) + (v1[1] - det_cy) * (v1[1] - det_cy);
-      const double d2 = (v2[0] - det_cx) * (v2[0] - det_cx) + (v2[1] - det_cy) * (v2[1] - det_cy);
-      if (d0 > det_r2 || d1 > det_r2 || d2 > det_r2) {
-        const uint32_t lit_rgba = applyMatteLighting(base_rgba, v0, v1, v2);
-        std::vector<Vec3> poly{v0, v1, v2};
-        clipPoly2DCircleApprox(poly, det_cx, det_cy, det_r);
-        for (size_t k = 1; k + 1 < poly.size() && tris.size() < kCollectCap; ++k) {
-          const auto& a = poly[0];
-          const auto& b = poly[k];
-          const auto& c = poly[k + 1];
-          const double area2 = std::abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]));
-          if (area2 < 1e-4) continue;
-          tris.push_back({a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2],
-                          (a[2] + b[2] + c[2]) / 3.0, area2, lit_rgba, node_id, layer_id});
-        }
-        return;
-      }
-    }
-
-    const double area2 = std::abs((v1[0] - v0[0]) * (v2[1] - v0[1]) - (v2[0] - v0[0]) * (v1[1] - v0[1]));
+    const double area2 =
+        std::abs((v1[0] - v0[0]) * (v2[1] - v0[1]) - (v2[0] - v0[0]) * (v1[1] - v0[1]));
     if (area2 < 1e-4) return;
     const uint32_t lit_rgba = applyMatteLighting(base_rgba, v0, v1, v2);
     tris.push_back({v0[0], v0[1], v0[2], v1[0], v1[1], v1[2], v2[0], v2[1], v2[2],
@@ -1371,7 +1537,7 @@ void buildShadedTriangles(const ProjectionOptions& options,
         const Vec3 w1 = xform(inst.matrix.data(), lp1.X(), lp1.Y(), lp1.Z());
         const Vec3 w2 = xform(inst.matrix.data(), lp2.X(), lp2.Y(), lp2.Z());
 
-        if (options.z_cut.enabled) {
+        if (!use_section && options.z_cut.enabled) {
           const double wz_min = std::min({w0[2], w1[2], w2[2]});
           const double wz_max = std::max({w0[2], w1[2], w2[2]});
           if (wz_max < options.z_cut.z_min_mm || wz_min > options.z_cut.z_max_mm) continue;
@@ -1379,27 +1545,62 @@ void buildShadedTriangles(const ProjectionOptions& options,
 
         if (use_section && !sec_planes.empty()) {
           for (const auto& pl : sec_planes) {
-            std::vector<Vec3> poly{w0, w1, w2};
-            clipPoly3DHalfSpace(poly, pl.origin, pl.normal, 0.0, true);
-            if (sec_has_depth) {
-              clipPoly3DHalfSpace(poly, pl.origin, pl.normal, sec.depth_mm, false);
-            }
-            if (is_multi_seg) {
-              clipPoly3DHalfSpace(poly, pl.origin, pl.tangent_u, 0.0, true);
-              clipPoly3DHalfSpace(poly, pl.origin, pl.tangent_u, pl.length, false);
-            }
-            if (poly.size() < 3) continue;
-            auto toSecView = [&](const Vec3& wp) -> Vec3 {
-              const Vec3 rel = sub3(wp, pl.origin);
-              const double u = (dot3(rel, pl.tangent_u) + pl.u_offset) * sec_x_sign;
-              const double v = dot3(rel, pl.up_v);
-              const double d = dot3(rel, pl.normal);
-              return {u, v, -d};  // Larger z = closer to cut plane (viewer)
-            };
-            const Vec3 p0 = toSecView(poly[0]);
-            for (size_t k = 1; k + 1 < poly.size(); ++k) {
-              emitProjectedTri(p0, toSecView(poly[k]), toSecView(poly[k + 1]),
-                               inst.rgba, inst.node_id, inst.layer_id);
+            if (is_half) {
+              // Uncut exterior half: u <= half_split_u
+              std::vector<Vec3> uncut{w0, w1, w2};
+              clipPoly3DHalfSpace(uncut, pl.origin, pl.tangent_u, half_split_u - pl.u_offset, false);
+              if (is_multi_seg) {
+                clipPoly3DHalfSpace(uncut, pl.origin, pl.tangent_u, 0.0, true);
+              }
+              if (uncut.size() >= 3) {
+                const Vec3 p0 = projectPointToSectionView(uncut[0], pl, sec_basis, sec_x_sign);
+                for (size_t k = 1; k + 1 < uncut.size(); ++k) {
+                  emitProjectedTri(
+                      p0,
+                      projectPointToSectionView(uncut[k], pl, sec_basis, sec_x_sign),
+                      projectPointToSectionView(uncut[k + 1], pl, sec_basis, sec_x_sign),
+                      inst.rgba, inst.node_id, inst.layer_id);
+                }
+              }
+              // Sectioned interior half: u >= half_split_u + depth half-space
+              std::vector<Vec3> cut{w0, w1, w2};
+              clipPoly3DHalfSpace(cut, pl.origin, pl.normal, 0.0, true);
+              if (sec_has_depth) {
+                clipPoly3DHalfSpace(cut, pl.origin, pl.normal, sec.depth_mm, false);
+              }
+              clipPoly3DHalfSpace(cut, pl.origin, pl.tangent_u, half_split_u - pl.u_offset, true);
+              if (is_multi_seg) {
+                clipPoly3DHalfSpace(cut, pl.origin, pl.tangent_u, pl.length, false);
+              }
+              if (cut.size() >= 3) {
+                const Vec3 p0 = projectPointToSectionView(cut[0], pl, sec_basis, sec_x_sign);
+                for (size_t k = 1; k + 1 < cut.size(); ++k) {
+                  emitProjectedTri(
+                      p0,
+                      projectPointToSectionView(cut[k], pl, sec_basis, sec_x_sign),
+                      projectPointToSectionView(cut[k + 1], pl, sec_basis, sec_x_sign),
+                      inst.rgba, inst.node_id, inst.layer_id);
+                }
+              }
+            } else {
+              std::vector<Vec3> poly{w0, w1, w2};
+              clipPoly3DHalfSpace(poly, pl.origin, pl.normal, 0.0, true);
+              if (sec_has_depth) {
+                clipPoly3DHalfSpace(poly, pl.origin, pl.normal, sec.depth_mm, false);
+              }
+              if (is_multi_seg) {
+                clipPoly3DHalfSpace(poly, pl.origin, pl.tangent_u, 0.0, true);
+                clipPoly3DHalfSpace(poly, pl.origin, pl.tangent_u, pl.length, false);
+              }
+              if (poly.size() < 3) continue;
+              const Vec3 p0 = projectPointToSectionView(poly[0], pl, sec_basis, sec_x_sign);
+              for (size_t k = 1; k + 1 < poly.size(); ++k) {
+                emitProjectedTri(
+                    p0,
+                    projectPointToSectionView(poly[k], pl, sec_basis, sec_x_sign),
+                    projectPointToSectionView(poly[k + 1], pl, sec_basis, sec_x_sign),
+                    inst.rgba, inst.node_id, inst.layer_id);
+              }
             }
           }
         } else {
@@ -1412,6 +1613,11 @@ void buildShadedTriangles(const ProjectionOptions& options,
       if (tris.size() >= kCollectCap) break;
     }
     if (tris.size() >= kCollectCap) break;
+  }
+
+  if (apply_post_clips) {
+    clipTrianglesDetailCircle(tris, options.detail_clip);
+    applyBreakViewCompressionToTriangles(tris, options.break_view);
   }
 
   // Area-prioritized budget: NEVER drop random triangles via stride; keep largest faces!
@@ -1600,7 +1806,12 @@ void classifyHiddenSegmentsWithZBuffer(
 void writeShadedMeshFromTriangles(uint32_t view_id,
                                   std::vector<RawShadeTri>& tris,
                                   const std::filesystem::path& output_ed2d_path) {
-  if (tris.empty()) return;
+  const std::filesystem::path shade_path = output_ed2d_path.string() + ".shade";
+  if (tris.empty()) {
+    std::error_code rm_ec;
+    std::filesystem::remove(shade_path, rm_ec);
+    return;
+  }
 
   double min_x = std::numeric_limits<double>::infinity();
   double min_y = std::numeric_limits<double>::infinity();
@@ -1648,7 +1859,6 @@ void writeShadedMeshFromTriangles(uint32_t view_id,
     });
   }
 
-  const std::filesystem::path shade_path = output_ed2d_path.string() + ".shade";
   const std::filesystem::path tmp_path = shade_path.string() + ".tmp";
   {
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
@@ -1669,7 +1879,7 @@ void writeShadedMeshCompanion(const ProjectionOptions& options,
                               const std::atomic<bool>& cancel_flag) {
   std::vector<RawShadeTri> tris;
   buildShadedTriangles(options, hidden_set, cancel_flag, tris);
-  if (cancel_flag.load(std::memory_order_relaxed) || tris.empty()) return;
+  if (cancel_flag.load(std::memory_order_relaxed)) return;
   writeShadedMeshFromTriangles(options.view_id, tris, output_ed2d_path);
 }
 

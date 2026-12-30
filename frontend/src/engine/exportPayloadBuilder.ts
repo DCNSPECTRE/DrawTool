@@ -42,6 +42,8 @@ import {
   computeSheetViewportTransform,
   computeViewSheetRects,
   getSheetZoneRef,
+  getViewPivotMm,
+  modelToSheetPoint,
   type SheetLayoutGeometry,
   type SheetRectMm,
 } from "./sheetLayout";
@@ -176,7 +178,14 @@ export function buildExportOverlayPayload(
   const extraViews: NonNullable<VectorExportOverlayPayload["extraViews"]> = [];
   const viewTransformMap = new Map<
     number,
-    { originX: number; originY: number; scale: number; rect: SheetRectMm }
+    {
+      originX: number;
+      originY: number;
+      scale: number;
+      rect: SheetRectMm;
+      rotationDeg: number;
+      pivotMm: Point2DMm;
+    }
   >();
   let originX = 0;
   let originY = 0;
@@ -187,7 +196,8 @@ export function buildExportOverlayPayload(
     vtOrigin: Point2DMm,
     vtScale: number,
     clipRectMm: [number, number, number, number],
-    vr: SheetRectMm
+    vr: SheetRectMm,
+    pivotMm: Point2DMm
   ): VectorExportViewTransform => {
     const isCircularDetail = v.kind === "detail" && v.detailBoundaryStyle !== "rectangle";
     const clipCircleMm: [number, number, number] | undefined = isCircularDetail
@@ -209,6 +219,7 @@ export function buildExportOverlayPayload(
       originMm: [vtOrigin.x, vtOrigin.y],
       scale: vtScale,
       rotationDeg: v.rotationDeg ?? 0,
+      rotCenterMm: [pivotMm.x, pivotMm.y],
       displayStyle: v.displayStyle ?? "wireframe_color",
       clipRectMm,
       ...(clipCircleMm ? { clipCircleMm } : {}),
@@ -250,8 +261,16 @@ export function buildExportOverlayPayload(
     scale = vt.scale;
 
     if (activeView) {
-      viewTransform = buildViewExportTransform(activeView, vt.originMm, vt.scale, vt.clipRectMm, vr);
-      viewTransformMap.set(activeView.id, { originX, originY, scale, rect: vr });
+      const pivotMm = getViewPivotMm(activeView, options?.modelBbox2d);
+      viewTransform = buildViewExportTransform(activeView, vt.originMm, vt.scale, vt.clipRectMm, vr, pivotMm);
+      viewTransformMap.set(activeView.id, {
+        originX,
+        originY,
+        scale,
+        rect: vr,
+        rotationDeg: activeView.rotationDeg ?? 0,
+        pivotMm,
+      });
     } else {
       viewTransform = {
         originMm: [originX, originY],
@@ -266,17 +285,20 @@ export function buildExportOverlayPayload(
       const svRect = viewRects.get(sv.id) ?? layout.viewportRect;
       const svBbox = options?.viewBboxes?.get(sv.id);
       const svVt = computeSheetViewportTransform(layout, sv, svBbox, svRect);
+      const svPivot = getViewPivotMm(sv, svBbox);
       if (!activeView || sv.id !== activeView.id) {
         viewTransformMap.set(sv.id, {
           originX: svVt.originMm.x,
           originY: svVt.originMm.y,
           scale: svVt.scale,
           rect: svRect,
+          rotationDeg: sv.rotationDeg ?? 0,
+          pivotMm: svPivot,
         });
         if (sv.ed2dPath) {
           extraViews.push({
             ed2dPath: sv.ed2dPath,
-            viewTransform: buildViewExportTransform(sv, svVt.originMm, svVt.scale, svVt.clipRectMm, svRect),
+            viewTransform: buildViewExportTransform(sv, svVt.originMm, svVt.scale, svVt.clipRectMm, svRect, svPivot),
           });
         }
       }
@@ -673,17 +695,27 @@ export function buildExportOverlayPayload(
           const ptT = viewTransformMap.get(sv.parentViewId);
           if (ptT) {
             let refPt: Point2DMm = { x: ptT.rect.x + ptT.rect.width * 0.5, y: ptT.rect.y + ptT.rect.height * 0.5 };
+            const pView = doc.views.find((v) => v.id === sv.parentViewId);
             if (sv.kind === "detail" && sv.detailCenterMm) {
-              refPt = {
-                x: ptT.originX + sv.detailCenterMm.x * ptT.scale,
-                y: ptT.originY + sv.detailCenterMm.y * ptT.scale,
-              };
+              refPt = modelToSheetPoint(
+                sv.detailCenterMm,
+                { originMm: { x: ptT.originX, y: ptT.originY }, scale: ptT.scale },
+                ptT.pivotMm,
+                ptT.rotationDeg
+              );
             } else if (sv.cuttingPlanePolyline && sv.cuttingPlanePolyline.length >= 2) {
               const p0 = sv.cuttingPlanePolyline[0];
               const p1 = sv.cuttingPlanePolyline[sv.cuttingPlanePolyline.length - 1];
+              refPt = modelToSheetPoint(
+                { x: 0.5 * (p0.x + p1.x), y: 0.5 * (p0.y + p1.y) },
+                { originMm: { x: ptT.originX, y: ptT.originY }, scale: ptT.scale },
+                ptT.pivotMm,
+                ptT.rotationDeg
+              );
+            } else if (pView?.viewportRectMm) {
               refPt = {
-                x: ptT.originX + 0.5 * (p0.x + p1.x) * ptT.scale,
-                y: ptT.originY + 0.5 * (p0.y + p1.y) * ptT.scale,
+                x: ptT.rect.x + ptT.rect.width * 0.5,
+                y: ptT.rect.y + ptT.rect.height * 0.5,
               };
             }
             const zRef = getSheetZoneRef(
@@ -814,42 +846,68 @@ export function buildExportOverlayPayload(
       const hit = viewTransformMap.get(viewId);
       if (hit) return hit;
     }
-    return { originX, originY, scale };
+    const activeHit = activeView ? viewTransformMap.get(activeView.id) : undefined;
+    if (activeHit) return activeHit;
+    return {
+      originX,
+      originY,
+      scale,
+      rotationDeg: activeView?.rotationDeg ?? 0,
+      pivotMm: getViewPivotMm(activeView, options?.modelBbox2d),
+    };
   };
   const txFor = (viewId?: number) => {
     const vt = getVt(viewId);
-    return (p: Point2DMm): [number, number] => [vt.originX + p.x * vt.scale, vt.originY + p.y * vt.scale];
+    return (p: Point2DMm): [number, number] => {
+      if (mode !== "sheet") return [vt.originX + p.x * vt.scale, vt.originY + p.y * vt.scale];
+      const out = modelToSheetPoint(
+        p,
+        { originMm: { x: vt.originX, y: vt.originY }, scale: vt.scale },
+        vt.pivotMm,
+        vt.rotationDeg
+      );
+      return [out.x, out.y];
+    };
   };
   const tsFor = (viewId?: number) => {
     const vt = getVt(viewId);
     return (len: number): number => len * vt.scale;
   };
-  const tx = (p: Point2DMm): [number, number] => [originX + p.x * scale, originY + p.y * scale];
   const textHFor = (viewId: number | undefined, rawMm: number): number => {
     const s = getVt(viewId).scale;
     return mode === "sheet" ? Math.max(2.0, rawMm * s) : Math.max(1.5, rawMm);
   };
 
-  // Section cut-fill loops on active view
-  if (activeView?.cutLoops && activeView.cutLoops.length > 0) {
+  // Section cut-fill loops on all active sheet views (or active view in model mode)
+  const cutTargetViews =
+    mode === "sheet" && activeSheet
+      ? doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed)
+      : activeView
+      ? [activeView]
+      : [];
+  for (const cv of cutTargetViews) {
+    if (!cv.cutLoops || cv.cutLoops.length === 0) continue;
+    const cvTx = txFor(cv.id);
+    const cvScale = Math.max(getVt(cv.id).scale, 1e-4);
+    const hatchScale = mode === "sheet" ? Math.max(0.5, 2.5 / (3.5 * cvScale)) : 20.0;
     const pat =
-      activeView.zCut.cutFillHatchPattern === "CROSS"
+      cv.zCut.cutFillHatchPattern === "CROSS"
         ? "ANSI32"
-        : activeView.zCut.cutFillHatchPattern;
-    for (const loop of activeView.cutLoops) {
+        : cv.zCut.cutFillHatchPattern;
+    for (const loop of cv.cutLoops) {
       const boundary = loop.points.map(([x, y]) => ({ x, y }));
-      const rgba = activeView.zCut.cutFillRgba || loop.rgba;
+      const rgba = cv.zCut.cutFillRgba || loop.rgba;
       polygons.push({
-        points: boundary.map(tx),
+        points: boundary.map(cvTx),
         fillRgba: pat === "SOLID" ? rgba : null,
         strokeRgba: rgba,
         layerId: 0,
       });
       if (pat !== "SOLID") {
-        const segs = generateHatchLines(boundary, pat, 2.0, 45);
+        const segs = generateHatchLines(boundary, pat, hatchScale, 45);
         for (const s of segs) {
-          const [x0, y0] = tx(s.p0);
-          const [x1, y1] = tx(s.p1);
+          const [x0, y0] = cvTx(s.p0);
+          const [x1, y1] = cvTx(s.p1);
           lines.push({
             x0,
             y0,
@@ -1284,24 +1342,26 @@ export function buildExportOverlayPayload(
     }
   }
 
-  // Break view zigzag lines
-  if (
-    activeView?.breakAxis &&
-    activeView.breakIntervals &&
-    activeView.breakIntervals.length > 0 &&
-    options?.modelBbox2d
-  ) {
+  // Break view zigzag lines across all active sheet views (or active view in model mode)
+  const breakLineRgba = mode === "sheet" ? COLOR_DARK : COLOR_BREAK;
+  for (const bv of cutTargetViews) {
+    if (!bv.breakAxis || !bv.breakIntervals || bv.breakIntervals.length === 0) continue;
+    const bvBbox =
+      options?.viewBboxes?.get(bv.id) ??
+      (bv.id === activeView?.id ? options?.modelBbox2d : undefined);
+    if (!bvBbox) continue;
+    const bvTx = txFor(bv.id);
     const brk = buildBreakLinesGeometry(
-      options.modelBbox2d,
-      activeView.breakAxis,
-      activeView.breakIntervals,
-      activeView.breakGapMm ?? 5
+      bvBbox,
+      bv.breakAxis,
+      bv.breakIntervals,
+      bv.breakGapMm ?? 5
     );
     for (const pl of brk.polylines) {
       polylines.push({
-        points: pl.map(tx),
+        points: pl.map(bvTx),
         closed: false,
-        rgba: COLOR_BREAK,
+        rgba: breakLineRgba,
         layerId: 0,
         lineweightMm: 0.35,
         linetype: "Continuous",
@@ -1586,23 +1646,25 @@ export function buildExportOverlayPayload(
   }
 
   for (const cm of doc.centerMarks ?? []) {
-    const cmVt = getVt(cm.viewId);
+    const cmTx = txFor(cm.viewId);
     const prims = buildCenterMarkPrimitives(cm);
     for (const l of prims.lines) {
+      const [x0, y0] = cmTx(l.p0);
+      const [x1, y1] = cmTx(l.p1);
       lines.push({
-        x0: cmVt.originX + l.p0.x * cmVt.scale, y0: cmVt.originY + l.p0.y * cmVt.scale,
-        x1: cmVt.originX + l.p1.x * cmVt.scale, y1: cmVt.originY + l.p1.y * cmVt.scale,
+        x0, y0, x1, y1,
         rgba: COLOR_MUTED, layerId: cm.layerId, lineweightMm: 0.18, linetype: "Center",
       });
     }
   }
   for (const cl of doc.centerlines ?? []) {
-    const clVt = getVt(cl.viewId);
+    const clTx = txFor(cl.viewId);
     const prims = buildCenterlinePrimitives(cl);
     for (const l of prims.lines) {
+      const [x0, y0] = clTx(l.p0);
+      const [x1, y1] = clTx(l.p1);
       lines.push({
-        x0: clVt.originX + l.p0.x * clVt.scale, y0: clVt.originY + l.p0.y * clVt.scale,
-        x1: clVt.originX + l.p1.x * clVt.scale, y1: clVt.originY + l.p1.y * clVt.scale,
+        x0, y0, x1, y1,
         rgba: COLOR_MUTED, layerId: cl.layerId, lineweightMm: 0.18, linetype: "Center",
       });
     }

@@ -321,9 +321,70 @@ export interface SheetViewportTransformResult {
   clipRectMm: [number, number, number, number];
 }
 
+export function getViewPivotMm(
+  view?: Pick<DrawingView, "kind" | "detailCenterMm">,
+  modelBbox2d?: readonly [number, number, number, number]
+): Point2DMm {
+  if (view?.kind === "detail" && view.detailCenterMm) {
+    return { x: view.detailCenterMm.x, y: view.detailCenterMm.y };
+  }
+  if (modelBbox2d && modelBbox2d[2] > modelBbox2d[0] && modelBbox2d[3] > modelBbox2d[1]) {
+    return {
+      x: 0.5 * (modelBbox2d[0] + modelBbox2d[2]),
+      y: 0.5 * (modelBbox2d[1] + modelBbox2d[3]),
+    };
+  }
+  return { x: 0, y: 0 };
+}
+
+export function rotatePointAround(
+  pt: Point2DMm,
+  pivot: Point2DMm,
+  rotationDeg: number
+): Point2DMm {
+  if (Math.abs(rotationDeg) < 1e-6) return { x: pt.x, y: pt.y };
+  const rad = (rotationDeg * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  const dx = pt.x - pivot.x;
+  const dy = pt.y - pivot.y;
+  return {
+    x: pivot.x + dx * c - dy * s,
+    y: pivot.y + dx * s + dy * c,
+  };
+}
+
+export function modelToSheetPoint(
+  pt: Point2DMm,
+  vt: { originMm: Point2DMm; scale: number },
+  pivotMm: Point2DMm,
+  rotationDeg = 0
+): Point2DMm {
+  const rot = rotatePointAround(pt, pivotMm, rotationDeg);
+  return {
+    x: vt.originMm.x + rot.x * vt.scale,
+    y: vt.originMm.y + rot.y * vt.scale,
+  };
+}
+
+export function sheetToModelPoint(
+  sheetPt: Point2DMm,
+  vt: { originMm: Point2DMm; scale: number },
+  pivotMm: Point2DMm,
+  rotationDeg = 0
+): Point2DMm {
+  const s = Math.max(vt.scale, 1e-6);
+  const unscaled: Point2DMm = {
+    x: (sheetPt.x - vt.originMm.x) / s,
+    y: (sheetPt.y - vt.originMm.y) / s,
+  };
+  return rotatePointAround(unscaled, pivotMm, -rotationDeg);
+}
+
 export function computeSheetViewportTransform(
   layout: SheetLayoutGeometry,
-  activeView?: Pick<DrawingView, "scale" | "viewportRectMm">,
+  activeView?: Pick<DrawingView, "scale" | "viewportRectMm"> &
+    Partial<Pick<DrawingView, "kind" | "detailCenterMm" | "detailRadiusMm">>,
   modelBbox2d?: readonly [number, number, number, number],
   rectOverride?: SheetRectMm
 ): SheetViewportTransformResult {
@@ -332,7 +393,13 @@ export function computeSheetViewportTransform(
   let originY = vr.y + vr.height * 0.5;
   let scale = activeView?.scale && activeView.scale > 0 ? activeView.scale : 0.01;
 
-  if (modelBbox2d && modelBbox2d[2] > modelBbox2d[0] && modelBbox2d[3] > modelBbox2d[1]) {
+  const isDetailWithCenter = activeView?.kind === "detail" && Boolean(activeView.detailCenterMm);
+  if (isDetailWithCenter && activeView?.detailCenterMm) {
+    const cx = activeView.detailCenterMm.x;
+    const cy = activeView.detailCenterMm.y;
+    originX = vr.x + vr.width * 0.5 - cx * scale;
+    originY = vr.y + vr.height * 0.5 - cy * scale;
+  } else if (modelBbox2d && modelBbox2d[2] > modelBbox2d[0] && modelBbox2d[3] > modelBbox2d[1]) {
     const spanX = Math.max(modelBbox2d[2] - modelBbox2d[0], 1e-3);
     const spanY = Math.max(modelBbox2d[3] - modelBbox2d[1], 1e-3);
     const fitScale = Math.min((vr.width * 0.92) / spanX, (vr.height * 0.92) / spanY);
@@ -350,13 +417,29 @@ export function computeSheetViewportTransform(
   };
 }
 
+export function computeDetailFrameSizeForScale(
+  detailRadiusMm: number,
+  scale: number,
+  minMm = 20
+): { width: number; height: number } {
+  const s = Math.max(1e-4, scale);
+  const d = Math.max(minMm, Number((Math.max(1, detailRadiusMm) * 2 * s).toFixed(2)));
+  return { width: d, height: d };
+}
+
 export function computeViewFrameSizeForScale(
   modelBbox2d: readonly [number, number, number, number],
   scale: number,
-  minMm = 28
+  minMm = 28,
+  rotationDeg = 0
 ): { width: number; height: number } {
-  const spanX = Math.max(modelBbox2d[2] - modelBbox2d[0], 1e-3);
-  const spanY = Math.max(modelBbox2d[3] - modelBbox2d[1], 1e-3);
+  const rawX = Math.max(modelBbox2d[2] - modelBbox2d[0], 1e-3);
+  const rawY = Math.max(modelBbox2d[3] - modelBbox2d[1], 1e-3);
+  const rad = (rotationDeg * Math.PI) / 180;
+  const ac = Math.abs(Math.cos(rad));
+  const as = Math.abs(Math.sin(rad));
+  const spanX = rawX * ac + rawY * as;
+  const spanY = rawX * as + rawY * ac;
   const s = Math.max(1e-4, scale);
   return {
     width: Math.max(minMm, Number((spanX * s * 1.12 + 8).toFixed(2))),
@@ -368,11 +451,12 @@ export function resizeViewRectKeepingCenter(
   rect: SheetRectMm,
   modelBbox2d: readonly [number, number, number, number],
   nextScale: number,
-  minMm = 28
+  minMm = 28,
+  rotationDeg = 0
 ): SheetRectMm {
   const cx = rect.x + rect.width * 0.5;
   const cy = rect.y + rect.height * 0.5;
-  const sz = computeViewFrameSizeForScale(modelBbox2d, nextScale, minMm);
+  const sz = computeViewFrameSizeForScale(modelBbox2d, nextScale, minMm, rotationDeg);
   return {
     x: Number((cx - sz.width * 0.5).toFixed(2)),
     y: Number((cy - sz.height * 0.5).toFixed(2)),

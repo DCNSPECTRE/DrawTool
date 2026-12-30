@@ -62,6 +62,12 @@ void clipSegmentsDetailCircle(std::vector<format::Segment2DRecord>& segs,
 void applyBreakViewCompression(std::vector<format::Segment2DRecord>& segs,
                                const BreakViewParams& brk);
 
+void clipTrianglesDetailCircle(std::vector<RawShadeTri>& tris,
+                               const DetailClipParams& clip);
+
+void applyBreakViewCompressionToTriangles(std::vector<RawShadeTri>& tris,
+                                          const BreakViewParams& brk);
+
 bool runSectionProjection(const CachedScene& scene,
                           const ProjectionOptions& options,
                           const std::unordered_set<uint32_t>& hidden_set,
@@ -69,7 +75,8 @@ bool runSectionProjection(const CachedScene& scene,
                           std::vector<format::Segment2DRecord>& out_segments,
                           std::vector<CutSectionLoop>& out_cut_loops,
                           std::string& out_cut_loops_json,
-                          bool& out_cancelled);
+                          bool& out_cancelled,
+                          std::vector<RawShadeTri>* out_shaded_tris = nullptr);
 
 std::string serializeCutLoopsJson(const std::vector<CutSectionLoop>& loops);
 
@@ -83,7 +90,8 @@ void buildShadedTriangles(const ProjectionOptions& options,
                           const std::unordered_set<uint32_t>& hidden_set,
                           const std::atomic<bool>& cancel_flag,
                           std::vector<RawShadeTri>& out_tris,
-                          bool for_zbuffer_only = false);
+                          bool for_zbuffer_only = false,
+                          bool apply_post_clips = true);
 
 void classifyHiddenSegmentsWithZBuffer(
     std::vector<SegmentWithZ>& segs_with_z,

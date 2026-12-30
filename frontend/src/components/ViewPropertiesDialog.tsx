@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import { computeSheetLayout, computeViewFrameSizeForScale } from "@/engine/sheetLayout";
+import { buildSectionViewMatrix } from "@/engine/derivedViewGeometry";
+import {
+  computeSheetLayout,
+  computeViewFrameSizeForScale,
+  resizeViewRectKeepingCenter,
+} from "@/engine/sheetLayout";
 import { geometryStore } from "@/engine/geometryStore";
 import {
   CAD_SCALE_PRESETS,
@@ -179,18 +184,54 @@ export function ViewPropertiesDialog({
     }
 
     if (!view) return;
+    const scaleChanged = Math.abs(finalScale - view.scale) > 1e-6;
+    const rotChanged = Math.abs(rotationDeg - (view.rotationDeg ?? 0)) > 1e-6;
     const needsReproject =
       orientation !== view.orientation ||
       projectionTier !== view.projectionTier ||
-      sectionFlip !== Boolean(view.sectionFlip) ||
-      depthNum !== view.sectionDepthMm;
+      (isDetail && detailBoundaryStyle !== (view.detailBoundaryStyle ?? "circle")) ||
+      (isSection && sectionFlip !== Boolean(view.sectionFlip)) ||
+      (isSection && depthNum !== view.sectionDepthMm);
+
+    let updatedMatrix: number[] | undefined;
+    if (
+      isSection &&
+      view.cuttingPlanePolyline &&
+      view.cuttingPlanePolyline.length >= 2 &&
+      (sectionFlip !== Boolean(view.sectionFlip) || orientation !== view.orientation)
+    ) {
+      const parent =
+        view.parentViewId !== undefined
+          ? doc.views.find((p) => p.id === view.parentViewId)
+          : undefined;
+      updatedMatrix = buildSectionViewMatrix(
+        parent?.viewMatrix ?? getViewPresetMatrix(parent?.orientation ?? "top"),
+        view.cuttingPlanePolyline,
+        sectionFlip
+      );
+    } else if (orientation !== view.orientation) {
+      updatedMatrix = nextMatrix;
+    }
+
+    const viewSnap = geometryStore.getViewSnapshot(view.id);
+    const resizedRect =
+      rotChanged && !scaleChanged && !isDetail && view.viewportRectMm && viewSnap && viewSnap.segmentCount > 0
+        ? resizeViewRectKeepingCenter(
+            view.viewportRectMm,
+            viewSnap.bbox2d,
+            finalScale,
+            28,
+            rotationDeg
+          )
+        : undefined;
 
     updateView(view.id, {
       name: name.trim() || view.name,
       label: label.trim() || view.label,
       orientation,
-      ...(orientation !== view.orientation ? { viewMatrix: nextMatrix } : {}),
+      ...(updatedMatrix ? { viewMatrix: updatedMatrix } : {}),
       rotationDeg,
+      ...(resizedRect ? { viewportRectMm: resizedRect } : {}),
       displayStyle,
       projectionTier,
       ...(isDetail ? { detailBoundaryStyle } : {}),
@@ -200,10 +241,10 @@ export function ViewPropertiesDialog({
       showZoneRef,
       showBorder,
     });
-    if (Math.abs(finalScale - view.scale) > 1e-6) {
+    if (scaleChanged) {
       useDocumentStore
         .getState()
-        .setViewScaleAndResize(view.id, finalScale, geometryStore.getViewSnapshot(view.id)?.bbox2d);
+        .setViewScaleAndResize(view.id, finalScale, viewSnap?.bbox2d);
     }
     if (needsReproject) {
       onReprojectView?.(view.id);

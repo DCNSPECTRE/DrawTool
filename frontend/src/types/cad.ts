@@ -882,6 +882,7 @@ export interface VectorExportViewTransform {
   originMm: [number, number];
   scale: number;
   rotationDeg?: number;
+  rotCenterMm?: [number, number];
   displayStyle?: ViewDisplayStyle;
   clipRectMm?: [number, number, number, number];
   clipCircleMm?: [number, number, number];

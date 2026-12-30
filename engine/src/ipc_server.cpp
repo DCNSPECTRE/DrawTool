@@ -564,18 +564,14 @@ int runIpcServer(const std::string& endpoint) {
 
         const std::string out_ed2d = req->output_ed2d_path()->str();
 
-        // Always attach live B-Rep scene when cached in RAM (so FastPreview writes .shade
-        // and runs Z-buffer HLR), and lazily rehydrate on cache-only reopen when HLR,
-        // Section, or a missing .shade companion needs shapes.
+        // Always attach live B-Rep scene when cached in RAM, and lazily rehydrate on
+        // cache-only reopen whenever source_path exists so FastPreview Z-buffer HLR,
+        // .shade companion generation, and section cuts stay accurate.
         std::shared_ptr<XcafScene> live_scene_ptr;
-        const bool needs_brep = (popts.tier != ProjectionTier::FastPreview) ||
-                                (popts.section.kind != SectionKind::None);
-        const bool shade_missing =
-            !out_ed2d.empty() && !std::filesystem::exists(out_ed2d + ".shade");
         if (auto lit = state.live_scenes.find(cache_path_str);
             lit != state.live_scenes.end()) {
           live_scene_ptr = lit->second;
-        } else if ((needs_brep || shade_missing) && !popts.source_path.empty() &&
+        } else if (!popts.source_path.empty() &&
                    std::filesystem::exists(popts.source_path)) {
           sendProgress(transport, req_id, "rehydrate", 5.0f,
                        "Rehydrating B-Rep geometry from source model...");

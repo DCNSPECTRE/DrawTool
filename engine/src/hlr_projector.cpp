@@ -268,6 +268,8 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
                                   .count();
     detail::dedupAndWriteEd2d(options.view_id, empty, output_ed2d_path, result,
                               elapsed_ms);
+    std::error_code rm_ec;
+    std::filesystem::remove(output_ed2d_path.string() + ".shade", rm_ec);
     return result;
   }
 
@@ -429,6 +431,8 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
                                   .count();
     detail::dedupAndWriteEd2d(options.view_id, empty, output_ed2d_path, result,
                               elapsed_ms);
+    std::error_code rm_ec;
+    std::filesystem::remove(output_ed2d_path.string() + ".shade", rm_ec);
     return result;
   }
 

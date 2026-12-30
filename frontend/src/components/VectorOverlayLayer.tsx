@@ -29,6 +29,9 @@ import {
   computeSheetViewportTransform,
   computeViewSheetRects,
   getSheetZoneRef,
+  getViewPivotMm,
+  modelToSheetPoint,
+  rotatePointAround,
   type SheetRectMm,
   type SheetViewportTransformResult,
 } from "@/engine/sheetLayout";
@@ -116,16 +119,21 @@ function linetypeDash(lt: LinetypeId): string | undefined {
 
 function buildSplineSvgPath(
   pts: readonly Point2DMm[],
-  toX: (x: number) => number,
-  toY: (y: number) => number
+  toPt: (x: number, y: number) => { x: number; y: number }
 ): string {
   if (pts.length === 0) return "";
-  if (pts.length === 1) return `M ${toX(pts[0].x)} ${toY(pts[0].y)}`;
-  if (pts.length === 2) {
-    return `M ${toX(pts[0].x)} ${toY(pts[0].y)} L ${toX(pts[1].x)} ${toY(pts[1].y)}`;
+  if (pts.length === 1) {
+    const p = toPt(pts[0].x, pts[0].y);
+    return `M ${p.x} ${p.y}`;
   }
-  const sx = pts.map((p) => toX(p.x));
-  const sy = pts.map((p) => toY(p.y));
+  if (pts.length === 2) {
+    const p0 = toPt(pts[0].x, pts[0].y);
+    const p1 = toPt(pts[1].x, pts[1].y);
+    return `M ${p0.x} ${p0.y} L ${p1.x} ${p1.y}`;
+  }
+  const mapped = pts.map((p) => toPt(p.x, p.y));
+  const sx = mapped.map((p) => p.x);
+  const sy = mapped.map((p) => p.y);
   let d = `M ${sx[0].toFixed(1)} ${sy[0].toFixed(1)}`;
   for (let i = 0; i < pts.length - 1; i++) {
     const p0x = sx[Math.max(0, i - 1)];
@@ -380,17 +388,31 @@ export function VectorOverlayLayer({
 
   const getCoordHelpers = (viewId?: number) => {
     const resolvedId = viewId ?? activeView?.id;
+    const view =
+      resolvedId !== undefined ? doc.views.find((v) => v.id === resolvedId) ?? activeView : activeView;
     const meta = resolvedId !== undefined ? viewMeta.get(resolvedId) : undefined;
+    const bbox = meta?.bbox ?? (resolvedId === activeView?.id ? modelBbox2d : undefined);
+    const pivot = getViewPivotMm(view, bbox);
+    const rotDeg = view?.rotationDeg ?? 0;
     const vt = isSheet ? meta?.vt ?? null : null;
     const scale = vt ? vt.scale : 1;
-    const ox = vt ? vt.originMm.x : 0;
-    const oy = vt ? vt.originMm.y : 0;
-    const mx = (xMm: number) => (vt ? toSx(ox + xMm * scale) : toSx(xMm));
-    const my = (yMm: number) => (vt ? toSy(oy + yMm * scale) : toSy(yMm));
+    const mPt = (xMm: number, yMm: number): { x: number; y: number } => {
+      if (vt) {
+        const sp = modelToSheetPoint({ x: xMm, y: yMm }, vt, pivot, rotDeg);
+        return { x: toSx(sp.x), y: toSy(sp.y) };
+      }
+      const rp = rotatePointAround({ x: xMm, y: yMm }, pivot, rotDeg);
+      return { x: toSx(rp.x), y: toSy(rp.y) };
+    };
     const mPx = pxPerMm * scale;
     const mPts = (pts: readonly Point2DMm[]) =>
-      pts.map((p) => `${mx(p.x).toFixed(1)},${my(p.y).toFixed(1)}`).join(" ");
-    return { mx, my, mPx, mPts, scale, vt };
+      pts
+        .map((p) => {
+          const sp = mPt(p.x, p.y);
+          return `${sp.x.toFixed(1)},${sp.y.toFixed(1)}`;
+        })
+        .join(" ");
+    return { mPt, mPx, mPts, scale, vt, rotDeg };
   };
 
   // Global window pointer handlers for reliable 60fps dragging across SVG/WebKit/WebView2
@@ -867,8 +889,7 @@ export function VectorOverlayLayer({
     prims: SymbolPrimitives,
     color: string,
     isSel: boolean,
-    mx: (x: number) => number,
-    my: (y: number) => number,
+    mPt: (x: number, y: number) => { x: number; y: number },
     mPx: number,
     mPts: (pts: readonly Point2DMm[]) => string,
     onPointerDown: (e: React.PointerEvent) => void,
@@ -880,29 +901,36 @@ export function VectorOverlayLayer({
       onPointerDown={onPointerDown}
       style={{ cursor: canSelectSvg ? "move" : "default" }}
     >
-      {prims.lines.map((l, i) => (
-        <line
-          key={`l-${i}`}
-          x1={mx(l.p0.x)}
-          y1={my(l.p0.y)}
-          x2={mx(l.p1.x)}
-          y2={my(l.p1.y)}
-          stroke={color}
-          strokeWidth={isSel ? 2.1 : 1.3}
-          strokeDasharray={dashed ? "10,3,2,3" : undefined}
-        />
-      ))}
-      {prims.circles.map((c, i) => (
-        <circle
-          key={`c-${i}`}
-          cx={mx(c.center.x)}
-          cy={my(c.center.y)}
-          r={Math.max(2, c.radiusMm * mPx)}
-          fill={c.filled ? color : "none"}
-          stroke={color}
-          strokeWidth={isSel ? 2.1 : 1.3}
-        />
-      ))}
+      {prims.lines.map((l, i) => {
+        const p0 = mPt(l.p0.x, l.p0.y);
+        const p1 = mPt(l.p1.x, l.p1.y);
+        return (
+          <line
+            key={`l-${i}`}
+            x1={p0.x}
+            y1={p0.y}
+            x2={p1.x}
+            y2={p1.y}
+            stroke={color}
+            strokeWidth={isSel ? 2.1 : 1.3}
+            strokeDasharray={dashed ? "10,3,2,3" : undefined}
+          />
+        );
+      })}
+      {prims.circles.map((c, i) => {
+        const cp = mPt(c.center.x, c.center.y);
+        return (
+          <circle
+            key={`c-${i}`}
+            cx={cp.x}
+            cy={cp.y}
+            r={Math.max(2, c.radiusMm * mPx)}
+            fill={c.filled ? color : "none"}
+            stroke={color}
+            strokeWidth={isSel ? 2.1 : 1.3}
+          />
+        );
+      })}
       {prims.polygons.map((pg, i) => (
         <polygon
           key={`p-${i}`}
@@ -912,20 +940,23 @@ export function VectorOverlayLayer({
           strokeWidth={1.1}
         />
       ))}
-      {prims.texts.map((t, i) => (
-        <text
-          key={`t-${i}`}
-          x={mx(t.x)}
-          y={my(t.y)}
-          fill={color}
-          fontSize={Math.max(8, Math.min(18, t.heightMm * mPx))}
-          fontWeight={t.bold ? 700 : 500}
-          textAnchor={t.align === "center" ? "middle" : t.align === "right" ? "end" : "start"}
-          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
-        >
-          {t.text}
-        </text>
-      ))}
+      {prims.texts.map((t, i) => {
+        const tp = mPt(t.x, t.y);
+        return (
+          <text
+            key={`t-${i}`}
+            x={tp.x}
+            y={tp.y}
+            fill={color}
+            fontSize={Math.max(8, Math.min(18, t.heightMm * mPx))}
+            fontWeight={t.bold ? 700 : 500}
+            textAnchor={t.align === "center" ? "middle" : t.align === "right" ? "end" : "start"}
+            fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+          >
+            {t.text}
+          </text>
+        );
+      })}
     </g>
   );
 
@@ -937,13 +968,14 @@ export function VectorOverlayLayer({
     const showUnclipped = layerMode !== "clipped";
     const vid = view?.id;
     const isPrimary = !view || view.id === activeView?.id;
-    const { mx, my, mPx, mPts, scale } = getCoordHelpers(vid);
+    const { mPt, mPx, mPts, scale, rotDeg } = getCoordHelpers(vid);
     const meta = vid !== undefined ? viewMeta.get(vid) : undefined;
     const bbox = meta?.bbox ?? (isPrimary ? modelBbox2d : undefined);
 
     const belongsHere = (entityViewId?: number) =>
       entityViewId === undefined ? isPrimary : entityViewId === vid;
 
+    const cutHatchScale = isSheet ? Math.max(0.5, 2.5 / (3.5 * Math.max(scale, 1e-4))) : 20.0;
     const cutLoopHatches =
       showClipped && view?.cutLoops && view.cutLoops.length > 0
         ? view.cutLoops.map((loop) => {
@@ -954,7 +986,7 @@ export function VectorOverlayLayer({
               rgba: view.zCut.cutFillRgba || loop.rgba,
               boundary,
               isSolid: pat === "SOLID",
-              lines: pat === "SOLID" ? [] : generateHatchLines(boundary, pat, 2.0, 45),
+              lines: pat === "SOLID" ? [] : generateHatchLines(boundary, pat, cutHatchScale, 45),
             };
           })
         : [];
@@ -972,17 +1004,21 @@ export function VectorOverlayLayer({
               stroke={rgbaToCss(cl.rgba, 0.85)}
               strokeWidth={1.6}
             />
-            {cl.lines.map((seg, li) => (
-              <line
-                key={`cl-${li}`}
-                x1={mx(seg.p0.x)}
-                y1={my(seg.p0.y)}
-                x2={mx(seg.p1.x)}
-                y2={my(seg.p1.y)}
-                stroke={rgbaToCss(cl.rgba, 0.65)}
-                strokeWidth={1}
-              />
-            ))}
+            {cl.lines.map((seg, li) => {
+              const sp0 = mPt(seg.p0.x, seg.p0.y);
+              const sp1 = mPt(seg.p1.x, seg.p1.y);
+              return (
+                <line
+                  key={`cl-${li}`}
+                  x1={sp0.x}
+                  y1={sp0.y}
+                  x2={sp1.x}
+                  y2={sp1.y}
+                  stroke={rgbaToCss(cl.rgba, 0.65)}
+                  strokeWidth={1}
+                />
+              );
+            })}
           </g>
         ))}
 
@@ -1011,17 +1047,21 @@ export function VectorOverlayLayer({
                   stroke={col}
                   strokeWidth={isSel ? 2 : 1}
                 />
-                {lines.map((seg, li) => (
-                  <line
-                    key={li}
-                    x1={mx(seg.p0.x)}
-                    y1={my(seg.p0.y)}
-                    x2={mx(seg.p1.x)}
-                    y2={my(seg.p1.y)}
-                    stroke={col}
-                    strokeWidth={0.9}
-                  />
-                ))}
+                {lines.map((seg, li) => {
+                  const sp0 = mPt(seg.p0.x, seg.p0.y);
+                  const sp1 = mPt(seg.p1.x, seg.p1.y);
+                  return (
+                    <line
+                      key={li}
+                      x1={sp0.x}
+                      y1={sp0.y}
+                      x2={sp1.x}
+                      y2={sp1.y}
+                      stroke={col}
+                      strokeWidth={0.9}
+                    />
+                  );
+                })}
               </g>
             );
           })}
@@ -1047,13 +1087,15 @@ export function VectorOverlayLayer({
               setSelection({ kind: "sketch", id: sk.id });
             };
             if (sk.kind === "line") {
+              const p0 = mPt(sk.p0.x, sk.p0.y);
+              const p1 = mPt(sk.p1.x, sk.p1.y);
               return (
                 <line
                   key={sk.id}
-                  x1={mx(sk.p0.x)}
-                  y1={my(sk.p0.y)}
-                  x2={mx(sk.p1.x)}
-                  y2={my(sk.p1.y)}
+                  x1={p0.x}
+                  y1={p0.y}
+                  x2={p1.x}
+                  y2={p1.y}
                   stroke={stroke}
                   strokeOpacity={strokeOp}
                   strokeWidth={sw}
@@ -1064,15 +1106,19 @@ export function VectorOverlayLayer({
               );
             }
             if (sk.kind === "rectangle") {
-              const rx = Math.min(sk.p0.x, sk.p1.x);
-              const ryMax = Math.max(sk.p0.y, sk.p1.y);
+              const xMin = Math.min(sk.p0.x, sk.p1.x);
+              const xMax = Math.max(sk.p0.x, sk.p1.x);
+              const yMin = Math.min(sk.p0.y, sk.p1.y);
+              const yMax = Math.max(sk.p0.y, sk.p1.y);
               return (
-                <rect
+                <polygon
                   key={sk.id}
-                  x={mx(rx)}
-                  y={my(ryMax)}
-                  width={Math.abs(sk.p1.x - sk.p0.x) * mPx}
-                  height={Math.abs(sk.p1.y - sk.p0.y) * mPx}
+                  points={mPts([
+                    { x: xMin, y: yMin },
+                    { x: xMax, y: yMin },
+                    { x: xMax, y: yMax },
+                    { x: xMin, y: yMax },
+                  ])}
                   fill="none"
                   stroke={stroke}
                   strokeOpacity={strokeOp}
@@ -1100,11 +1146,12 @@ export function VectorOverlayLayer({
               );
             }
             if (sk.kind === "circle") {
+              const cp = mPt(sk.center.x, sk.center.y);
               return (
                 <circle
                   key={sk.id}
-                  cx={mx(sk.center.x)}
-                  cy={my(sk.center.y)}
+                  cx={cp.x}
+                  cy={cp.y}
                   r={Math.max(1, sk.radiusMm * mPx)}
                   fill="none"
                   stroke={stroke}
@@ -1117,17 +1164,21 @@ export function VectorOverlayLayer({
               );
             }
             if (sk.kind === "arc") {
-              const sx = mx(sk.center.x + sk.radiusMm * Math.cos(sk.startAngleRad));
-              const sy = my(sk.center.y + sk.radiusMm * Math.sin(sk.startAngleRad));
-              const ex = mx(sk.center.x + sk.radiusMm * Math.cos(sk.endAngleRad));
-              const ey = my(sk.center.y + sk.radiusMm * Math.sin(sk.endAngleRad));
+              const sp = mPt(
+                sk.center.x + sk.radiusMm * Math.cos(sk.startAngleRad),
+                sk.center.y + sk.radiusMm * Math.sin(sk.startAngleRad)
+              );
+              const ep = mPt(
+                sk.center.x + sk.radiusMm * Math.cos(sk.endAngleRad),
+                sk.center.y + sk.radiusMm * Math.sin(sk.endAngleRad)
+              );
               const rPx = Math.max(1, sk.radiusMm * mPx);
               const sweep = sk.endAngleRad - sk.startAngleRad;
               const largeArc = Math.abs(sweep) > Math.PI ? 1 : 0;
               return (
                 <path
                   key={sk.id}
-                  d={`M ${sx} ${sy} A ${rPx} ${rPx} 0 ${largeArc} ${sweep >= 0 ? 0 : 1} ${ex} ${ey}`}
+                  d={`M ${sp.x} ${sp.y} A ${rPx} ${rPx} 0 ${largeArc} ${sweep >= 0 ? 0 : 1} ${ep.x} ${ep.y}`}
                   fill="none"
                   stroke={stroke}
                   strokeOpacity={strokeOp}
@@ -1142,7 +1193,7 @@ export function VectorOverlayLayer({
               return (
                 <path
                   key={sk.id}
-                  d={buildSplineSvgPath(sk.controlPoints, mx, my)}
+                  d={buildSplineSvgPath(sk.controlPoints, mPt)}
                   fill="none"
                   stroke={stroke}
                   strokeOpacity={strokeOp}
@@ -1168,8 +1219,7 @@ export function VectorOverlayLayer({
               buildCenterMarkPrimitives(moved),
               isSel ? accentStroke : "#64748b",
               isSel,
-              mx,
-              my,
+              mPt,
               mPx,
               mPts,
               (e) => {
@@ -1187,8 +1237,7 @@ export function VectorOverlayLayer({
               buildCenterlinePrimitives(cl),
               isSel ? accentStroke : "#64748b",
               isSel,
-              mx,
-              my,
+              mPt,
               mPx,
               mPts,
               (e) => {
@@ -1235,31 +1284,33 @@ export function VectorOverlayLayer({
                   });
                 }}
               >
-                {prim.lines.map((l, i) => (
-                  <line
-                    key={`dl-${i}`}
-                    x1={mx(l.p0.x)}
-                    y1={my(l.p0.y)}
-                    x2={mx(l.p1.x)}
-                    y2={my(l.p1.y)}
-                    stroke={color}
-                    strokeWidth={isSel ? 1.8 : 1.05}
-                    strokeDasharray={l.dashed ? "5,3" : undefined}
-                  />
-                ))}
+                {prim.lines.map((l, i) => {
+                  const p0 = mPt(l.p0.x, l.p0.y);
+                  const p1 = mPt(l.p1.x, l.p1.y);
+                  return (
+                    <line
+                      key={`dl-${i}`}
+                      x1={p0.x}
+                      y1={p0.y}
+                      x2={p1.x}
+                      y2={p1.y}
+                      stroke={color}
+                      strokeWidth={isSel ? 1.8 : 1.05}
+                      strokeDasharray={l.dashed ? "5,3" : undefined}
+                    />
+                  );
+                })}
                 {prim.arcs.map((a, i) => {
                   const rPx = Math.max(1, a.radiusMm * mPx);
                   const sRad = (a.startDeg * Math.PI) / 180;
                   const eRad = (a.endDeg * Math.PI) / 180;
-                  const sx = mx(a.center.x + a.radiusMm * Math.cos(sRad));
-                  const sy = my(a.center.y + a.radiusMm * Math.sin(sRad));
-                  const ex = mx(a.center.x + a.radiusMm * Math.cos(eRad));
-                  const ey = my(a.center.y + a.radiusMm * Math.sin(eRad));
+                  const sp = mPt(a.center.x + a.radiusMm * Math.cos(sRad), a.center.y + a.radiusMm * Math.sin(sRad));
+                  const ep = mPt(a.center.x + a.radiusMm * Math.cos(eRad), a.center.y + a.radiusMm * Math.sin(eRad));
                   const delta = a.endDeg - a.startDeg;
                   return (
                     <path
                       key={`da-${i}`}
-                      d={`M ${sx} ${sy} A ${rPx} ${rPx} 0 ${Math.abs(delta) > 180 ? 1 : 0} ${delta >= 0 ? 0 : 1} ${ex} ${ey}`}
+                      d={`M ${sp.x} ${sp.y} A ${rPx} ${rPx} 0 ${Math.abs(delta) > 180 ? 1 : 0} ${delta >= 0 ? 0 : 1} ${ep.x} ${ep.y}`}
                       fill="none"
                       stroke={color}
                       strokeWidth={isSel ? 1.8 : 1.05}
@@ -1280,10 +1331,12 @@ export function VectorOverlayLayer({
                     dim.fontSizeMm !== undefined
                       ? Math.max(7, dim.fontSizeMm * pxPerMm)
                       : Math.max(8.5, Math.min(18, prim.text.heightMm * mPx));
+                  const tp = mPt(prim.text.x, prim.text.y);
+                  const totalRotDeg = prim.text.rotationDeg + rotDeg;
                   return (
                     <text
-                      x={mx(prim.text.x)}
-                      y={my(prim.text.y)}
+                      x={tp.x}
+                      y={tp.y}
                       fill={dimFill}
                       stroke={isSheet ? "#ffffff" : "#0f172a"}
                       strokeWidth={isSheet ? 2.5 : 3}
@@ -1301,8 +1354,8 @@ export function VectorOverlayLayer({
                       }
                       fontFamily={dimStyle.fontFamily}
                       transform={
-                        Math.abs(prim.text.rotationDeg) > 0.1
-                          ? `rotate(${-prim.text.rotationDeg} ${mx(prim.text.x)} ${my(prim.text.y)})`
+                        Math.abs(totalRotDeg) > 0.1
+                          ? `rotate(${-totalRotDeg} ${tp.x} ${tp.y})`
                           : undefined
                       }
                     >
@@ -1331,10 +1384,12 @@ export function VectorOverlayLayer({
             }
             const isSel = selection?.kind === "balloon" && selection.id === b.id;
             const color = isSel ? accentStroke : isSheet ? "#0f172a" : "#facc15";
-            const lx = mx(b.leaderTargetMm.x);
-            const ly = my(b.leaderTargetMm.y);
-            const bx = mx(cxMm);
-            const by = my(cyMm);
+            const lp = mPt(b.leaderTargetMm.x, b.leaderTargetMm.y);
+            const bp = mPt(cxMm, cyMm);
+            const lx = lp.x;
+            const ly = lp.y;
+            const bx = bp.x;
+            const by = bp.y;
             const r = isSheet ? Math.max(8, Math.min(22, 4.2 * pxPerMm)) : 11;
             const dx = bx - lx;
             const dy = by - ly;
@@ -1492,38 +1547,45 @@ export function VectorOverlayLayer({
                 );
                 return (
                   <g key={`sec-call-${cv.id}`} pointerEvents="none">
-                    {g.lines.map((l, i) => (
-                      <line
-                        key={i}
-                        x1={mx(l.p0.x)}
-                        y1={my(l.p0.y)}
-                        x2={mx(l.p1.x)}
-                        y2={my(l.p1.y)}
-                        stroke={calloutCol}
-                        strokeWidth={l.thick ? 3 : 1.25}
-                        strokeDasharray={l.dashed ? "10,5,3,5" : undefined}
-                      />
-                    ))}
+                    {g.lines.map((l, i) => {
+                      const p0 = mPt(l.p0.x, l.p0.y);
+                      const p1 = mPt(l.p1.x, l.p1.y);
+                      return (
+                        <line
+                          key={i}
+                          x1={p0.x}
+                          y1={p0.y}
+                          x2={p1.x}
+                          y2={p1.y}
+                          stroke={calloutCol}
+                          strokeWidth={l.thick ? 3 : 1.25}
+                          strokeDasharray={l.dashed ? "10,5,3,5" : undefined}
+                        />
+                      );
+                    })}
                     {g.arrows.map((pg, i) => (
                       <polygon key={i} points={mPts(pg)} fill={calloutCol} />
                     ))}
-                    {g.labels.map((lb, i) => (
-                      <text
-                        key={i}
-                        x={mx(lb.x)}
-                        y={my(lb.y)}
-                        fill={calloutCol}
-                        stroke={isSheet ? "#ffffff" : undefined}
-                        strokeWidth={isSheet ? 2.5 : undefined}
-                        paintOrder={isSheet ? "stroke" : undefined}
-                        fontSize={11}
-                        fontWeight={700}
-                        textAnchor="middle"
-                        fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
-                      >
-                        {childZone ? `${lb.text} / ${childZone}` : lb.text}
-                      </text>
-                    ))}
+                    {g.labels.map((lb, i) => {
+                      const lp = mPt(lb.x, lb.y);
+                      return (
+                        <text
+                          key={i}
+                          x={lp.x}
+                          y={lp.y}
+                          fill={calloutCol}
+                          stroke={isSheet ? "#ffffff" : undefined}
+                          strokeWidth={isSheet ? 2.5 : undefined}
+                          paintOrder={isSheet ? "stroke" : undefined}
+                          fontSize={11}
+                          fontWeight={700}
+                          textAnchor="middle"
+                          fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                        >
+                          {childZone ? `${lb.text} / ${childZone}` : lb.text}
+                        </text>
+                      );
+                    })}
                   </g>
                 );
               }
@@ -1536,11 +1598,15 @@ export function VectorOverlayLayer({
                 const detLabel = isSheet
                   ? (childZone ? `${cv.label ?? "B"} / ${childZone}` : (cv.label ?? "B"))
                   : d.label.text;
+                const dc = mPt(d.center.x, d.center.y);
+                const dl0 = mPt(d.leaderLine.p0.x, d.leaderLine.p0.y);
+                const dl1 = mPt(d.leaderLine.p1.x, d.leaderLine.p1.y);
+                const dlb = mPt(d.label.x, d.label.y);
                 return (
                   <g key={`det-call-${cv.id}`} pointerEvents="none">
                     <circle
-                      cx={mx(d.center.x)}
-                      cy={my(d.center.y)}
+                      cx={dc.x}
+                      cy={dc.y}
                       r={Math.max(4, d.radiusMm * mPx)}
                       fill="none"
                       stroke={detailCol}
@@ -1548,16 +1614,16 @@ export function VectorOverlayLayer({
                       strokeDasharray={isSheet ? "5,3" : "6,4"}
                     />
                     <line
-                      x1={mx(d.leaderLine.p0.x)}
-                      y1={my(d.leaderLine.p0.y)}
-                      x2={mx(d.leaderLine.p1.x)}
-                      y2={my(d.leaderLine.p1.y)}
+                      x1={dl0.x}
+                      y1={dl0.y}
+                      x2={dl1.x}
+                      y2={dl1.y}
                       stroke={detailCol}
                       strokeWidth={1.2}
                     />
                     <text
-                      x={mx(d.label.x)}
-                      y={my(d.label.y)}
+                      x={dlb.x}
+                      y={dlb.y}
                       fill={detailCol}
                       stroke={isSheet ? "#ffffff" : undefined}
                       strokeWidth={isSheet ? 2.5 : undefined}
@@ -1587,7 +1653,7 @@ export function VectorOverlayLayer({
                 key={`brk-${vid}-${i}`}
                 points={mPts(pl)}
                 fill="none"
-                stroke="#eab308"
+                stroke={isSheet ? "#0f172a" : "#eab308"}
                 strokeWidth={1.6}
               />
             ))}
@@ -1609,8 +1675,7 @@ export function VectorOverlayLayer({
               buildGdtFramePrimitives(moved, symHeight),
               isSel ? accentStroke : strokeDefault,
               isSel,
-              mx,
-              my,
+              mPt,
               mPx,
               mPts,
               (e) => {
@@ -1633,8 +1698,7 @@ export function VectorOverlayLayer({
               buildDatumTagPrimitives(moved, symHeight),
               isSel ? accentStroke : strokeDefault,
               isSel,
-              mx,
-              my,
+              mPt,
               mPx,
               mPts,
               (e) => {
@@ -1657,8 +1721,7 @@ export function VectorOverlayLayer({
               buildSurfaceFinishPrimitives(moved, symHeight),
               isSel ? accentStroke : strokeDefault,
               isSel,
-              mx,
-              my,
+              mPt,
               mPx,
               mPts,
               (e) => {
@@ -1686,8 +1749,7 @@ export function VectorOverlayLayer({
               buildWeldSymbolPrimitives(moved, isSheet ? 8 / Math.max(scale, 1e-5) : 300),
               isSel ? accentStroke : strokeDefault,
               isSel,
-              mx,
-              my,
+              mPt,
               mPx,
               mPts,
               (e) => {
@@ -1705,11 +1767,12 @@ export function VectorOverlayLayer({
             .map((pa, i) => {
             const stroke = rgbaToCss(pa.rgba);
             if (pa.kind === "circle") {
+              const cp = mPt(pa.center.x, pa.center.y);
               return (
                 <circle
                   key={`pa-${i}`}
-                  cx={mx(pa.center.x)}
-                  cy={my(pa.center.y)}
+                  cx={cp.x}
+                  cy={cp.y}
                   r={Math.max(1, pa.radiusMm * mPx)}
                   fill="none"
                   stroke={stroke}
@@ -1734,11 +1797,12 @@ export function VectorOverlayLayer({
               );
             }
             if (pa.kind === "text") {
+              const tp = mPt(pa.positionMm.x, pa.positionMm.y);
               return (
                 <text
                   key={`pa-${i}`}
-                  x={mx(pa.positionMm.x)}
-                  y={my(pa.positionMm.y)}
+                  x={tp.x}
+                  y={tp.y}
                   fill={stroke}
                   fontSize={12}
                   pointerEvents="none"
@@ -1749,16 +1813,20 @@ export function VectorOverlayLayer({
             }
             if (pa.kind === "arc") {
               const rPx = Math.max(1, pa.radiusMm * mPx);
-              const sx = mx(pa.center.x + pa.radiusMm * Math.cos(pa.startAngleRad));
-              const sy = my(pa.center.y + pa.radiusMm * Math.sin(pa.startAngleRad));
-              const ex = mx(pa.center.x + pa.radiusMm * Math.cos(pa.endAngleRad));
-              const ey = my(pa.center.y + pa.radiusMm * Math.sin(pa.endAngleRad));
+              const sp = mPt(
+                pa.center.x + pa.radiusMm * Math.cos(pa.startAngleRad),
+                pa.center.y + pa.radiusMm * Math.sin(pa.startAngleRad)
+              );
+              const ep = mPt(
+                pa.center.x + pa.radiusMm * Math.cos(pa.endAngleRad),
+                pa.center.y + pa.radiusMm * Math.sin(pa.endAngleRad)
+              );
               const sweep = pa.endAngleRad - pa.startAngleRad;
               const largeArc = Math.abs(sweep) > Math.PI ? 1 : 0;
               return (
                 <path
                   key={`pa-${i}`}
-                  d={`M ${sx} ${sy} A ${rPx} ${rPx} 0 ${largeArc} ${sweep >= 0 ? 0 : 1} ${ex} ${ey}`}
+                  d={`M ${sp.x} ${sp.y} A ${rPx} ${rPx} 0 ${largeArc} ${sweep >= 0 ? 0 : 1} ${ep.x} ${ep.y}`}
                   fill="none"
                   stroke={stroke}
                   strokeWidth={1.5}
@@ -2119,18 +2187,19 @@ export function VectorOverlayLayer({
               let refPt = { x: pRect.x + pRect.width * 0.5, y: pRect.y + pRect.height * 0.5 };
               if (pView && pSnap) {
                 const pVt = computeSheetViewportTransform(sheetLayout, pView, pSnap.bbox2d, pRect);
+                const pPivot = getViewPivotMm(pView, pSnap.bbox2d);
+                const pRot = pView.rotationDeg ?? 0;
                 if (sv.kind === "detail" && sv.detailCenterMm) {
-                  refPt = {
-                    x: pVt.originMm.x + sv.detailCenterMm.x * pVt.scale,
-                    y: pVt.originMm.y + sv.detailCenterMm.y * pVt.scale,
-                  };
+                  refPt = modelToSheetPoint(sv.detailCenterMm, pVt, pPivot, pRot);
                 } else if (sv.cuttingPlanePolyline && sv.cuttingPlanePolyline.length >= 2) {
                   const p0 = sv.cuttingPlanePolyline[0];
                   const p1 = sv.cuttingPlanePolyline[sv.cuttingPlanePolyline.length - 1];
-                  refPt = {
-                    x: pVt.originMm.x + 0.5 * (p0.x + p1.x) * pVt.scale,
-                    y: pVt.originMm.y + 0.5 * (p0.y + p1.y) * pVt.scale,
-                  };
+                  refPt = modelToSheetPoint(
+                    { x: 0.5 * (p0.x + p1.x), y: 0.5 * (p0.y + p1.y) },
+                    pVt,
+                    pPivot,
+                    pRot
+                  );
                 }
               }
               const zr = getSheetZoneRef(

@@ -703,6 +703,133 @@ int main() {
   CHECK(p6_pdf_text.find("/F8 ") != std::string::npos);
   CHECK(p6_pdf_text.find("/BaseFont /Times-BoldOblique") != std::string::npos);
 
+  // 16) Phase 8: Section handedness/HLR, upright vertical cut, break shade gap, stale .shade removal & Continuous section cut export
+  {
+    const auto sec_segs = readEd2dSegments(ed2d_sec);
+    const uint32_t col1_id = imported.scene.instances[0].node_id;  // (650, 650) -> y < 2950, excluded
+    const uint32_t col2_id = imported.scene.instances[1].node_id;  // (9350, 650) -> y < 2950, excluded
+    const uint32_t col3_id = imported.scene.instances[2].node_id;  // (650, 5350) -> u < 2000
+    const uint32_t col4_id = imported.scene.instances[3].node_id;  // (9350, 5350) -> u > 5000
+    bool saw_col3 = false;
+    bool saw_col4 = false;
+    for (const auto& s : sec_segs) {
+      CHECK(s.entity_id != col1_id);
+      CHECK(s.entity_id != col2_id);
+      if (s.entity_id == col3_id) {
+        saw_col3 = true;
+        CHECK(s.x0 < 2000.0 && s.x1 < 2000.0);
+      }
+      if (s.entity_id == col4_id) {
+        saw_col4 = true;
+        CHECK(s.x0 > 5000.0 && s.x1 > 5000.0);
+      }
+    }
+    CHECK(saw_col3);
+    CHECK(saw_col4);
+
+    // Cut at y=100 keeps Col_1 directly in front of Col_3 across z=200..4200 -> Z-buffer HLR marks hidden edges
+    drawtool::ProjectionOptions sec_occ_opts = sec_opts;
+    sec_occ_opts.view_id = 44;
+    sec_occ_opts.section.cutting_polyline = {{0.0, 100.0}, {10000.0, 100.0}};
+    const auto ed2d_sec_occ = work_dir / "section_occ.ed2d";
+    auto proj_sec_occ =
+        drawtool::projectSceneToEd2d(in_mem_cached, sec_occ_opts, ed2d_sec_occ, cancel);
+    CHECK(proj_sec_occ.ok);
+    bool sec_has_hidden = false;
+    for (const auto& s : readEd2dSegments(ed2d_sec_occ)) {
+      if ((s.style_flags & drawtool::format::kStyleFlagHidden) != 0) {
+        sec_has_hidden = true;
+        break;
+      }
+    }
+    CHECK(sec_has_hidden);
+
+    // Exported section DXF/SVG must emit cut lines as Continuous (never dashed "Section" linetype)
+    const auto sec_dxf = work_dir / "section_aa.dxf";
+    const auto sec_svg = work_dir / "section_aa.svg";
+    CHECK(drawtool::exportEd2dToVector(ed2d_sec, drawtool::VectorFormat::Dxf, sec_dxf).ok);
+    CHECK(drawtool::exportEd2dToVector(ed2d_sec, drawtool::VectorFormat::Svg, sec_svg).ok);
+    const std::string sec_dxf_text = slurp(sec_dxf);
+    CHECK(sec_dxf_text.find("\nSECTION\n") == std::string::npos ||
+          sec_dxf_text.find("6\nSection\n") == std::string::npos);
+    CHECK(sec_dxf_text.find("6\nContinuous\n") != std::string::npos ||
+          sec_dxf_text.find("BYLAYER") == std::string::npos);
+
+    // Verify break view companion .shade has zero triangles inside or crossing the removed gap (2501, 2699)
+    drawtool::ProjectionOptions brk_shade_opts = brk_opts;
+    brk_shade_opts.view_id = 41;
+    brk_shade_opts.live_scene = &imported.scene;
+    const auto ed2d_brk_shade = work_dir / "break_x_shade.ed2d";
+    auto proj_brk_shade =
+        drawtool::projectSceneToEd2d(in_mem_cached, brk_shade_opts, ed2d_brk_shade, cancel);
+    CHECK(proj_brk_shade.ok);
+    CHECK(verifyShadeV2(ed2d_brk_shade) > 0);
+    {
+      const std::filesystem::path sp = ed2d_brk_shade.string() + ".shade";
+      std::ifstream ifs(sp, std::ios::binary | std::ios::ate);
+      CHECK(ifs.is_open());
+      const auto fsize = static_cast<size_t>(ifs.tellg());
+      ifs.seekg(0, std::ios::beg);
+      std::vector<uint8_t> buf(fsize);
+      ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsize));
+      uint32_t tri_count = 0;
+      double origin_x = 0.0;
+      std::memcpy(&tri_count, buf.data() + 12, 4);
+      std::memcpy(&origin_x, buf.data() + 16, 8);
+      for (uint32_t i = 0; i < tri_count; ++i) {
+        const size_t base = 32 + static_cast<size_t>(i) * 48;
+        float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f;
+        std::memcpy(&x0, buf.data() + base + 0, 4);
+        std::memcpy(&x1, buf.data() + base + 12, 4);
+        std::memcpy(&x2, buf.data() + base + 24, 4);
+        const double wx0 = origin_x + static_cast<double>(x0);
+        const double wx1 = origin_x + static_cast<double>(x1);
+        const double wx2 = origin_x + static_cast<double>(x2);
+        CHECK(!(wx0 > 2501.0 && wx0 < 2699.0));
+        CHECK(!(wx1 > 2501.0 && wx1 < 2699.0));
+        CHECK(!(wx2 > 2501.0 && wx2 < 2699.0));
+        const double tmin = std::min({wx0, wx1, wx2});
+        const double tmax = std::max({wx0, wx1, wx2});
+        CHECK(!(tmin < 2501.0 && tmax > 2699.0));
+      }
+    }
+
+    // Upright vertical section cut on Front view keeps world +Z upright (height ~4200, depth ~6000)
+    drawtool::ProjectionOptions vsec_opts;
+    vsec_opts.view_id = 42;
+    vsec_opts.tier = drawtool::ProjectionTier::FastPreview;
+    vsec_opts.live_scene = &imported.scene;
+    vsec_opts.section.kind = drawtool::SectionKind::Full;
+    vsec_opts.section.parent_view_matrix = poly_front_opts.view_matrix;
+    vsec_opts.section.cutting_polyline = {{5000.0, 0.0}, {5000.0, 4200.0}};
+    const auto ed2d_vsec = work_dir / "section_vert_front.ed2d";
+    auto proj_vsec = drawtool::projectSceneToEd2d(in_mem_cached, vsec_opts, ed2d_vsec, cancel);
+    CHECK(proj_vsec.ok);
+    CHECK(proj_vsec.segment_count > 0);
+    const double vsec_h = proj_vsec.bbox_2d_mm[3] - proj_vsec.bbox_2d_mm[1];
+    const double vsec_w = proj_vsec.bbox_2d_mm[2] - proj_vsec.bbox_2d_mm[0];
+    CHECK(vsec_h >= 4100.0 && vsec_h <= 4300.0);
+    CHECK(vsec_w >= 5900.0 && vsec_w <= 6100.0);
+
+    // Stale .shade file is removed when projection yields empty triangles
+    const auto ed2d_empty = work_dir / "empty_shade.ed2d";
+    const auto stale_shade = std::filesystem::path(ed2d_empty.string() + ".shade");
+    {
+      std::ofstream ofs(stale_shade, std::ios::binary);
+      ofs << "STALE";
+    }
+    CHECK(std::filesystem::exists(stale_shade));
+    drawtool::ProjectionOptions empty_opts = top_opts;
+    empty_opts.view_id = 43;
+    empty_opts.live_scene = &imported.scene;
+    for (const auto& inst : imported.scene.instances) {
+      empty_opts.hidden_node_ids.push_back(inst.node_id);
+    }
+    auto proj_empty = drawtool::projectSceneToEd2d(in_mem_cached, empty_opts, ed2d_empty, cancel);
+    CHECK(proj_empty.ok);
+    CHECK(!std::filesystem::exists(stale_shade));
+  }
+
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()
             << " instances=" << reloaded.scene.instances.size()
             << " total_edges=" << written.total_edges

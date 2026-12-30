@@ -39,6 +39,7 @@ import {
 import { alignBalloonsMagnetically, generateAutoBalloons } from "@/engine/balloonLayout";
 import { buildBomTable, buildBomWithNodeIndex } from "@/engine/bomGenerator";
 import { geometryStore } from "@/engine/geometryStore";
+import { resizeViewRectKeepingCenter } from "@/engine/sheetLayout";
 import { createInventorIsoTitleBlock } from "@/engine/titleBlockEngine";
 import {
   CAD_SCALE_PRESETS,
@@ -715,11 +716,26 @@ export function RibbonBar({
                     <button
                       type="button"
                       className="btn-mini"
-                      onClick={() =>
-                        updateView(activeView.id, {
-                          rotationDeg: (((activeView.rotationDeg ?? 0) + 90) % 360),
-                        })
-                      }
+                      onClick={() => {
+                        const nextRot = ((activeView.rotationDeg ?? 0) + 90) % 360;
+                        const snap = geometryStore.getViewSnapshot(activeView.id);
+                        const patch: Partial<typeof activeView> = { rotationDeg: nextRot };
+                        if (
+                          activeView.viewportRectMm &&
+                          activeView.kind !== "detail" &&
+                          snap &&
+                          snap.segmentCount > 0
+                        ) {
+                          patch.viewportRectMm = resizeViewRectKeepingCenter(
+                            activeView.viewportRectMm,
+                            snap.bbox2d,
+                            activeView.scale,
+                            28,
+                            nextRot
+                          );
+                        }
+                        updateView(activeView.id, patch);
+                      }}
                       title="Rotate view 90° counter-clockwise"
                     >
                       ↻ 90°

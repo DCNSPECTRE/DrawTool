@@ -1,5 +1,8 @@
 import { buildSectionViewMatrix } from "@/engine/derivedViewGeometry";
-import { computeViewFrameSizeForScale } from "@/engine/sheetLayout";
+import {
+  computeDetailFrameSizeForScale,
+  computeViewFrameSizeForScale,
+} from "@/engine/sheetLayout";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import type { DrawingView, Point2DMm, ViewDisplayStyle } from "@/types/cad";
@@ -21,6 +24,19 @@ function nextDerivedLabel(views: readonly DrawingView[]): string {
   return `V${views.length + 1}`;
 }
 
+function dedupConsecutivePts(pts: readonly Point2DMm[], eps = 1e-3): Point2DMm[] {
+  const out: Point2DMm[] = [];
+  for (const p of pts) {
+    if (
+      out.length === 0 ||
+      Math.hypot(p.x - out[out.length - 1].x, p.y - out[out.length - 1].y) > eps
+    ) {
+      out.push({ ...p });
+    }
+  }
+  return out;
+}
+
 export class SectionViewTool implements ICadTool {
   readonly id = "section_view" as const;
   readonly label = "Section";
@@ -34,6 +50,8 @@ export class SectionViewTool implements ICadTool {
   private pendingLabel = "A";
   private pendingParent: DrawingView | null = null;
   private pendingFlip = false;
+  private lastAutoSide: boolean | null = null;
+  private lastShiftKey = false;
   private pendingBbox: readonly [number, number, number, number] | null = null;
 
   onActivate(ctx: ToolContext): void {
@@ -51,6 +69,8 @@ export class SectionViewTool implements ICadTool {
     this.current = null;
     this.placeSheetMm = null;
     this.pendingParent = null;
+    this.lastAutoSide = null;
+    this.lastShiftKey = false;
   }
 
   private reset(ctx?: ToolContext): void {
@@ -64,10 +84,43 @@ export class SectionViewTool implements ICadTool {
     this.placeSheetMm = null;
     this.pendingParent = null;
     this.pendingFlip = false;
+    this.lastAutoSide = null;
+    this.lastShiftKey = false;
     ctx?.requestRender?.();
   }
 
+  private getSnappedSectionPlacement(ptSheet: Point2DMm): {
+    center: Point2DMm;
+    alignmentLocked: boolean;
+    projectionDirection?: "above" | "below" | "left" | "right";
+  } {
+    const pRect = this.pendingParent?.viewportRectMm;
+    if (this.points.length !== 2 || !pRect || this.lastShiftKey) {
+      return { center: ptSheet, alignmentLocked: false };
+    }
+    const p0 = this.points[0];
+    const p1 = this.points[1];
+    const dx = Math.abs(p1.x - p0.x);
+    const dy = Math.abs(p1.y - p0.y);
+    const pcx = pRect.x + pRect.width * 0.5;
+    const pcy = pRect.y + pRect.height * 0.5;
+    if (dx >= dy) {
+      return {
+        center: { x: pcx, y: ptSheet.y },
+        alignmentLocked: true,
+        projectionDirection: ptSheet.y >= pcy ? "above" : "below",
+      };
+    }
+    return {
+      center: { x: ptSheet.x, y: pcy },
+      alignmentLocked: true,
+      projectionDirection: ptSheet.x >= pcx ? "right" : "left",
+    };
+  }
+
   private finishCuttingPlane(ctx: ToolContext, evSheetMm?: Point2DMm): void {
+    this.points = dedupConsecutivePts(this.points);
+    this.cutSheetPoints = dedupConsecutivePts(this.cutSheetPoints);
     if (this.points.length < 2) {
       this.reset(ctx);
       return;
@@ -95,7 +148,7 @@ export class SectionViewTool implements ICadTool {
         originMm: { x: 0, y: 0 },
         viewMatrix: sectionMatrix,
         zCut: parent?.zCut
-          ? { ...parent.zCut }
+          ? { ...parent.zCut, enabled: false }
           : {
               enabled: false,
               zMinMm: 0,
@@ -116,6 +169,7 @@ export class SectionViewTool implements ICadTool {
     this.pendingLabel = label;
     this.pendingParent = parent ?? null;
     this.pendingFlip = false;
+    this.lastAutoSide = null;
     this.pendingBbox = ctx.getModelBbox2d?.(parent?.id) ?? null;
     this.placeSheetMm = evSheetMm ?? this.cutSheetPoints[this.cutSheetPoints.length - 1] ?? { x: 200, y: 200 };
     useViewportStore.getState().setPendingViewPlacement({
@@ -126,7 +180,7 @@ export class SectionViewTool implements ICadTool {
       displayStyle: parent?.displayStyle ?? "wireframe_no_hidden_bw",
       sectionFlip: false,
     });
-    ctx.setStatusMessage?.(`Section ${label}-${label}: move cursor to choose side & click to place (Esc=Cancel)`);
+    ctx.setStatusMessage?.(`Section ${label}-${label}: move cursor to choose side & click to place (Shift=Free, Esc=Cancel)`);
     ctx.requestRender?.();
   }
 
@@ -145,6 +199,7 @@ export class SectionViewTool implements ICadTool {
       this.points,
       flip
     );
+    const placed = this.getSnappedSectionPlacement(ptSheet);
     ctx.createDerivedView?.({
       sheetId: ctx.getActiveSheetId?.() ?? doc.activeSheetId,
       name: `Section ${this.pendingLabel}-${this.pendingLabel}`,
@@ -157,9 +212,9 @@ export class SectionViewTool implements ICadTool {
       originMm: { x: 0, y: 0 },
       viewMatrix: sectionMatrix,
       zCut: parent?.zCut
-        ? { ...parent.zCut, enabled: true }
+        ? { ...parent.zCut, enabled: false }
         : {
-            enabled: true,
+            enabled: false,
             zMinMm: 0,
             zMaxMm: 1000,
             cutFillHatchPattern: "ANSI31",
@@ -168,12 +223,14 @@ export class SectionViewTool implements ICadTool {
       parentViewId: parent?.id,
       cuttingPlanePolyline: [...this.points],
       sectionFlip: flip,
+      alignmentLocked: placed.alignmentLocked,
+      ...(placed.projectionDirection ? { projectionDirection: placed.projectionDirection } : {}),
       showLabel: true,
       showZoneRef: true,
       showBorder: false,
       viewportRectMm: {
-        x: Number((ptSheet.x - sz.width * 0.5).toFixed(2)),
-        y: Number((ptSheet.y - sz.height * 0.5).toFixed(2)),
+        x: Number((placed.center.x - sz.width * 0.5).toFixed(2)),
+        y: Number((placed.center.y - sz.height * 0.5).toFixed(2)),
         width: sz.width,
         height: sz.height,
       },
@@ -183,6 +240,7 @@ export class SectionViewTool implements ICadTool {
   }
 
   onPointerDown(ev: PointerEventMm, ctx: ToolContext): void {
+    this.lastShiftKey = ev.shiftKey;
     if (this.phase === "place") {
       if (ev.button === 2) {
         this.reset(ctx);
@@ -199,8 +257,11 @@ export class SectionViewTool implements ICadTool {
       return;
     }
     if (ev.button !== 0) return;
-    this.points.push({ ...ev.worldMm });
-    if (ev.sheetMm) this.cutSheetPoints.push({ ...ev.sheetMm });
+    const last = this.points[this.points.length - 1];
+    if (!last || Math.hypot(ev.worldMm.x - last.x, ev.worldMm.y - last.y) > 1e-3) {
+      this.points.push({ ...ev.worldMm });
+      if (ev.sheetMm) this.cutSheetPoints.push({ ...ev.sheetMm });
+    }
     this.current = { ...ev.worldMm };
     if (this.points.length === 1) {
       ctx.setStatusMessage?.("Section: click next cutting plane point (Enter/DblClick/RMB=Place View)");
@@ -208,6 +269,7 @@ export class SectionViewTool implements ICadTool {
   }
 
   onPointerMove(ev: PointerEventMm): void {
+    this.lastShiftKey = ev.shiftKey;
     if (this.phase === "place") {
       const pt = ev.sheetMm ?? ev.worldMm;
       this.placeSheetMm = { ...pt };
@@ -215,10 +277,11 @@ export class SectionViewTool implements ICadTool {
         const s = this.cutSheetPoints[0];
         const e = this.cutSheetPoints[this.cutSheetPoints.length - 1];
         const cross = (pt.x - s.x) * (e.y - s.y) - (pt.y - s.y) * (e.x - s.x);
-        const flip = cross < 0;
-        if (flip !== this.pendingFlip) {
-          this.pendingFlip = flip;
-          useViewportStore.getState().patchPendingViewPlacement({ sectionFlip: flip });
+        const side = cross < 0;
+        if (side !== this.lastAutoSide) {
+          this.lastAutoSide = side;
+          this.pendingFlip = side;
+          useViewportStore.getState().patchPendingViewPlacement({ sectionFlip: side });
         }
       }
       return;
@@ -277,8 +340,24 @@ export class SectionViewTool implements ICadTool {
       : { width: 120, height: 84 };
     const hw = sz.width * 0.5;
     const hh = sz.height * 0.5;
-    const c = this.placeSheetMm;
-    return [
+    const placed = this.getSnappedSectionPlacement(this.placeSheetMm);
+    const c = placed.center;
+    const annotations: ToolPreviewAnnotation[] = [];
+    if (placed.alignmentLocked && this.pendingParent?.viewportRectMm) {
+      const pRect = this.pendingParent.viewportRectMm;
+      annotations.push({
+        kind: "polyline",
+        space: "sheet",
+        closed: false,
+        dashed: true,
+        rgba: 0xffeb6325,
+        points: [
+          { x: pRect.x + pRect.width * 0.5, y: pRect.y + pRect.height * 0.5 },
+          c,
+        ],
+      });
+    }
+    annotations.push(
       {
         kind: "polyline",
         space: "sheet",
@@ -300,8 +379,9 @@ export class SectionViewTool implements ICadTool {
         text: `SECTION ${this.pendingLabel}-${this.pendingLabel}`,
         fontSizeMm: 3.5,
         rgba: 0xff0f172a,
-      },
-    ];
+      }
+    );
+    return annotations;
   }
 }
 
@@ -354,7 +434,7 @@ export class DetailViewTool implements ICadTool {
     const scale = pending?.scale ?? (parent?.scale ?? 0.01) * 2;
     const style: ViewDisplayStyle = pending?.displayStyle ?? "shaded_color";
     const boundary = pending?.detailBoundaryStyle ?? "circle";
-    const diamMm = Math.max(36, Math.min(240, this.radiusMm * 2 * scale));
+    const { width: diamMm } = computeDetailFrameSizeForScale(this.radiusMm, scale, 20);
 
     ctx.createDerivedView?.({
       sheetId: ctx.getActiveSheetId?.() ?? doc.activeSheetId,
@@ -494,7 +574,7 @@ export class DetailViewTool implements ICadTool {
       const pending = useViewportStore.getState().pendingViewPlacement;
       const scale = pending?.scale ?? (this.pendingParent?.scale ?? 0.01) * 2;
       const boundary = pending?.detailBoundaryStyle ?? "circle";
-      const rSheet = Math.max(18, Math.min(120, this.radiusMm * scale));
+      const rSheet = computeDetailFrameSizeForScale(this.radiusMm, scale, 20).width * 0.5;
       const c = this.placeSheetMm;
       if (boundary === "rectangle") {
         return [
@@ -548,10 +628,12 @@ export class BreakViewTool implements ICadTool {
 
   private start: Point2DMm | null = null;
   private current: Point2DMm | null = null;
+  private previewBbox: readonly [number, number, number, number] | null = null;
 
   onActivate(ctx: ToolContext): void {
     this.start = null;
     this.current = null;
+    this.previewBbox = ctx.getModelBbox2d?.() ?? null;
     ctx.setStatusMessage?.("Break: click start of region to remove (Esc=Cancel)");
   }
 
@@ -560,6 +642,7 @@ export class BreakViewTool implements ICadTool {
     if (!this.start) {
       this.start = { ...ev.worldMm };
       this.current = { ...ev.worldMm };
+      this.previewBbox = ctx.getModelBbox2d?.() ?? null;
       ctx.setStatusMessage?.("Break: click end of region to remove");
       return;
     }
@@ -574,6 +657,42 @@ export class BreakViewTool implements ICadTool {
       const parentId = ctx.getActiveViewId?.() ?? doc.activeViewId;
       const parent = doc.views.find((v) => v.id === parentId) ?? doc.views[0];
       const label = nextDerivedLabel(doc.views);
+      const s = Math.max(parent?.scale ?? 0.01, 1e-4);
+      const breakGapMm = Number(
+        Math.min((endMm - startMm) * 0.25, Math.max(5, 4 / s)).toFixed(2)
+      );
+      const isSheet = ctx.getWorkspaceMode?.() === "sheet";
+      let viewportRectMm: DrawingView["viewportRectMm"] | undefined;
+      if (isSheet) {
+        const pRect = ctx.getActiveViewRectMm?.() ?? parent?.viewportRectMm;
+        const rawBbox = ctx.getModelBbox2d?.(parent?.id) ?? this.previewBbox;
+        const compressedBbox: [number, number, number, number] | null = rawBbox
+          ? axis === "x"
+            ? [
+                rawBbox[0],
+                rawBbox[1],
+                Math.max(rawBbox[0] + 10, rawBbox[2] - ((endMm - startMm) - breakGapMm)),
+                rawBbox[3],
+              ]
+            : [
+                rawBbox[0],
+                rawBbox[1],
+                rawBbox[2],
+                Math.max(rawBbox[1] + 10, rawBbox[3] - ((endMm - startMm) - breakGapMm)),
+              ]
+          : null;
+        const sz = compressedBbox
+          ? computeViewFrameSizeForScale(compressedBbox, s, 28, parent?.rotationDeg ?? 0)
+          : { width: pRect?.width ?? 120, height: pRect?.height ?? 84 };
+        const baseX = pRect ? pRect.x + pRect.width + 14 : 40;
+        const baseY = pRect ? pRect.y + (pRect.height - sz.height) * 0.5 : 80;
+        viewportRectMm = {
+          x: Number(baseX.toFixed(2)),
+          y: Number(baseY.toFixed(2)),
+          width: sz.width,
+          height: sz.height,
+        };
+      }
       ctx.createDerivedView?.({
         sheetId: ctx.getActiveSheetId?.() ?? doc.activeSheetId,
         name: `${parent?.name ?? "View"} (Break ${label})`,
@@ -581,11 +700,12 @@ export class BreakViewTool implements ICadTool {
         kind: "break",
         orientation: parent?.orientation ?? "top",
         projectionTier: parent?.projectionTier ?? "FastPreview",
+        displayStyle: parent?.displayStyle ?? "wireframe_no_hidden_bw",
         scale: parent?.scale ?? 0.01,
         originMm: { x: 0, y: 0 },
         viewMatrix: parent?.viewMatrix ? [...parent.viewMatrix] : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
         zCut: parent?.zCut
-          ? { ...parent.zCut }
+          ? { ...parent.zCut, enabled: false }
           : {
               enabled: false,
               zMinMm: 0,
@@ -596,7 +716,10 @@ export class BreakViewTool implements ICadTool {
         parentViewId: parent?.id,
         breakAxis: axis,
         breakIntervals: [{ startMm, endMm }],
-        breakGapMm: Math.max(5, (endMm - startMm) * 0.05),
+        breakGapMm,
+        showLabel: true,
+        showBorder: false,
+        ...(viewportRectMm ? { viewportRectMm } : {}),
       });
     }
     this.start = null;
@@ -620,6 +743,45 @@ export class BreakViewTool implements ICadTool {
 
   getOverlaySegments(): ToolOverlaySegment[] {
     if (!this.start || !this.current) return [];
-    return [{ p0: this.start, p1: this.current, rgba: 0xff08b3ea, dashed: true }];
+    return [{ p0: this.start, p1: this.current, rgba: 0xff0f172a, dashed: true }];
+  }
+
+  getPreviewAnnotations(): ToolPreviewAnnotation[] {
+    if (!this.start || !this.current) return [];
+    const dx = Math.abs(this.current.x - this.start.x);
+    const dy = Math.abs(this.current.y - this.start.y);
+    const axis: "x" | "y" = dx >= dy ? "x" : "y";
+    const s = axis === "x" ? Math.min(this.start.x, this.current.x) : Math.min(this.start.y, this.current.y);
+    const e = axis === "x" ? Math.max(this.start.x, this.current.x) : Math.max(this.start.y, this.current.y);
+    if (e - s <= 1e-2) return [];
+    const bb = this.previewBbox;
+    const minY = bb ? bb[1] : Math.min(this.start.y, this.current.y) - 500;
+    const maxY = bb ? bb[3] : Math.max(this.start.y, this.current.y) + 500;
+    const minX = bb ? bb[0] : Math.min(this.start.x, this.current.x) - 500;
+    const maxX = bb ? bb[2] : Math.max(this.start.x, this.current.x) + 500;
+    const pts: Point2DMm[] =
+      axis === "x"
+        ? [
+            { x: s, y: minY },
+            { x: e, y: minY },
+            { x: e, y: maxY },
+            { x: s, y: maxY },
+          ]
+        : [
+            { x: minX, y: s },
+            { x: maxX, y: s },
+            { x: maxX, y: e },
+            { x: minX, y: e },
+          ];
+    return [
+      {
+        kind: "polyline",
+        closed: true,
+        dashed: true,
+        rgba: 0xff0f172a,
+        fillRgba: 0x3308b3ea,
+        points: pts,
+      },
+    ];
   }
 }

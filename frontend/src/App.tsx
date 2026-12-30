@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   cancelProjection,
   exportVectorFile,
@@ -36,14 +36,14 @@ import { TitleBlockDesignerModal } from "@/components/TitleBlockDesignerModal";
 import { ViewPropertiesDialog } from "@/components/ViewPropertiesDialog";
 import { ViewportHud } from "@/components/ViewportHud";
 import { buildExportOverlayPayload } from "@/engine/exportPayloadBuilder";
-import { geometryStore } from "@/engine/geometryStore";
+import { computeDemoSectionCutLoops, geometryStore } from "@/engine/geometryStore";
 import {
   buildEdrawSavePayload,
   deriveDefaultProjectFilename,
 } from "@/engine/projectSerializer";
 import { recordRecentProject, shouldShowSplashOnStartup } from "@/engine/recentProjects";
 import { decodeShadeBuffer } from "@/engine/shadeDecoder";
-import { computeSheetLayout } from "@/engine/sheetLayout";
+import { computeSheetLayout, computeViewFrameSizeForScale } from "@/engine/sheetLayout";
 import {
   CAD_SCALE_PRESETS,
   computeProjectedViewSpec,
@@ -181,13 +181,21 @@ export function App() {
     }
   }, []);
 
+  const projGenRef = useRef<Map<number, number>>(new Map());
+
   const projectViewById = useCallback(
-    async (viewId: number, overrides?: { cachePath?: string; sourcePath?: string | null }) => {
+    async (
+      viewId: number,
+      overrides?: { cachePath?: string; sourcePath?: string | null; autoFitFrame?: boolean }
+    ) => {
       const docState = useDocumentStore.getState();
       const doc = docState.doc;
       const view = doc.views.find((v) => v.id === viewId) ?? doc.views[0];
       const cachePath = overrides?.cachePath ?? doc.cachePath;
       if (!view || !cachePath || !isTauriRuntime()) return;
+
+      const gen = (projGenRef.current.get(view.id) ?? 0) + 1;
+      projGenRef.current.set(view.id, gen);
 
       const vp = useViewportStore.getState();
       const jobId = Math.max(1, Date.now() % 1_000_000);
@@ -210,6 +218,13 @@ export function App() {
           ...(view.hiddenNodeIds ?? []),
         ]);
 
+        const detailClipRadius =
+          view.kind === "detail" && view.detailRadiusMm
+            ? view.detailBoundaryStyle === "rectangle"
+              ? view.detailRadiusMm * Math.SQRT2
+              : view.detailRadiusMm
+            : undefined;
+
         const t0 = performance.now();
         const { meta, buffer } = await projectViewAndReadBuffer({
           cachePath,
@@ -227,8 +242,8 @@ export function App() {
           sectionFlip: view.sectionFlip,
           sectionDepthMm: view.sectionDepthMm,
           detailClip:
-            view.kind === "detail" && view.detailCenterMm && view.detailRadiusMm
-              ? [view.detailCenterMm.x, view.detailCenterMm.y, view.detailRadiusMm]
+            view.kind === "detail" && view.detailCenterMm && detailClipRadius
+              ? [view.detailCenterMm.x, view.detailCenterMm.y, detailClipRadius]
               : undefined,
           breakAxis: mapBreakAxis(view.breakAxis),
           breakIntervals: view.breakIntervals
@@ -237,6 +252,10 @@ export function App() {
           breakGapMm: view.breakGapMm,
         });
         const elapsedMs = performance.now() - t0;
+
+        if (projGenRef.current.get(view.id) !== gen) {
+          return; // Superseded by a newer projection request for this view
+        }
 
         if (meta.cancelled || !buffer) {
           vp.setStatusMessage(`Projection cancelled (${view.name})`);
@@ -259,15 +278,22 @@ export function App() {
         });
         const snap = geometryStore.loadFromEd2dBuffer(buffer, view.id);
         await loadCompanionShade(meta.ed2dPath, view.id);
+        if (overrides?.autoFitFrame && snap.segmentCount > 0) {
+          useDocumentStore.getState().resizeViewFrameToGeometry(view.id, snap.bbox2d);
+        }
         vp.setStatusMessage(
           `${view.name} [${view.projectionTier}] -> ${snap.segmentCount.toLocaleString()} segs (${(elapsedMs / 1000).toFixed(2)}s)`
         );
       } catch (err) {
-        vp.setStatusMessage(
-          `Projection failed: ${err instanceof Error ? err.message : String(err)}`
-        );
+        if (projGenRef.current.get(view.id) === gen) {
+          vp.setStatusMessage(
+            `Projection failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
       } finally {
-        useViewportStore.getState().setProjectionJob(null);
+        if (projGenRef.current.get(view.id) === gen) {
+          useViewportStore.getState().setProjectionJob(null);
+        }
       }
     },
     [loadCompanionShade]
@@ -291,7 +317,16 @@ export function App() {
             sourceSha256: summary.sourceSha256,
             xcafNodes: summary.nodes.length > 0 ? summary.nodes : doc.xcafNodes,
           });
-          await projectViewById(doc.activeViewId, { cachePath: summary.cachePath });
+          const sheetViews = doc.views.filter(
+            (v) => v.sheetId === doc.activeSheetId && !v.suppressed
+          );
+          const orderedIds = [
+            doc.activeViewId,
+            ...sheetViews.map((v) => v.id).filter((id) => id !== doc.activeViewId),
+          ];
+          for (const vid of orderedIds) {
+            await projectViewById(vid, { cachePath: summary.cachePath });
+          }
         } else {
           useViewportStore.getState().setStatusMessage(`Opened project ${projectPath}`);
         }
@@ -601,13 +636,24 @@ export function App() {
     (view: Omit<DrawingView, "id">) => {
       const id = useDocumentStore.getState().addView(view);
       if (isTauriRuntime() && useDocumentStore.getState().doc.cachePath) {
-        void projectViewById(id);
+        void projectViewById(id, { autoFitFrame: true });
       } else {
-        geometryStore.loadDemoProjectionForOrientation(
-          id,
-          view.orientation ?? "top",
-          view.viewMatrix
-        );
+        const doc = useDocumentStore.getState().doc;
+        const created = doc.views.find((v) => v.id === id);
+        if (created) {
+          const parent =
+            created.parentViewId !== undefined
+              ? doc.views.find((v) => v.id === created.parentViewId)
+              : undefined;
+          const snap = geometryStore.loadDemoProjectionForView(created, parent);
+          if (created.kind.startsWith("section")) {
+            const cutLoops = computeDemoSectionCutLoops(created, parent);
+            useDocumentStore.getState().setViewRuntimeData(id, { cutLoops });
+          }
+          if (snap.segmentCount > 0) {
+            useDocumentStore.getState().resizeViewFrameToGeometry(id, snap.bbox2d);
+          }
+        }
         useViewportStore.getState().setStatusMessage(`Created view: ${view.name}`);
       }
     },
@@ -622,16 +668,23 @@ export function App() {
       if (isTauriRuntime() && doc.cachePath) {
         setIsBusy(true);
         try {
-          await projectViewById(viewId);
+          await projectViewById(viewId, { autoFitFrame: true });
         } finally {
           setIsBusy(false);
         }
       } else {
-        geometryStore.loadDemoProjectionForOrientation(
-          viewId,
-          v.orientation ?? "top",
-          v.viewMatrix
-        );
+        const parent =
+          v.parentViewId !== undefined
+            ? doc.views.find((pv) => pv.id === v.parentViewId)
+            : undefined;
+        const snap = geometryStore.loadDemoProjectionForView(v, parent);
+        if (v.kind.startsWith("section")) {
+          const cutLoops = computeDemoSectionCutLoops(v, parent);
+          useDocumentStore.getState().setViewRuntimeData(viewId, { cutLoops });
+        }
+        if (snap.segmentCount > 0) {
+          useDocumentStore.getState().resizeViewFrameToGeometry(viewId, snap.bbox2d);
+        }
       }
     },
     [projectViewById]
@@ -660,8 +713,8 @@ export function App() {
     const rowH = (areaH - gap) * 0.52;
     const botH = areaH - gap - rowH;
 
-    // Pick a clean architectural/facility scale matching sheet dimensions
-    const scale = sheet.widthMm >= 700 ? 1 / 200 : sheet.widthMm >= 400 ? 1 / 250 : 1 / 500;
+    // Initial scale before inspecting actual projected model bboxes
+    const initialScale = sheet.widthMm >= 700 ? 1 / 200 : sheet.widthMm >= 400 ? 1 / 250 : 1 / 500;
     const frontMatrix = getViewPresetMatrix("front");
     const zCutBase = {
       enabled: false,
@@ -672,16 +725,16 @@ export function App() {
     };
 
     const isThird = standard === "third_angle";
-    const frontRect = isThird
+    const frontRectInit = isThird
       ? { x: areaX, y: areaY, width: colW, height: botH }
       : { x: areaX + sideW + gap, y: areaY + botH + gap, width: colW, height: rowH };
-    const topRect = isThird
+    const topRectInit = isThird
       ? { x: areaX, y: areaY + botH + gap, width: colW, height: rowH }
       : { x: areaX + sideW + gap, y: areaY, width: colW, height: botH };
-    const sideRect = isThird
+    const sideRectInit = isThird
       ? { x: areaX + colW + gap, y: areaY, width: sideW, height: botH }
       : { x: areaX, y: areaY + botH + gap, width: sideW, height: rowH };
-    const isoRect = isThird
+    const isoRectInit = isThird
       ? { x: areaX + colW + gap, y: areaY + botH + gap, width: sideW, height: rowH }
       : { x: areaX, y: areaY, width: sideW, height: botH };
 
@@ -693,9 +746,11 @@ export function App() {
       projectionTier: "FastPreview",
       displayStyle: "wireframe_no_hidden_bw",
       alignmentLocked: false,
-      scale,
+      showLabel: true,
+      showBorder: false,
+      scale: initialScale,
       originMm: { x: 0, y: 0 },
-      viewportRectMm: frontRect,
+      viewportRectMm: frontRectInit,
       viewMatrix: frontMatrix,
       zCut: zCutBase,
     });
@@ -716,9 +771,11 @@ export function App() {
       displayStyle: "wireframe_no_hidden_bw",
       projectionDirection: topDir,
       alignmentLocked: true,
-      scale,
+      showLabel: true,
+      showBorder: false,
+      scale: initialScale,
       originMm: { x: 0, y: 0 },
-      viewportRectMm: topRect,
+      viewportRectMm: topRectInit,
       viewMatrix: topSpec.matrix,
       zCut: zCutBase,
     });
@@ -733,9 +790,11 @@ export function App() {
       displayStyle: "wireframe_bw",
       projectionDirection: sideDir,
       alignmentLocked: true,
-      scale,
+      showLabel: true,
+      showBorder: false,
+      scale: initialScale,
       originMm: { x: 0, y: 0 },
-      viewportRectMm: sideRect,
+      viewportRectMm: sideRectInit,
       viewMatrix: sideSpec.matrix,
       zCut: zCutBase,
     });
@@ -750,9 +809,11 @@ export function App() {
       displayStyle: "shaded_color",
       projectionDirection: "iso_ne",
       alignmentLocked: false,
-      scale,
+      showLabel: true,
+      showBorder: false,
+      scale: initialScale,
       originMm: { x: 0, y: 0 },
-      viewportRectMm: isoRect,
+      viewportRectMm: isoRectInit,
       viewMatrix: isoSpec.matrix,
       zCut: zCutBase,
     });
@@ -773,10 +834,10 @@ export function App() {
     }
 
     const targets = [
-      { id: frontId, orient: "front" as const, matrix: frontMatrix },
-      { id: topId, orient: topSpec.orientation, matrix: topSpec.matrix },
-      { id: sideId, orient: sideSpec.orientation, matrix: sideSpec.matrix },
-      { id: isoId, orient: isoSpec.orientation, matrix: isoSpec.matrix },
+      { id: frontId },
+      { id: topId },
+      { id: sideId },
+      { id: isoId },
     ];
     if (isTauriRuntime() && useDocumentStore.getState().doc.cachePath) {
       setIsBusy(true);
@@ -788,10 +849,92 @@ export function App() {
         setIsBusy(false);
       }
     } else {
+      const latestDoc = useDocumentStore.getState().doc;
       for (const t of targets) {
-        geometryStore.loadDemoProjectionForOrientation(t.id, t.orient, t.matrix);
+        const vw = latestDoc.views.find((v) => v.id === t.id);
+        if (vw) geometryStore.loadDemoProjectionForView(vw);
       }
     }
+
+    // Fit scale and exact aligned centers from projected bboxes
+    const fBb = geometryStore.getViewSnapshot(frontId)?.bbox2d;
+    const tBb = geometryStore.getViewSnapshot(topId)?.bbox2d;
+    const sBb = geometryStore.getViewSnapshot(sideId)?.bbox2d;
+    const iBb = geometryStore.getViewSnapshot(isoId)?.bbox2d;
+    const span = (bb: readonly [number, number, number, number] | undefined) =>
+      bb && bb[2] > bb[0] && bb[3] > bb[1]
+        ? { w: bb[2] - bb[0], h: bb[3] - bb[1] }
+        : { w: 48000, h: 24000 };
+    const fSp = span(fBb);
+    const tSp = span(tBb);
+    const sSp = span(sBb);
+    const iSp = span(iBb);
+
+    const reqW = Math.max(fSp.w, tSp.w) + Math.max(sSp.w, iSp.w);
+    const reqH = Math.max(fSp.h, sSp.h) + Math.max(tSp.h, iSp.h);
+    const padW = 16 * 2;
+    const padH = 24 * 2;
+    const rawFit = Math.min(
+      (areaW - gap - padW) / Math.max(1e-3, reqW * 1.12),
+      (areaH - gap - padH) / Math.max(1e-3, reqH * 1.12)
+    );
+    const sortedPresets = [...CAD_SCALE_PRESETS].sort((a, b) => b.value - a.value);
+    const chosenScale =
+      sortedPresets.find((p) => p.value <= rawFit)?.value ?? Math.max(0.0001, rawFit);
+
+    const fallbackBb = (sp: { w: number; h: number }): [number, number, number, number] => [0, 0, sp.w, sp.h];
+    const fSz = computeViewFrameSizeForScale(fBb ?? fallbackBb(fSp), chosenScale, 28);
+    const tSz = computeViewFrameSizeForScale(tBb ?? fallbackBb(tSp), chosenScale, 28);
+    const sSz = computeViewFrameSizeForScale(sBb ?? fallbackBb(sSp), chosenScale, 28);
+    const iSz = computeViewFrameSizeForScale(iBb ?? fallbackBb(iSp), chosenScale, 28);
+
+    const mainColW = Math.max(fSz.width, tSz.width);
+    const secColW = Math.max(sSz.width, iSz.width);
+    const mainRowH = Math.max(fSz.height, sSz.height);
+    const secRowH = Math.max(tSz.height, iSz.height);
+    const totalW = mainColW + gap + secColW;
+    const totalH = mainRowH + gap + secRowH;
+    const originX = areaX + (areaW - totalW) * 0.5;
+    const originY = areaY + (areaH - totalH) * 0.5;
+
+    const mainColCx = isThird
+      ? originX + mainColW * 0.5
+      : originX + secColW + gap + mainColW * 0.5;
+    const secColCx = isThird
+      ? originX + mainColW + gap + secColW * 0.5
+      : originX + secColW * 0.5;
+    const mainRowCy = isThird
+      ? originY + mainRowH * 0.5
+      : originY + secRowH + gap + mainRowH * 0.5;
+    const secRowCy = isThird
+      ? originY + mainRowH + gap + secRowH * 0.5
+      : originY + secRowH * 0.5;
+
+    const centered = (cx: number, cy: number, sz: { width: number; height: number }) => ({
+      x: Number((cx - sz.width * 0.5).toFixed(2)),
+      y: Number((cy - sz.height * 0.5).toFixed(2)),
+      width: sz.width,
+      height: sz.height,
+    });
+
+    const updater = useDocumentStore.getState();
+    updater.updateView(frontId, {
+      scale: chosenScale,
+      viewportRectMm: centered(mainColCx, mainRowCy, fSz),
+    });
+    updater.updateView(topId, {
+      scale: chosenScale,
+      viewportRectMm: centered(mainColCx, secRowCy, tSz),
+    });
+    updater.updateView(sideId, {
+      scale: chosenScale,
+      viewportRectMm: centered(secColCx, mainRowCy, sSz),
+    });
+    updater.updateView(isoId, {
+      scale: chosenScale,
+      viewportRectMm: centered(secColCx, secRowCy, iSz),
+    });
+
     useViewportStore
       .getState()
       .setStatusMessage(

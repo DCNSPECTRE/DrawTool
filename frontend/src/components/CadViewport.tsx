@@ -6,8 +6,15 @@ import {
   computeSheetLayout,
   computeSheetViewportTransform as computeSharedSheetVt,
   computeViewSheetRects,
+  getViewPivotMm,
+  modelToSheetPoint,
+  sheetToModelPoint,
 } from "@/engine/sheetLayout";
-import { spatialIndex, type SnapCandidate } from "@/engine/spatialIndex";
+import {
+  getSpatialIndexForView,
+  spatialIndex,
+  type SnapCandidate,
+} from "@/engine/spatialIndex";
 import { parseExcelClipboardToCustomTable } from "@/engine/tableClipboard";
 import { CAD_SCALE_PRESETS, VIEW_DISPLAY_STYLES } from "@/engine/viewPresets";
 import {
@@ -209,6 +216,7 @@ function getActiveSheetContext(
   const viewRect = activeView ? rects.get(activeView.id) : undefined;
   const viewSnapBbox = activeView ? geometryStore.getViewSnapshot(activeView.id)?.bbox2d ?? bbox : bbox;
   const vt = computeSharedSheetVt(layout, activeView, viewSnapBbox, viewRect);
+  const rotCenterMm = getViewPivotMm(activeView, viewSnapBbox);
   const isCircularDetail = activeView?.kind === "detail" && activeView.detailBoundaryStyle !== "rectangle";
   const clipCircleMm: [number, number, number] | undefined =
     isCircularDetail && viewRect
@@ -224,6 +232,7 @@ function getActiveSheetContext(
       ...vt,
       displayStyle: activeView?.displayStyle,
       rotationDeg: activeView?.rotationDeg,
+      rotCenterMm,
       ...(clipCircleMm ? { clipCircleMm } : {}),
     },
     viewRect,
@@ -336,7 +345,11 @@ export function CadViewport({
         }
       },
       hitTestEntity: (pt) => {
-        const hit = spatialIndex.hitTest(pt, tolMm, enabled);
+        const idx = getSpatialIndexForView(
+          activeViewId,
+          geometryStore.getViewSnapshot(activeViewId)
+        );
+        const hit = idx.hitTest(pt, tolMm, enabled);
         if (hit !== null && hiddenExpanded.has(hit)) return null;
         return hit;
       },
@@ -435,15 +448,16 @@ export function CadViewport({
           let snap = geometryStore.getViewSnapshot(sv.id);
           if (!snap && !doc.cachePath) {
             // Auto-populate 3D demo projection in browser preview so every view renders immediately
-            snap = geometryStore.loadDemoProjectionForOrientation(
-              sv.id,
-              sv.orientation ?? "top",
-              sv.viewMatrix
-            );
+            const parent =
+              sv.parentViewId !== undefined
+                ? doc.views.find((v) => v.id === sv.parentViewId)
+                : undefined;
+            snap = geometryStore.loadDemoProjectionForView(sv, parent);
           }
           if (!snap || snap.segmentCount === 0) continue;
           const rect = viewRects.get(sv.id) ?? layout.viewportRect;
           const svVt = computeSharedSheetVt(layout, sv, snap.bbox2d, rect);
+          const rotCenterMm = getViewPivotMm(sv, snap.bbox2d);
           const isCircularDetail = sv.kind === "detail" && sv.detailBoundaryStyle !== "rectangle";
           const clipCircleMm: [number, number, number] | undefined = isCircularDetail
             ? [
@@ -463,6 +477,7 @@ export function CadViewport({
               ...svVt,
               displayStyle: sv.displayStyle,
               rotationDeg: sv.rotationDeg,
+              rotCenterMm,
               ...(clipCircleMm ? { clipCircleMm } : {}),
             },
             displayStyle: sv.displayStyle,
@@ -484,21 +499,17 @@ export function CadViewport({
       let snapCandidate: SnapCandidate | null = vp.snapEnabled ? vp.activeSnap : null;
       const toolIsSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
       if (vt && !toolIsSheetSpace) {
-        const s = vt.scale;
-        const ox = vt.originMm.x;
-        const oy = vt.originMm.y;
+        const pivot = vt.rotCenterMm ?? { x: 0, y: 0 };
+        const rotDeg = vt.rotationDeg ?? 0;
         overlaySegments = rawOverlaySegments.map((seg) => ({
           ...seg,
-          p0: { x: ox + seg.p0.x * s, y: oy + seg.p0.y * s },
-          p1: { x: ox + seg.p1.x * s, y: oy + seg.p1.y * s },
+          p0: modelToSheetPoint(seg.p0, vt, pivot, rotDeg),
+          p1: modelToSheetPoint(seg.p1, vt, pivot, rotDeg),
         }));
         if (snapCandidate) {
           snapCandidate = {
             ...snapCandidate,
-            pointMm: {
-              x: ox + snapCandidate.pointMm.x * s,
-              y: oy + snapCandidate.pointMm.y * s,
-            },
+            pointMm: modelToSheetPoint(snapCandidate.pointMm, vt, pivot, rotDeg),
           };
         }
       }
@@ -875,9 +886,15 @@ export function CadViewport({
     const ctx = getActiveSheetContext(geometryStore.getSnapshot().bbox2d, vid);
     if (!ctx) return { ...camPt, sheetX: camPt.x, sheetY: camPt.y, effScale: 1 };
     const s = Math.max(ctx.vt.scale, 1e-6);
+    const modelPt = sheetToModelPoint(
+      { x: camPt.x, y: camPt.y },
+      ctx.vt,
+      ctx.vt.rotCenterMm ?? { x: 0, y: 0 },
+      ctx.vt.rotationDeg ?? 0
+    );
     return {
-      x: (camPt.x - ctx.vt.originMm.x) / s,
-      y: (camPt.y - ctx.vt.originMm.y) / s,
+      x: modelPt.x,
+      y: modelPt.y,
       sheetX: camPt.x,
       sheetY: camPt.y,
       localX: camPt.localX,
@@ -1006,13 +1023,19 @@ export function CadViewport({
       ])
     );
     const tolMm = 12 / Math.max(vp.pxPerMm * pt.effScale, 1e-6);
-    const snap = vp.snapEnabled
-      ? spatialIndex.findSnap({ x: pt.x, y: pt.y }, tolMm, enabled, {
-          hiddenEntityIds,
-          osnapModes: vp.osnapModes,
-          sketchEntities: doc.sketchEntities,
-        })
-      : null;
+    const snapViewId = effView?.id ?? doc.activeViewId;
+    const snapIdx = getSpatialIndexForView(
+      snapViewId,
+      geometryStore.getViewSnapshot(snapViewId)
+    );
+    const snap =
+      vp.snapEnabled && vp.pendingViewPlacement === null
+        ? snapIdx.findSnap({ x: pt.x, y: pt.y }, tolMm, enabled, {
+            hiddenEntityIds,
+            osnapModes: vp.osnapModes,
+            sketchEntities: doc.sketchEntities,
+          })
+        : null;
 
     const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
     const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
@@ -1169,7 +1192,11 @@ export function CadViewport({
         ])
       );
       const tolMm = 10 / Math.max(vp.pxPerMm * pt.effScale, 1e-6);
-      const hitNode = spatialIndex.hitTest({ x: pt.x, y: pt.y }, tolMm, enabled);
+      const hitIdx = getSpatialIndexForView(
+        hitView.id,
+        geometryStore.getViewSnapshot(hitView.id)
+      );
+      const hitNode = hitIdx.hitTest({ x: pt.x, y: pt.y }, tolMm, enabled);
       if (hitNode !== null && !hiddenExpanded.has(hitNode)) {
         vp.setSelectedEntityId(hitNode);
         vp.setHighlightedNodeIds([]);

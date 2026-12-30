@@ -150,6 +150,16 @@ export function getViewPresetMatrix(orientation: StandardViewOrientation): numbe
   if (orientation in STANDARD_VIEW_PRESETS) {
     return [...STANDARD_VIEW_PRESETS[orientation as StandardPresetKey].matrix];
   }
+  if (orientation === "dimetric") {
+    const rx = rotXMat4(20.7 * (Math.PI / 180));
+    const ry = rotYMat4(22.2 * (Math.PI / 180));
+    return mulMat4(mulMat4(rx, ry), STANDARD_VIEW_PRESETS.front.matrix);
+  }
+  if (orientation === "trimetric") {
+    const rx = rotXMat4(25 * (Math.PI / 180));
+    const ry = rotYMat4(35 * (Math.PI / 180));
+    return mulMat4(mulMat4(rx, ry), STANDARD_VIEW_PRESETS.front.matrix);
+  }
   return [...STANDARD_VIEW_PRESETS.top.matrix];
 }
 
