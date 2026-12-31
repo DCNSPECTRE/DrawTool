@@ -40,7 +40,10 @@ import { alignBalloonsMagnetically, generateAutoBalloons } from "@/engine/balloo
 import { buildBomTable, buildBomWithNodeIndex } from "@/engine/bomGenerator";
 import { geometryStore } from "@/engine/geometryStore";
 import { resizeViewRectKeepingCenter } from "@/engine/sheetLayout";
-import { createInventorIsoTitleBlock } from "@/engine/titleBlockEngine";
+import {
+  createIndustrialA1DrawingTemplate,
+  createInventorIsoTitleBlock,
+} from "@/engine/titleBlockEngine";
 import {
   CAD_SCALE_PRESETS,
   formatScaleRatio,
@@ -55,6 +58,7 @@ import {
   PAPER_DIMENSIONS_MM,
   type DisplayUnits,
   type PaperStandard,
+  type PdfExportQuality,
   type ProjectionAngleStandard,
   type ProjectionTier,
   type StandardViewOrientation,
@@ -67,13 +71,16 @@ export interface RibbonBarProps {
   onOpenEdraw: () => void;
   onSaveEdraw: () => void;
   onExportVector: (format: ExportFormat) => void;
+  onOpenExportDialog?: (format?: ExportFormat) => void;
+  pdfQuality?: PdfExportQuality;
+  onChangePdfQuality?: (quality: PdfExportQuality) => void;
   onChangeOrientation: (orientation: StandardViewOrientation) => void;
   onChangeTier: (tier: ProjectionTier) => void;
   onApplyZCut: (enabled: boolean, zMinMm: number, zMaxMm: number) => void;
   onCancelProjection: () => void;
   onOpenDerivedViewDialog: () => void;
   onCreateThreeViewLayout: () => void;
-  onOpenTitleBlockDesigner: (initialTab?: "design" | "import" | "page") => void;
+  onOpenTitleBlockDesigner: (initialTab?: "design" | "columns" | "import" | "page") => void;
   onSelectView: (viewId: number) => void;
   onOpenBaseViewDialog?: () => void;
   onEditView?: (viewId: number) => void;
@@ -109,6 +116,9 @@ export function RibbonBar({
   onOpenEdraw,
   onSaveEdraw,
   onExportVector,
+  onOpenExportDialog,
+  pdfQuality = "standard",
+  onChangePdfQuality,
   onChangeOrientation,
   onChangeTier,
   onApplyZCut,
@@ -476,6 +486,16 @@ export function RibbonBar({
             <IconExport size={14} />
             <span>Export PDF</span>
           </button>
+          {onOpenExportDialog && (
+            <button
+              className="qab-btn"
+              title="Open Export Options (PDF quality, DXF, DWG, SVG)"
+              disabled={isBusy}
+              onClick={() => onOpenExportDialog("pdf")}
+            >
+              <span>Export…</span>
+            </button>
+          )}
         </div>
 
         <div className="qab-center">
@@ -941,6 +961,32 @@ export function RibbonBar({
                       widthMm: 841,
                       heightMm: 594,
                     });
+                    updateTitleBlock(activeSheet.id, createIndustrialA1DrawingTemplate());
+                    setWorkspaceMode("sheet", activeSheet.id);
+                    const canvas = document.querySelector<HTMLCanvasElement>(".cad-canvas");
+                    if (canvas && canvas.clientWidth > 0 && canvas.clientHeight > 0) {
+                      useViewportStore
+                        .getState()
+                        .fitBounds([0, 0, 841, 594], canvas.clientWidth, canvas.clientHeight);
+                    }
+                    setStatus(
+                      "Applied Industrial A1 layout (12×8 boxed grid + editable/removable right-column sections — click any section header to edit)"
+                    );
+                  }}
+                  title="Switch sheet to ISO A1 (841×594mm) with full-width bottom strip, dual logo slots, and modular right-hand column sections"
+                >
+                  <span className="rib-icon"><IconSheet /></span>
+                  <span className="rib-label">Industrial A1</span>
+                </button>
+                <button
+                  type="button"
+                  className="rib-btn accent"
+                  onClick={() => {
+                    updateSheet(activeSheet.id, {
+                      paperStandard: "ISO_A1",
+                      widthMm: 841,
+                      heightMm: 594,
+                    });
                     updateTitleBlock(activeSheet.id, createInventorIsoTitleBlock());
                     setWorkspaceMode("sheet", activeSheet.id);
                     const canvas = document.querySelector<HTMLCanvasElement>(".cad-canvas");
@@ -1094,11 +1140,39 @@ export function RibbonBar({
           <>
             <div className="rib-panel">
               <div className="rib-controls">
-                <button type="button" className="rib-btn accent" disabled={isBusy} onClick={() => onExportVector("pdf")}>
+                <button
+                  type="button"
+                  className="rib-btn accent"
+                  disabled={isBusy}
+                  onClick={() => onExportVector("pdf")}
+                  title={`Export PDF (${pdfQuality} quality with FlateDecode compression)`}
+                >
                   <span className="rib-icon"><IconExport /></span>
                   <span className="rib-label">Export PDF</span>
                 </button>
-                <button type="button" className="rib-btn" disabled={isBusy} onClick={() => onExportVector("dxf")}>
+                <div className="rib-stack" style={{ justifyContent: "center" }}>
+                  <label className="rib-inline-row" style={{ gap: 4 }}>
+                    <span>Quality</span>
+                    <select
+                      className="cad-select"
+                      aria-label="PDF Export Quality"
+                      value={pdfQuality}
+                      onChange={(e) => onChangePdfQuality?.(e.target.value as PdfExportQuality)}
+                    >
+                      <option value="draft">Draft</option>
+                      <option value="standard">Standard</option>
+                      <option value="high">High</option>
+                      <option value="maximum">Maximum</option>
+                    </select>
+                  </label>
+                </div>
+                <button
+                  type="button"
+                  className="rib-btn"
+                  disabled={isBusy}
+                  onClick={() => (onOpenExportDialog ? onOpenExportDialog("dxf") : onExportVector("dxf"))}
+                  title="Export DXF R2010/R12 (AutoCAD & MicroStation compatible)"
+                >
                   <span className="rib-icon"><IconExport /></span>
                   <span className="rib-label">Export DXF</span>
                 </button>
@@ -1106,7 +1180,7 @@ export function RibbonBar({
                   type="button"
                   className="rib-btn"
                   disabled={isBusy}
-                  onClick={() => onExportVector("dwg")}
+                  onClick={() => (onOpenExportDialog ? onOpenExportDialog("dwg") : onExportVector("dwg"))}
                   title="Export AutoCAD DWG (uses external ODA File Converter or dxf2dwg)"
                 >
                   <span className="rib-icon"><IconExport /></span>
@@ -1116,6 +1190,18 @@ export function RibbonBar({
                   <span className="rib-icon"><IconExport /></span>
                   <span className="rib-label">Export SVG</span>
                 </button>
+                {onOpenExportDialog && (
+                  <button
+                    type="button"
+                    className="rib-btn accent"
+                    disabled={isBusy}
+                    onClick={() => onOpenExportDialog("pdf")}
+                    title="Open Export Dialog (PDF quality, DXF R2010/R12, MicroStation profile, DWG)"
+                  >
+                    <span className="rib-icon"><IconExport /></span>
+                    <span className="rib-label">Export Options…</span>
+                  </button>
+                )}
               </div>
               <div className="rib-panel-title">Zero-GPL Vector Output</div>
             </div>

@@ -21,6 +21,10 @@ import {
   scaleColumnWidthsToTotal,
 } from "@/engine/tableResize";
 import {
+  DRAWING_COLUMN_SECTION_PRESETS,
+  type DrawingColumnSectionPresetId,
+} from "@/engine/titleBlockEngine";
+import {
   CAD_SCALE_PRESETS,
   formatScaleRatio,
   getViewPresetMatrix,
@@ -45,6 +49,7 @@ import {
   type ProjectionTier,
   type StandardViewOrientation,
   type TextStyleCategory,
+  type TitleBlockColumnSection,
   type ViewDisplayStyle,
   type WeldSymbol,
 } from "@/types/cad";
@@ -133,15 +138,18 @@ export function PropertyInspector({
   const setViewAlignmentLocked = useDocumentStore((s) => s.setViewAlignmentLocked);
   const setViewOrientation = useDocumentStore((s) => s.setViewOrientation);
   const setViewProjectionTier = useDocumentStore((s) => s.setViewProjectionTier);
+  const updateTitleBlock = useDocumentStore((s) => s.updateTitleBlock);
   const toggleNodesVisibility = useDocumentStore((s) => s.toggleNodesVisibility);
   const isolateNodes = useDocumentStore((s) => s.isolateNodes);
 
   const selection = useViewportStore((s) => s.selection);
+  const workspaceMode = useViewportStore((s) => s.workspaceMode);
   const setSelection = useViewportStore((s) => s.setSelection);
   const clearSelection = useViewportStore((s) => s.clearSelection);
   const setStatus = useViewportStore((s) => s.setStatusMessage);
 
   const layers = Object.values(doc.layers).sort((a, b) => a.id - b.id);
+  const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
   const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
   const inspectedView =
     selection?.kind === "view"
@@ -1749,11 +1757,214 @@ export function PropertyInspector({
         </div>
       );
     }
+  } else if (selection?.kind === "title_block_section" && activeSheet) {
+    const rc = activeSheet.titleBlock.rightColumn;
+    const focusedSecId = String(selection.id);
+    const applyRc = (nextRc: NonNullable<typeof rc>) => {
+      updateTitleBlock(activeSheet.id, { rightColumn: nextRc });
+    };
+    const updateSec = (secId: string, patch: Partial<TitleBlockColumnSection>) => {
+      if (!rc) return;
+      applyRc({
+        ...rc,
+        sections: rc.sections.map((s) => (s.id === secId ? { ...s, ...patch } : s)),
+      });
+    };
+    const moveSec = (idx: number, dir: -1 | 1) => {
+      if (!rc) return;
+      const target = idx + dir;
+      if (target < 0 || target >= rc.sections.length) return;
+      const next = [...rc.sections];
+      const [item] = next.splice(idx, 1);
+      next.splice(target, 0, item);
+      applyRc({ ...rc, sections: next });
+    };
+    const removeSec = (secId: string) => {
+      if (!rc) return;
+      applyRc({ ...rc, sections: rc.sections.filter((s) => s.id !== secId) });
+      if (focusedSecId === secId) setSelection(null);
+    };
+    const addSec = () => {
+      const baseRc = rc ?? {
+        enabled: true,
+        widthMm: 165,
+        bottomOffsetMm: activeSheet.titleBlock.heightMm ?? 52,
+        sections: [],
+      };
+      const newId = `sec-${Date.now().toString(36)}`;
+      applyRc({
+        ...baseRc,
+        enabled: true,
+        sections: [
+          ...baseRc.sections,
+          {
+            id: newId,
+            title: "NEW SECTION",
+            bodyText: "",
+            heightWeight: 1.0,
+            showHeader: true,
+            headerHeightMm: 9,
+            visible: true,
+          },
+        ],
+      });
+      setSelection({ kind: "title_block_section", id: newId });
+    };
+
+    body = (
+      <div className="insp-body">
+        <div className="insp-title">Sheet Column Sections</div>
+        <label className="insp-row">
+          Preset
+          <select
+            defaultValue=""
+            onChange={(e) => {
+              const pid = e.target.value as DrawingColumnSectionPresetId | "";
+              if (!pid) return;
+              const preset = DRAWING_COLUMN_SECTION_PRESETS.find((p) => p.id === pid);
+              if (!preset) return;
+              applyRc({
+                enabled: preset.enabled,
+                widthMm: rc?.widthMm ?? 165,
+                bottomOffsetMm: rc?.bottomOffsetMm ?? activeSheet.titleBlock.heightMm ?? 52,
+                sections: preset.sections.map((s) => ({ ...s })),
+              });
+              setStatus(`Applied column preset: ${preset.label}`);
+              e.target.value = "";
+            }}
+          >
+            <option value="">Apply drawing-type preset…</option>
+            {DRAWING_COLUMN_SECTION_PRESETS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="insp-btn-row">
+          <label className="checkbox-row">
+            <input
+              type="checkbox"
+              checked={Boolean(rc?.enabled)}
+              onChange={(e) => {
+                const base = rc ?? {
+                  enabled: e.target.checked,
+                  widthMm: 165,
+                  bottomOffsetMm: activeSheet.titleBlock.heightMm ?? 52,
+                  sections: DRAWING_COLUMN_SECTION_PRESETS[0].sections.map((s) => ({ ...s })),
+                };
+                applyRc({ ...base, enabled: e.target.checked });
+              }}
+            />
+            Enable Right Column
+          </label>
+        </div>
+        {rc && (
+          <>
+            <label className="insp-row">
+              Width (mm)
+              <input
+                type="number"
+                min={40}
+                max={320}
+                step={5}
+                value={rc.widthMm}
+                onChange={(e) =>
+                  applyRc({ ...rc, widthMm: Math.max(40, Number(e.target.value) || 165) })
+                }
+              />
+            </label>
+            <div className="col-sec-list">
+              {rc.sections.map((sec, idx) => (
+                <div
+                  key={sec.id}
+                  className={`col-sec-card ${sec.id === focusedSecId ? "active" : ""}`}
+                >
+                  <div className="col-sec-hdr">
+                    <input
+                      type="text"
+                      value={sec.title}
+                      aria-label={`Section ${idx + 1} title`}
+                      placeholder="Section title"
+                      onChange={(e) => updateSec(sec.id, { title: e.target.value })}
+                    />
+                  </div>
+                  <div className="col-sec-meta">
+                    <label className="checkbox-row compact">
+                      <input
+                        type="checkbox"
+                        checked={sec.visible !== false}
+                        onChange={(e) => updateSec(sec.id, { visible: e.target.checked })}
+                      />
+                      Visible
+                    </label>
+                    <label className="col-sec-wt">
+                      Wt
+                      <input
+                        type="number"
+                        min={0.3}
+                        max={6}
+                        step={0.1}
+                        value={sec.heightWeight}
+                        onChange={(e) =>
+                          updateSec(sec.id, {
+                            heightWeight: Math.max(0.2, Math.min(6, Number(e.target.value) || 1)),
+                          })
+                        }
+                      />
+                    </label>
+                    <div style={{ display: "flex", gap: 3, marginLeft: "auto" }}>
+                      <button
+                        type="button"
+                        className="btn-mini"
+                        disabled={idx === 0}
+                        title="Move up"
+                        onClick={() => moveSec(idx, -1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-mini"
+                        disabled={idx === rc.sections.length - 1}
+                        title="Move down"
+                        onClick={() => moveSec(idx, 1)}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-mini danger"
+                        title="Remove section"
+                        onClick={() => removeSec(sec.id)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={sec.bodyText ?? ""}
+                    placeholder="Section notes (supports {{date}}, {{scale}}, etc.)"
+                    aria-label={`Section ${idx + 1} notes`}
+                    onChange={(e) => updateSec(sec.id, { bodyText: e.target.value })}
+                  />
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+        <button type="button" className="btn" onClick={addSec}>
+          + Add Column Section
+        </button>
+      </div>
+    );
   }
 
   if (!body && inspectedView) {
     const rect = inspectedView.viewportRectMm;
     const presetMatch = CAD_SCALE_PRESETS.find((p) => Math.abs(p.value - inspectedView.scale) < 1e-5);
+    const rc = activeSheet?.titleBlock.rightColumn;
     body = (
       <div className="insp-body">
         <div className="insp-title">View: {inspectedView.name}</div>
@@ -2093,6 +2304,28 @@ export function PropertyInspector({
           <div>Sketches: {doc.sketchEntities.length} · Dims: {doc.dimensions.length}</div>
           <div>Notes: {(doc.textNotes ?? []).length + (doc.leaderNotes ?? []).length} · Balloons: {doc.balloons.length}</div>
         </div>
+        {workspaceMode === "sheet" && activeSheet && (
+          <div className="insp-subsection">
+            <div className="insp-subtitle">Sheet Column Sections</div>
+            <div className="insp-meta">
+              <div>
+                {rc?.enabled
+                  ? `${rc.sections.filter((s) => s.visible !== false).length} visible / ${rc.sections.length} total (${rc.widthMm} mm)`
+                  : "Right column disabled"}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                const targetId = rc?.sections[0]?.id ?? "manage";
+                setSelection({ kind: "title_block_section", id: targetId });
+              }}
+            >
+              Edit Column Sections…
+            </button>
+          </div>
+        )}
         {doc.views.length > 1 && (
           <button
             className="btn danger"

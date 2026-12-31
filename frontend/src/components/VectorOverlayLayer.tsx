@@ -2311,6 +2311,17 @@ export function VectorOverlayLayer({
               strokeWidth={lwPx(cm.lineweightMm, 1.4)}
             />
           ))}
+          {sheetLayout.zoneOuterFrameRect && (
+            <rect
+              x={toSx(sheetLayout.zoneOuterFrameRect.x)}
+              y={toSy(sheetLayout.zoneOuterFrameRect.y + sheetLayout.zoneOuterFrameRect.height)}
+              width={sheetLayout.zoneOuterFrameRect.width * pxPerMm}
+              height={sheetLayout.zoneOuterFrameRect.height * pxPerMm}
+              fill="none"
+              stroke="#0f172a"
+              strokeWidth={lwPx(0.5, 1.2)}
+            />
+          )}
           {sheetLayout.zoneLines.map((zl, i) => (
             <line
               key={`zl-${i}`}
@@ -2337,6 +2348,88 @@ export function VectorOverlayLayer({
             </text>
           ))}
 
+          {/* Modular Right-Hand Column Sections (clickable to edit/rename/remove) */}
+          {sheetLayout.rightColumnSections && sheetLayout.rightColumnSections.length > 0 && (
+            <g>
+              {sheetLayout.rightColumnSections.map((sec) => {
+                const isSel =
+                  selection?.kind === "title_block_section" && selection.id === sec.id;
+                const tbStyle = resolveEntityTextStyle(doc.textSettings, "titleBlock", {
+                  fontFamily: activeSheet?.titleBlock.defaultFontFamily,
+                });
+                return (
+                  <g
+                    key={`rcol-${sec.id}`}
+                    data-column-section-id={sec.id}
+                    pointerEvents={canSelectSvg ? "auto" : "none"}
+                    style={{ cursor: canSelectSvg ? "pointer" : "default" }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      useViewportStore
+                        .getState()
+                        .setSelection({ kind: "title_block_section", id: sec.id });
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      useViewportStore
+                        .getState()
+                        .setSelection({ kind: "title_block_section", id: sec.id });
+                      onDoubleClickTitleBlock?.();
+                    }}
+                  >
+                    <rect
+                      x={toSx(sec.box.x)}
+                      y={toSy(sec.box.y + sec.box.height)}
+                      width={sec.box.width * pxPerMm}
+                      height={sec.box.height * pxPerMm}
+                      fill="#ffffff"
+                      stroke={isSel ? "#0284c7" : "#0f172a"}
+                      strokeWidth={isSel ? 2.0 : lwPx(0.45, 1.3)}
+                    />
+                    {sec.headerRect && (
+                      <rect
+                        x={toSx(sec.headerRect.x)}
+                        y={toSy(sec.headerRect.y + sec.headerRect.height)}
+                        width={sec.headerRect.width * pxPerMm}
+                        height={sec.headerRect.height * pxPerMm}
+                        fill={isSel ? "#e0f2fe" : "#f8fafc"}
+                        stroke={isSel ? "#0284c7" : "#0f172a"}
+                        strokeWidth={isSel ? 1.6 : lwPx(0.35, 1.1)}
+                      />
+                    )}
+                    {sec.headerText && (
+                      <text
+                        x={toSx(sec.headerText.x)}
+                        y={toSy(sec.headerText.y)}
+                        fill={isSel ? "#0369a1" : "#0f172a"}
+                        fontSize={Math.max(2.0, sec.headerText.heightMm * pxPerMm)}
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fontWeight={600}
+                        fontFamily={sec.headerText.fontFamily ?? tbStyle.fontFamily}
+                      >
+                        {sec.headerText.text}
+                      </text>
+                    )}
+                    {sec.bodyLines.map((bl, bi) => (
+                      <text
+                        key={`rcol-b-${sec.id}-${bi}`}
+                        x={toSx(bl.x)}
+                        y={toSy(bl.y)}
+                        fill="#0f172a"
+                        fontSize={Math.max(1.5, bl.heightMm * pxPerMm)}
+                        textAnchor="start"
+                        fontFamily={bl.fontFamily ?? tbStyle.fontFamily}
+                      >
+                        {bl.text}
+                      </text>
+                    ))}
+                  </g>
+                );
+              })}
+            </g>
+          )}
+
           {/* Custom Title Block container + double-click to edit */}
           <g
             pointerEvents={canSelectSvg ? "auto" : "none"}
@@ -2346,15 +2439,17 @@ export function VectorOverlayLayer({
               onDoubleClickTitleBlock?.();
             }}
           >
-            <rect
-              x={toSx(sheetLayout.titleBlockRect.x)}
-              y={toSy(sheetLayout.titleBlockRect.y + sheetLayout.titleBlockRect.height)}
-              width={sheetLayout.titleBlockRect.width * pxPerMm}
-              height={sheetLayout.titleBlockRect.height * pxPerMm}
-              fill="#ffffff"
-              stroke="#0f172a"
-              strokeWidth={1.6}
-            />
+            {!sheetLayout.omitTitleBlockOuterRect && (
+              <rect
+                x={toSx(sheetLayout.titleBlockRect.x)}
+                y={toSy(sheetLayout.titleBlockRect.y + sheetLayout.titleBlockRect.height)}
+                width={sheetLayout.titleBlockRect.width * pxPerMm}
+                height={sheetLayout.titleBlockRect.height * pxPerMm}
+                fill="#ffffff"
+                stroke="#0f172a"
+                strokeWidth={1.6}
+              />
+            )}
             {sheetLayout.titleBlockRects.map((tr, i) => (
               <rect
                 key={`tr-${i}`}
@@ -2418,6 +2513,20 @@ export function VectorOverlayLayer({
                 />
               );
             })()}
+            {sheetLayout.titleBlockLogoImage2 && (() => {
+              const { box, dataUrl, opacity, preserveAspect } = sheetLayout.titleBlockLogoImage2;
+              return (
+                <image
+                  href={dataUrl}
+                  x={toSx(box.x)}
+                  y={toSy(box.y + box.height)}
+                  width={Math.max(1, box.width * pxPerMm)}
+                  height={Math.max(1, box.height * pxPerMm)}
+                  opacity={opacity}
+                  preserveAspectRatio={preserveAspect ? "xMidYMid meet" : "none"}
+                />
+              );
+            })()}
             {sheetLayout.titleBlockTexts.map((tt, i) => {
               const anchor =
                 tt.align === "center" ? "middle" : tt.align === "right" ? "end" : "start";
@@ -2427,6 +2536,8 @@ export function VectorOverlayLayer({
               });
               const fs = Math.max(1.2, tt.heightMm * pxPerMm);
               const labelFs = Math.max(0.8, 1.5 * pxPerMm);
+              const lines = tt.text.replace(/\r\n/g, "\n").split("\n");
+              const stepMm = tt.heightMm * 1.55;
               return (
                 <g key={`tt-${i}`}>
                   {tt.label && (
@@ -2442,18 +2553,21 @@ export function VectorOverlayLayer({
                       {tt.label}
                     </text>
                   )}
-                  <text
-                    x={toSx(tt.x)}
-                    y={toSy(tt.y)}
-                    fill={tt.rgba ? rgbaToCss(tt.rgba) : tbStyle.colorRgba !== undefined ? rgbaToCss(tbStyle.colorRgba) : "#0f172a"}
-                    fontSize={fs}
-                    textAnchor={anchor}
-                    fontFamily={tbStyle.fontFamily}
-                    fontWeight={tt.bold || tbStyle.bold ? 700 : 400}
-                    fontStyle={tbStyle.italic ? "italic" : undefined}
-                  >
-                    {tt.text}
-                  </text>
+                  {lines.map((ln, li) => (
+                    <text
+                      key={`tt-${i}-${li}`}
+                      x={toSx(tt.x)}
+                      y={toSy(tt.y - li * stepMm)}
+                      fill={tt.rgba ? rgbaToCss(tt.rgba) : tbStyle.colorRgba !== undefined ? rgbaToCss(tbStyle.colorRgba) : "#0f172a"}
+                      fontSize={fs}
+                      textAnchor={anchor}
+                      fontFamily={tbStyle.fontFamily}
+                      fontWeight={tt.bold || tbStyle.bold ? 700 : 400}
+                      fontStyle={tbStyle.italic ? "italic" : undefined}
+                    >
+                      {ln}
+                    </text>
+                  ))}
                 </g>
               );
             })}

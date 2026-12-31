@@ -7,9 +7,11 @@ import type {
   TextStyleCategory,
   VectorExportArc,
   VectorExportCircle,
+  VectorExportDxfOptions,
   VectorExportLayerConfig,
   VectorExportLine,
   VectorExportOverlayPayload,
+  VectorExportPdfOptions,
   VectorExportPolygon,
   VectorExportPolyline,
   VectorExportSheetConfig,
@@ -58,6 +60,8 @@ export interface BuildExportOverlayOptions {
   activeViewId?: number;
   modelBbox2d?: readonly [number, number, number, number];
   viewBboxes?: Map<number, [number, number, number, number]>;
+  pdfOptions?: VectorExportPdfOptions;
+  dxfOptions?: VectorExportDxfOptions;
 }
 
 const COLOR_DARK = 0xff0f172a;
@@ -320,6 +324,21 @@ export function buildExportOverlayPayload(
       lineweightMm: 0.5,
       linetype: "Continuous",
     });
+    if (layout.zoneOuterFrameRect) {
+      polylines.push({
+        points: rectToPolyline(
+          layout.zoneOuterFrameRect.x,
+          layout.zoneOuterFrameRect.y,
+          layout.zoneOuterFrameRect.width,
+          layout.zoneOuterFrameRect.height
+        ),
+        closed: true,
+        rgba: COLOR_DARK,
+        layerId: sheetLayerId,
+        lineweightMm: 0.5,
+        linetype: "Continuous",
+      });
+    }
     for (const zl of layout.zoneLines) {
       lines.push({
         x0: zl.p0.x,
@@ -357,20 +376,30 @@ export function buildExportOverlayPayload(
         linetype: "Continuous",
       });
     }
-    polylines.push({
-      points: rectToPolyline(
-        layout.titleBlockRect.x,
-        layout.titleBlockRect.y,
-        layout.titleBlockRect.width,
-        layout.titleBlockRect.height
-      ),
-      closed: true,
-      rgba: COLOR_DARK,
-      layerId: sheetLayerId,
-      lineweightMm: 0.5,
-      linetype: "Continuous",
-    });
+    if (!layout.omitTitleBlockOuterRect) {
+      polylines.push({
+        points: rectToPolyline(
+          layout.titleBlockRect.x,
+          layout.titleBlockRect.y,
+          layout.titleBlockRect.width,
+          layout.titleBlockRect.height
+        ),
+        closed: true,
+        rgba: COLOR_DARK,
+        layerId: sheetLayerId,
+        lineweightMm: 0.5,
+        linetype: "Continuous",
+      });
+    }
     for (const tr of layout.titleBlockRects) {
+      if (tr.fillRgba !== undefined) {
+        polygons.push({
+          points: rectToPolyline(tr.x, tr.y, tr.width, tr.height),
+          fillRgba: tr.fillRgba,
+          strokeRgba: null,
+          layerId: sheetLayerId,
+        });
+      }
       polylines.push({
         points: rectToPolyline(tr.x, tr.y, tr.width, tr.height),
         closed: true,
@@ -413,6 +442,80 @@ export function buildExportOverlayPayload(
     }
     const resolveText = (cat: TextStyleCategory, entity?: EntityTextStyleOverrides) =>
       resolveEntityTextStyle(doc.textSettings, cat, entity);
+    if (layout.rightColumnSections && layout.rightColumnSections.length > 0) {
+      const colStyle = resolveText("titleBlock", {
+        fontFamily: activeSheet.titleBlock.defaultFontFamily,
+      });
+      for (const sec of layout.rightColumnSections) {
+        polygons.push({
+          points: rectToPolyline(sec.box.x, sec.box.y, sec.box.width, sec.box.height),
+          fillRgba: 0xffffffff,
+          strokeRgba: null,
+          layerId: sheetLayerId,
+        });
+        polylines.push({
+          points: rectToPolyline(sec.box.x, sec.box.y, sec.box.width, sec.box.height),
+          closed: true,
+          rgba: COLOR_DARK,
+          layerId: sheetLayerId,
+          lineweightMm: 0.45,
+          linetype: "Continuous",
+        });
+        if (sec.headerRect) {
+          polygons.push({
+            points: rectToPolyline(
+              sec.headerRect.x,
+              sec.headerRect.y,
+              sec.headerRect.width,
+              sec.headerRect.height
+            ),
+            fillRgba: 0xfffcfaf8,
+            strokeRgba: null,
+            layerId: sheetLayerId,
+          });
+          polylines.push({
+            points: rectToPolyline(
+              sec.headerRect.x,
+              sec.headerRect.y,
+              sec.headerRect.width,
+              sec.headerRect.height
+            ),
+            closed: true,
+            rgba: COLOR_DARK,
+            layerId: sheetLayerId,
+            lineweightMm: 0.35,
+            linetype: "Continuous",
+          });
+        }
+        if (sec.headerText) {
+          texts.push({
+            x: sec.headerText.x,
+            y: sec.headerText.y - sec.headerText.heightMm * 0.35,
+            text: sec.headerText.text,
+            heightMm: sec.headerText.heightMm,
+            rotationDeg: 0,
+            align: sec.headerText.align,
+            rgba: COLOR_DARK,
+            layerId: sheetLayerId,
+            fontFamily: sec.headerText.fontFamily ?? colStyle.fontFamily,
+            bold: true,
+          });
+        }
+        for (const bl of sec.bodyLines) {
+          texts.push({
+            x: bl.x,
+            y: bl.y,
+            text: bl.text,
+            heightMm: bl.heightMm,
+            rotationDeg: 0,
+            align: bl.align,
+            rgba: COLOR_DARK,
+            layerId: sheetLayerId,
+            fontFamily: bl.fontFamily ?? colStyle.fontFamily,
+          });
+        }
+      }
+    }
     for (const tt of layout.titleBlockTexts) {
       const ttStyle = resolveText("titleBlock", {
         fontFamily: tt.fontFamily ?? activeSheet.titleBlock.defaultFontFamily,
@@ -432,18 +535,23 @@ export function buildExportOverlayPayload(
           bold: true,
         });
       }
-      texts.push({
-        x: tt.x,
-        y: tt.y,
-        text: tt.text,
-        heightMm: tt.heightMm,
-        rotationDeg: 0,
-        align: tt.align,
-        rgba: tt.rgba ?? ttStyle.colorRgba ?? COLOR_DARK,
-        layerId: sheetLayerId,
-        fontFamily: ttStyle.fontFamily,
-        bold: tt.bold || ttStyle.bold,
-        italic: ttStyle.italic,
+      const splitLines = tt.text.replace(/\r\n/g, "\n").split("\n");
+      const stepMm = tt.heightMm * 1.55;
+      splitLines.forEach((ln, li) => {
+        if (!ln && splitLines.length > 1) return;
+        texts.push({
+          x: tt.x,
+          y: tt.y - li * stepMm,
+          text: ln,
+          heightMm: tt.heightMm,
+          rotationDeg: 0,
+          align: tt.align,
+          rgba: tt.rgba ?? ttStyle.colorRgba ?? COLOR_DARK,
+          layerId: sheetLayerId,
+          fontFamily: ttStyle.fontFamily,
+          bold: tt.bold || ttStyle.bold,
+          italic: ttStyle.italic,
+        });
       });
     }
 
@@ -1697,6 +1805,8 @@ export function buildExportOverlayPayload(
     ...(sheet ? { sheet } : {}),
     ...(viewTransform ? { viewTransform } : {}),
     ...(extraViews.length > 0 ? { extraViews } : {}),
+    ...(options?.pdfOptions ? { pdfOptions: options.pdfOptions } : {}),
+    ...(options?.dxfOptions ? { dxfOptions: options.dxfOptions } : {}),
     layers,
     hiddenNodeIds,
     nodeLayerOverrides: nodeLayerOverridesOut,

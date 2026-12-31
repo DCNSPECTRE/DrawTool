@@ -79,7 +79,8 @@ export type SelectionKind =
   | "text_note"
   | "leader_note"
   | "revision_cloud"
-  | "general_table";
+  | "general_table"
+  | "title_block_section";
 
 export interface TypedSelection {
   kind: SelectionKind;

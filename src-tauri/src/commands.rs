@@ -329,33 +329,165 @@ pub async fn open_edraw_project(project_path: String) -> Result<String, String> 
     .map_err(|e| e.to_string())?
 }
 
-fn find_oda_converter() -> Option<PathBuf> {
-    let candidates: Vec<PathBuf> = vec![
-        PathBuf::from("/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter"),
-        PathBuf::from("/usr/bin/ODAFileConverter"),
-        PathBuf::from("/usr/local/bin/ODAFileConverter"),
-    ];
-    for c in candidates {
-        if c.exists() {
-            return Some(c);
-        }
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportConverterStatus {
+    pub dwg_available: bool,
+    pub converter_name: Option<String>,
+    pub converter_path: Option<String>,
+    pub supported_dwg_versions: Vec<String>,
+}
+
+const SUPPORTED_DWG_VERSIONS: &[&str] = &["ACAD2018", "ACAD2013", "ACAD2010", "ACAD2007", "ACAD2004", "ACAD2000"];
+
+fn normalize_dwg_version(raw: Option<&str>) -> (&'static str, &'static str) {
+    let cleaned = raw.unwrap_or("ACAD2018").trim().to_ascii_uppercase();
+    match cleaned.as_str() {
+        "ACAD2000" | "R2000" | "2000" | "AC1015" => ("ACAD2000", "r2000"),
+        "ACAD2004" | "R2004" | "2004" | "AC1018" => ("ACAD2004", "r2004"),
+        "ACAD2007" | "R2007" | "2007" | "AC1021" => ("ACAD2007", "r2007"),
+        "ACAD2010" | "R2010" | "2010" | "AC1024" => ("ACAD2010", "r2010"),
+        "ACAD2013" | "R2013" | "2013" | "AC1027" => ("ACAD2013", "r2013"),
+        _ => ("ACAD2018", "r2018"),
     }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(entries) = std::fs::read_dir(r"C:\Program Files\ODA") {
-            for entry in entries.flatten() {
-                let exe = entry.path().join("ODAFileConverter.exe");
-                if exe.exists() {
-                    return Some(exe);
-                }
+}
+
+fn find_in_path(exe_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let with_exe = dir.join(format!("{exe_name}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
             }
         }
     }
     None
 }
 
-fn convert_dxf_to_dwg(dxf_path: &PathBuf, output_dwg_path: &PathBuf) -> Result<u64, String> {
-    if let Some(oda) = find_oda_converter() {
+fn find_oda_converter(custom_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(cp) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(cp);
+        if p.is_file() {
+            let lower = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !lower.contains("dxf2dwg") {
+                return Some(p);
+            }
+        }
+    }
+    let candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/Applications/ODAFileConverter.app/Contents/MacOS/ODAFileConverter"),
+        PathBuf::from("/usr/bin/ODAFileConverter"),
+        PathBuf::from("/usr/local/bin/ODAFileConverter"),
+        PathBuf::from("/opt/ODAFileConverter/ODAFileConverter"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for base in [r"C:\Program Files\ODA", r"C:\Program Files (x86)\ODA"] {
+            if let Ok(entries) = std::fs::read_dir(base) {
+                for entry in entries.flatten() {
+                    let exe = entry.path().join("ODAFileConverter.exe");
+                    if exe.is_file() {
+                        return Some(exe);
+                    }
+                }
+            }
+        }
+    }
+    find_in_path("ODAFileConverter")
+}
+
+fn find_dxf2dwg(custom_path: Option<&str>) -> Option<PathBuf> {
+    if let Some(cp) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(cp);
+        if p.is_file() {
+            let lower = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lower.contains("dxf2dwg") {
+                return Some(p);
+            }
+        }
+    }
+    for c in [
+        PathBuf::from("/opt/homebrew/bin/dxf2dwg"),
+        PathBuf::from("/usr/local/bin/dxf2dwg"),
+        PathBuf::from("/usr/bin/dxf2dwg"),
+    ] {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    find_in_path("dxf2dwg")
+}
+
+#[tauri::command]
+pub async fn check_export_converters(
+    custom_converter_path: Option<String>,
+) -> Result<ExportConverterStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let custom = custom_converter_path.as_deref();
+        if let Some(oda) = find_oda_converter(custom) {
+            return Ok(ExportConverterStatus {
+                dwg_available: true,
+                converter_name: Some("ODA File Converter".to_string()),
+                converter_path: Some(oda.to_string_lossy().into_owned()),
+                supported_dwg_versions: SUPPORTED_DWG_VERSIONS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            });
+        }
+        if let Some(d2d) = find_dxf2dwg(custom) {
+            return Ok(ExportConverterStatus {
+                dwg_available: true,
+                converter_name: Some("LibreDWG dxf2dwg".to_string()),
+                converter_path: Some(d2d.to_string_lossy().into_owned()),
+                supported_dwg_versions: SUPPORTED_DWG_VERSIONS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            });
+        }
+        Ok(ExportConverterStatus {
+            dwg_available: false,
+            converter_name: None,
+            converter_path: None,
+            supported_dwg_versions: SUPPORTED_DWG_VERSIONS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn convert_dxf_to_dwg(
+    dxf_path: &PathBuf,
+    output_dwg_path: &PathBuf,
+    dwg_version: Option<&str>,
+    converter_path: Option<&str>,
+) -> Result<u64, String> {
+    let (oda_ver, d2d_ver) = normalize_dwg_version(dwg_version);
+
+    if let Some(oda) = find_oda_converter(converter_path) {
         let in_dir = dxf_path.parent().ok_or("Invalid temp DXF dir")?;
         let out_dir = in_dir.join("dwg_out");
         let _ = std::fs::remove_dir_all(&out_dir);
@@ -367,7 +499,7 @@ fn convert_dxf_to_dwg(dxf_path: &PathBuf, output_dwg_path: &PathBuf) -> Result<u
         let status = std::process::Command::new(oda)
             .arg(in_dir)
             .arg(&out_dir)
-            .arg("ACAD2018")
+            .arg(oda_ver)
             .arg("DWG")
             .arg("0")
             .arg("1")
@@ -397,28 +529,32 @@ fn convert_dxf_to_dwg(dxf_path: &PathBuf, output_dwg_path: &PathBuf) -> Result<u
         return Ok(bytes);
     }
 
-    // Fallback: check LibreDWG `dxf2dwg` on PATH
-    let dxf2dwg = std::process::Command::new("dxf2dwg")
-        .arg("-y")
-        .arg("-o")
-        .arg(output_dwg_path)
-        .arg(dxf_path)
-        .status();
-    if let Ok(status) = dxf2dwg {
+    if let Some(d2d) = find_dxf2dwg(converter_path) {
+        let status = std::process::Command::new(d2d)
+            .arg("-y")
+            .arg("--as")
+            .arg(d2d_ver)
+            .arg("-o")
+            .arg(output_dwg_path)
+            .arg(dxf_path)
+            .status()
+            .map_err(|e| format!("Failed to launch dxf2dwg: {e}"))?;
         if status.success() && output_dwg_path.exists() {
             return Ok(std::fs::metadata(output_dwg_path)
                 .map(|m| m.len())
                 .unwrap_or(0));
         }
+        return Err("dxf2dwg exited with a non-zero status".to_string());
     }
 
     Err(
-        "DWG export requires the free ODA File Converter (opendesign.com) or `dxf2dwg` installed on this machine. Use DXF export for zero-dependency AutoCAD compatibility."
+        "DWG export requires the free ODA File Converter (opendesign.com) or `dxf2dwg` installed on this machine. Configure its path in the Export Dialog or use DXF export (MicroStation / AutoCAD compatible) with zero extra tools."
             .to_string(),
     )
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn export_vector(
     app: AppHandle,
     sidecar: State<'_, Arc<SidecarManager>>,
@@ -427,6 +563,8 @@ pub async fn export_vector(
     format: String,
     output_path: String,
     overlay_json: Option<String>,
+    dwg_version: Option<String>,
+    converter_path: Option<String>,
 ) -> Result<EngineExportInfo, String> {
     let sidecar = sidecar.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -462,7 +600,12 @@ pub async fn export_vector(
                 )
                 .map_err(|e| e.to_string());
             let conv_res = match dxf_res {
-                Ok(_) => convert_dxf_to_dwg(&tmp_dxf, &PathBuf::from(&output_path)),
+                Ok(_) => convert_dxf_to_dwg(
+                    &tmp_dxf,
+                    &PathBuf::from(&output_path),
+                    dwg_version.as_deref(),
+                    converter_path.as_deref(),
+                ),
                 Err(e) => Err(e),
             };
             let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -557,4 +700,20 @@ pub async fn read_shade_binary(ed2d_path: String) -> Result<Response, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_dwg_version;
+
+    #[test]
+    fn test_normalize_dwg_version() {
+        assert_eq!(normalize_dwg_version(None), ("ACAD2018", "r2018"));
+        assert_eq!(normalize_dwg_version(Some("acad2010")), ("ACAD2010", "r2010"));
+        assert_eq!(normalize_dwg_version(Some("R2013")), ("ACAD2013", "r2013"));
+        assert_eq!(normalize_dwg_version(Some("AC1015")), ("ACAD2000", "r2000"));
+        assert_eq!(normalize_dwg_version(Some("2007")), ("ACAD2007", "r2007"));
+        assert_eq!(normalize_dwg_version(Some("2004")), ("ACAD2004", "r2004"));
+        assert_eq!(normalize_dwg_version(Some("unknown")), ("ACAD2018", "r2018"));
+    }
 }

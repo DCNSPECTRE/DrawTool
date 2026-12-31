@@ -8,9 +8,11 @@ import {
   writeTextFile,
 } from "@/bridge/tauriBridge";
 import {
+  ALL_BUILTIN_TITLE_BLOCK_PRESETS,
   BUILTIN_TITLE_BLOCK_PRESETS,
   createGridTitleBlockTemplate,
   deleteCustomTitleBlockFromLibrary,
+  DRAWING_COLUMN_SECTION_PRESETS,
   extractSvgLogoPaths,
   importTitleBlockFromDxf,
   importTitleBlockFromSvg,
@@ -18,6 +20,7 @@ import {
   parseTitleBlockTemplate,
   saveCustomTitleBlockToLibrary,
   serializeTitleBlockTemplate,
+  type DrawingColumnSectionPresetId,
 } from "@/engine/titleBlockEngine";
 import { formatScaleRatio } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
@@ -29,6 +32,7 @@ import {
   type DisplayUnits,
   type PaperStandard,
   type ProjectionAngleStandard,
+  type TitleBlockColumnSection,
   type TitleBlockField,
   type TitleBlockLine,
   type TitleBlockRect,
@@ -37,7 +41,7 @@ import {
 
 export interface TitleBlockDesignerModalProps {
   open: boolean;
-  initialTab?: "design" | "import" | "page";
+  initialTab?: "design" | "columns" | "import" | "page";
   onClose: () => void;
 }
 
@@ -46,12 +50,14 @@ type StudioSelection =
   | { kind: "line"; index: number }
   | { kind: "rect"; index: number }
   | { kind: "imageLogo" }
+  | { kind: "imageLogo2" }
   | { kind: "vectorLogo" }
   | null;
 
 type DragTarget =
   | { kind: "field"; index: number; offsetX: number; offsetY: number }
   | { kind: "imageLogo"; offsetX: number; offsetY: number }
+  | { kind: "imageLogo2"; offsetX: number; offsetY: number }
   | { kind: "vectorLogo"; offsetX: number; offsetY: number }
   | { kind: "rect"; index: number; offsetX: number; offsetY: number };
 
@@ -64,11 +70,13 @@ const PAPER_OPTIONS: PaperStandard[] = [
 
 const TOKEN_CHIPS = [
   "{{project.name}}",
+  "{{project.number}}",
   "{{sheet.number}}",
   "{{sheet.name}}",
   "{{sheet.total}}",
   "{{drawing.number}}",
   "{{paper.size}}",
+  "{{paper.short}}",
   "{{scale}}",
   "{{date}}",
   "{{author}}",
@@ -90,6 +98,14 @@ function cloneTb(tb: TitleBlockTemplate): TitleBlockTemplate {
       ? ([...tb.logoViewBox] as [number, number, number, number])
       : undefined,
     logoImage: tb.logoImage ? { ...tb.logoImage } : undefined,
+    secondaryLogoBox: tb.secondaryLogoBox ? { ...tb.secondaryLogoBox } : undefined,
+    secondaryLogoImage: tb.secondaryLogoImage ? { ...tb.secondaryLogoImage } : undefined,
+    rightColumn: tb.rightColumn
+      ? {
+          ...tb.rightColumn,
+          sections: tb.rightColumn.sections.map((s) => ({ ...s })),
+        }
+      : undefined,
   };
 }
 
@@ -131,7 +147,7 @@ export function TitleBlockDesignerModal({
   const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
   const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
 
-  const [tab, setTab] = useState<"design" | "import" | "page">(initialTab);
+  const [tab, setTab] = useState<"design" | "columns" | "import" | "page">(initialTab);
   const [draft, setDraft] = useState<TitleBlockTemplate>(() =>
     activeSheet ? cloneTb(activeSheet.titleBlock) : cloneTb(BUILTIN_TITLE_BLOCK_PRESETS[0])
   );
@@ -168,6 +184,7 @@ export function TitleBlockDesignerModal({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const logoInputRef = useRef<HTMLInputElement | null>(null);
   const imgLogoInputRef = useRef<HTMLInputElement | null>(null);
+  const imgLogo2InputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!open || !activeSheet) return;
@@ -341,6 +358,44 @@ export function TitleBlockDesignerModal({
     reader.readAsDataURL(file);
   };
 
+  const handleImportImageLogo2File = (file: File) => {
+    if (file.size > 4 * 1024 * 1024) {
+      setNotice("Image logo 2 is larger than 4 MB — please resize or compress it first.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!dataUrl) {
+        setNotice("Could not read secondary image logo file.");
+        return;
+      }
+      commitDraft((prev) => {
+        const box = prev.secondaryLogoBox ?? {
+          xMm: Math.max(2, tbW - 78),
+          yMm: Math.max(2, tbH - 18),
+          widthMm: Math.min(72, tbW * 0.4),
+          heightMm: 15,
+        };
+        return {
+          ...prev,
+          secondaryLogoImage: {
+            dataUrl,
+            xMm: prev.secondaryLogoImage?.xMm ?? box.xMm,
+            yMm: prev.secondaryLogoImage?.yMm ?? box.yMm,
+            widthMm: prev.secondaryLogoImage?.widthMm ?? box.widthMm,
+            heightMm: prev.secondaryLogoImage?.heightMm ?? box.heightMm,
+            opacity: prev.secondaryLogoImage?.opacity ?? 1,
+            preserveAspect: prev.secondaryLogoImage?.preserveAspect ?? true,
+          },
+        };
+      });
+      setSelection({ kind: "imageLogo2" });
+      setNotice(`Embedded secondary logo "${file.name}" — drag it directly on the canvas to position.`);
+    };
+    reader.readAsDataURL(file);
+  };
+
   const handleExportTemplate = async () => {
     const payload: TitleBlockTemplate = {
       ...draft,
@@ -381,7 +436,9 @@ export function TitleBlockDesignerModal({
         draft.id.startsWith("iso-") ||
         draft.id.startsWith("ansi-") ||
         draft.id.startsWith("arch-") ||
-        draft.id.startsWith("minimal-")
+        draft.id.startsWith("minimal-") ||
+        draft.id.startsWith("industrial-") ||
+        draft.id.startsWith("inventor-")
           ? `custom-${Date.now().toString(36)}`
           : draft.id,
       sourceFormat: draft.sourceFormat === "builtin" ? "custom" : draft.sourceFormat,
@@ -481,6 +538,19 @@ export function TitleBlockDesignerModal({
           snapMm
         );
         return { ...prev, logoImage: { ...prev.logoImage, xMm: nx, yMm: ny } };
+      });
+    } else if (drag.kind === "imageLogo2") {
+      setDraft((prev) => {
+        if (!prev.secondaryLogoImage) return prev;
+        const nx = snapValue(
+          Math.max(0, Math.min(tbW - prev.secondaryLogoImage.widthMm, pt.x - drag.offsetX)),
+          snapMm
+        );
+        const ny = snapValue(
+          Math.max(0, Math.min(tbH - prev.secondaryLogoImage.heightMm, pt.y - drag.offsetY)),
+          snapMm
+        );
+        return { ...prev, secondaryLogoImage: { ...prev.secondaryLogoImage, xMm: nx, yMm: ny } };
       });
     } else if (drag.kind === "vectorLogo") {
       setDraft((prev) => {
@@ -608,6 +678,9 @@ export function TitleBlockDesignerModal({
             <button className={tab === "design" ? "active" : ""} onClick={() => setTab("design")}>
               Visual Designer
             </button>
+            <button className={tab === "columns" ? "active" : ""} onClick={() => setTab("columns")}>
+              Column Sections
+            </button>
             <button className={tab === "import" ? "active" : ""} onClick={() => setTab("import")}>
               Presets &amp; Import
             </button>
@@ -671,6 +744,18 @@ export function TitleBlockDesignerModal({
             const file = e.target.files?.[0];
             if (!file) return;
             handleImportImageLogoFile(file);
+            e.target.value = "";
+          }}
+        />
+        <input
+          ref={imgLogo2InputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+            handleImportImageLogo2File(file);
             e.target.value = "";
           }}
         />
@@ -783,9 +868,16 @@ export function TitleBlockDesignerModal({
                 <button
                   className="btn-mini"
                   onClick={() => imgLogoInputRef.current?.click()}
-                  title="Import PNG / JPG / WEBP / SVG image logo"
+                  title="Import primary PNG / JPG / WEBP / SVG image logo"
                 >
                   + Image Logo
+                </button>
+                <button
+                  className="btn-mini"
+                  onClick={() => imgLogo2InputRef.current?.click()}
+                  title="Import secondary / vendor PNG / JPG / WEBP / SVG logo"
+                >
+                  + Logo 2
                 </button>
                 <button className="btn-mini" onClick={() => void handleImportSvgLogo()}>
                   + SVG Logo
@@ -953,6 +1045,50 @@ export function TitleBlockDesignerModal({
                     </g>
                   )}
 
+                  {/* Secondary Image Logo */}
+                  {draft.secondaryLogoImage?.dataUrl && (
+                    <g
+                      style={{ cursor: "move" }}
+                      onPointerDown={(e) => {
+                        setSelection({ kind: "imageLogo2" });
+                        const pt = getPointerMm(e);
+                        if (!pt || !draft.secondaryLogoImage) return;
+                        beginDrag(
+                          {
+                            kind: "imageLogo2",
+                            offsetX: pt.x - draft.secondaryLogoImage.xMm,
+                            offsetY: pt.y - draft.secondaryLogoImage.yMm,
+                          },
+                          e
+                        );
+                      }}
+                    >
+                      <image
+                        href={draft.secondaryLogoImage.dataUrl}
+                        x={draft.secondaryLogoImage.xMm}
+                        y={tbH - draft.secondaryLogoImage.yMm - draft.secondaryLogoImage.heightMm}
+                        width={draft.secondaryLogoImage.widthMm}
+                        height={draft.secondaryLogoImage.heightMm}
+                        opacity={draft.secondaryLogoImage.opacity ?? 1}
+                        preserveAspectRatio={
+                          draft.secondaryLogoImage.preserveAspect === false ? "none" : "xMidYMid meet"
+                        }
+                      />
+                      {selection?.kind === "imageLogo2" && (
+                        <rect
+                          x={draft.secondaryLogoImage.xMm}
+                          y={tbH - draft.secondaryLogoImage.yMm - draft.secondaryLogoImage.heightMm}
+                          width={draft.secondaryLogoImage.widthMm}
+                          height={draft.secondaryLogoImage.heightMm}
+                          fill="none"
+                          stroke="#0284c7"
+                          strokeWidth={0.4}
+                          strokeDasharray="1.5 1"
+                        />
+                      )}
+                    </g>
+                  )}
+
                   {/* Vector SVG Logo */}
                   {draft.vectorLogoPaths.length > 0 && draft.logoBox && (
                     <g
@@ -1006,6 +1142,9 @@ export function TitleBlockDesignerModal({
                       : resolveTitleBlockTokens(f.templateText, tokenCtx);
                     const anchor =
                       f.align === "center" ? "middle" : f.align === "right" ? "end" : "start";
+                    const fs = Math.max(1.8, f.fontSizeMm);
+                    const lines = (display || f.label || f.key).replace(/\r\n/g, "\n").split("\n");
+                    const stepMm = fs * 1.3;
                     return (
                       <g
                         key={`${f.key}-${idx}`}
@@ -1032,18 +1171,21 @@ export function TitleBlockDesignerModal({
                             {f.label}
                           </text>
                         )}
-                        <text
-                          x={f.xMm}
-                          y={tbH - f.yMm}
-                          fill={isSel ? "#0284c7" : "#0f172a"}
-                          fontSize={Math.max(1.8, f.fontSizeMm)}
-                          fontFamily={f.fontFamily || draft.defaultFontFamily || undefined}
-                          textAnchor={anchor}
-                          fontWeight={f.bold ? 700 : 400}
-                          fontStyle={f.italic ? "italic" : "normal"}
-                        >
-                          {display || f.label || f.key}
-                        </text>
+                        {lines.map((ln, li) => (
+                          <text
+                            key={`fl-${idx}-${li}`}
+                            x={f.xMm}
+                            y={tbH - f.yMm + li * stepMm}
+                            fill={isSel ? "#0284c7" : "#0f172a"}
+                            fontSize={fs}
+                            fontFamily={f.fontFamily || draft.defaultFontFamily || undefined}
+                            textAnchor={anchor}
+                            fontWeight={f.bold ? 700 : 400}
+                            fontStyle={f.italic ? "italic" : "normal"}
+                          >
+                            {ln}
+                          </text>
+                        ))}
                         {isSel && <circle cx={f.xMm} cy={tbH - f.yMm} r={1.1} fill="#0284c7" />}
                       </g>
                     );
@@ -1106,6 +1248,17 @@ export function TitleBlockDesignerModal({
                       <span>Image Logo</span>
                       <span className="tb-field-xy">
                         ({draft.logoImage.xMm.toFixed(0)}, {draft.logoImage.yMm.toFixed(0)})
+                      </span>
+                    </button>
+                  )}
+                  {draft.secondaryLogoImage?.dataUrl && (
+                    <button
+                      className={`tb-field-pill ${selection?.kind === "imageLogo2" ? "active" : ""}`}
+                      onClick={() => setSelection({ kind: "imageLogo2" })}
+                    >
+                      <span>Logo 2 (Vendor)</span>
+                      <span className="tb-field-xy">
+                        ({draft.secondaryLogoImage.xMm.toFixed(0)}, {draft.secondaryLogoImage.yMm.toFixed(0)})
                       </span>
                     </button>
                   )}
@@ -1382,6 +1535,49 @@ export function TitleBlockDesignerModal({
                   </>
                 )}
 
+                {selection?.kind === "imageLogo2" && draft.secondaryLogoImage && (
+                  <>
+                    <div className="tb-subhdr">Secondary Image Logo (Vendor / Client)</div>
+                    <div className="form-grid">
+                      <label>X (mm)<input type="number" step={0.5} value={draft.secondaryLogoImage.xMm} onChange={(e) => commitDraft((p) => p.secondaryLogoImage ? { ...p, secondaryLogoImage: { ...p.secondaryLogoImage, xMm: Number(e.target.value) || 0 } } : p, false)} /></label>
+                      <label>Y (mm)<input type="number" step={0.5} value={draft.secondaryLogoImage.yMm} onChange={(e) => commitDraft((p) => p.secondaryLogoImage ? { ...p, secondaryLogoImage: { ...p.secondaryLogoImage, yMm: Number(e.target.value) || 0 } } : p, false)} /></label>
+                      <label>Width (mm)<input type="number" step={1} min={2} value={draft.secondaryLogoImage.widthMm} onChange={(e) => commitDraft((p) => p.secondaryLogoImage ? { ...p, secondaryLogoImage: { ...p.secondaryLogoImage, widthMm: Math.max(2, Number(e.target.value) || 10) } } : p, false)} /></label>
+                      <label>Height (mm)<input type="number" step={1} min={2} value={draft.secondaryLogoImage.heightMm} onChange={(e) => commitDraft((p) => p.secondaryLogoImage ? { ...p, secondaryLogoImage: { ...p.secondaryLogoImage, heightMm: Math.max(2, Number(e.target.value) || 10) } } : p, false)} /></label>
+                      <label className="span-2">
+                        Opacity ({Math.round((draft.secondaryLogoImage.opacity ?? 1) * 100)}%)
+                        <input
+                          type="range"
+                          min={0.1}
+                          max={1}
+                          step={0.05}
+                          value={draft.secondaryLogoImage.opacity ?? 1}
+                          onChange={(e) => commitDraft((p) => p.secondaryLogoImage ? { ...p, secondaryLogoImage: { ...p.secondaryLogoImage, opacity: Number(e.target.value) } } : p, false)}
+                        />
+                      </label>
+                      <label className="checkbox-row span-2">
+                        <input
+                          type="checkbox"
+                          checked={draft.secondaryLogoImage.preserveAspect !== false}
+                          onChange={(e) => commitDraft((p) => p.secondaryLogoImage ? { ...p, secondaryLogoImage: { ...p.secondaryLogoImage, preserveAspect: e.target.checked } } : p)}
+                        />
+                        Preserve aspect ratio
+                      </label>
+                    </div>
+                    <div className="tb-inline-actions">
+                      <button className="btn btn-mini" onClick={() => imgLogo2InputRef.current?.click()}>Replace Logo 2…</button>
+                      <button
+                        className="btn danger btn-mini"
+                        onClick={() => {
+                          commitDraft((p) => ({ ...p, secondaryLogoImage: undefined }));
+                          setSelection(null);
+                        }}
+                      >
+                        Remove Logo 2
+                      </button>
+                    </div>
+                  </>
+                )}
+
                 {selection?.kind === "vectorLogo" && draft.logoBox && (
                   <>
                     <div className="tb-subhdr">Vector SVG Logo</div>
@@ -1415,6 +1611,188 @@ export function TitleBlockDesignerModal({
             </div>
           )}
 
+          {tab === "columns" && (() => {
+            const rc = draft.rightColumn;
+            const updateDraftRc = (nextRc: NonNullable<typeof rc>) => {
+              commitDraft((p) => ({ ...p, rightColumn: nextRc }));
+            };
+            const updateDraftSec = (secId: string, patch: Partial<TitleBlockColumnSection>) => {
+              if (!rc) return;
+              updateDraftRc({
+                ...rc,
+                sections: rc.sections.map((s) => (s.id === secId ? { ...s, ...patch } : s)),
+              });
+            };
+            const moveDraftSec = (idx: number, dir: -1 | 1) => {
+              if (!rc) return;
+              const target = idx + dir;
+              if (target < 0 || target >= rc.sections.length) return;
+              const next = [...rc.sections];
+              const [item] = next.splice(idx, 1);
+              next.splice(target, 0, item);
+              updateDraftRc({ ...rc, sections: next });
+            };
+            return (
+              <div className="tb-import-panel">
+                <div className="form-grid">
+                  <label className="span-2">
+                    Drawing-Type Column Preset
+                    <select
+                      defaultValue=""
+                      onChange={(e) => {
+                        const pid = e.target.value as DrawingColumnSectionPresetId | "";
+                        if (!pid) return;
+                        const preset = DRAWING_COLUMN_SECTION_PRESETS.find((p) => p.id === pid);
+                        if (!preset) return;
+                        updateDraftRc({
+                          enabled: preset.enabled,
+                          widthMm: rc?.widthMm ?? 165,
+                          bottomOffsetMm: rc?.bottomOffsetMm ?? tbH,
+                          sections: preset.sections.map((s) => ({ ...s })),
+                        });
+                        setNotice(`Applied column preset: ${preset.label}`);
+                        e.target.value = "";
+                      }}
+                    >
+                      <option value="">Choose a drawing-type preset…</option>
+                      {DRAWING_COLUMN_SECTION_PRESETS.map((p) => (
+                        <option key={p.id} value={p.id}>{p.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="checkbox-row">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(rc?.enabled)}
+                      onChange={(e) => {
+                        const base = rc ?? {
+                          enabled: e.target.checked,
+                          widthMm: 165,
+                          bottomOffsetMm: tbH,
+                          sections: DRAWING_COLUMN_SECTION_PRESETS[0].sections.map((s) => ({ ...s })),
+                        };
+                        updateDraftRc({ ...base, enabled: e.target.checked });
+                      }}
+                    />
+                    Enable Right-Hand Column
+                  </label>
+                  <label>
+                    Column Width (mm)
+                    <input
+                      type="number"
+                      min={40}
+                      max={320}
+                      step={5}
+                      disabled={!rc}
+                      value={rc?.widthMm ?? 165}
+                      onChange={(e) =>
+                        rc && updateDraftRc({ ...rc, widthMm: Math.max(40, Number(e.target.value) || 165) })
+                      }
+                    />
+                  </label>
+                </div>
+                <div className="tb-subhdr">Sections ({rc?.sections.length ?? 0})</div>
+                {rc && rc.sections.length > 0 ? (
+                  <div className="col-sec-list">
+                    {rc.sections.map((sec, idx) => (
+                      <div key={sec.id} className="col-sec-card">
+                        <div className="col-sec-hdr">
+                          <input
+                            type="text"
+                            value={sec.title}
+                            aria-label={`Template section ${idx + 1} title`}
+                            onChange={(e) => updateDraftSec(sec.id, { title: e.target.value })}
+                          />
+                          <button type="button" className="btn-mini" disabled={idx === 0} onClick={() => moveDraftSec(idx, -1)}>↑</button>
+                          <button type="button" className="btn-mini" disabled={idx === rc.sections.length - 1} onClick={() => moveDraftSec(idx, 1)}>↓</button>
+                          <button
+                            type="button"
+                            className="btn-mini danger"
+                            onClick={() =>
+                              updateDraftRc({
+                                ...rc,
+                                sections: rc.sections.filter((s) => s.id !== sec.id),
+                              })
+                            }
+                          >
+                            ×
+                          </button>
+                        </div>
+                        <div className="col-sec-meta">
+                          <label className="checkbox-row compact">
+                            <input
+                              type="checkbox"
+                              checked={sec.visible !== false}
+                              onChange={(e) => updateDraftSec(sec.id, { visible: e.target.checked })}
+                            />
+                            Visible
+                          </label>
+                          <label className="col-sec-wt">
+                            Wt
+                            <input
+                              type="number"
+                              min={0.3}
+                              max={6}
+                              step={0.1}
+                              value={sec.heightWeight}
+                              onChange={(e) =>
+                                updateDraftSec(sec.id, {
+                                  heightWeight: Math.max(0.2, Math.min(6, Number(e.target.value) || 1)),
+                                })
+                              }
+                            />
+                          </label>
+                        </div>
+                        <textarea
+                          rows={2}
+                          value={sec.bodyText ?? ""}
+                          placeholder="Default section text or notes…"
+                          onChange={(e) => updateDraftSec(sec.id, { bodyText: e.target.value })}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="empty-hint">
+                    No right-hand column sections configured. Pick a drawing-type preset above or add a section below.
+                  </div>
+                )}
+                <div className="tb-inline-actions" style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => {
+                      const base = rc ?? {
+                        enabled: true,
+                        widthMm: 165,
+                        bottomOffsetMm: tbH,
+                        sections: [],
+                      };
+                      updateDraftRc({
+                        ...base,
+                        enabled: true,
+                        sections: [
+                          ...base.sections,
+                          {
+                            id: `sec-${Date.now().toString(36)}`,
+                            title: "NEW SECTION",
+                            bodyText: "",
+                            heightWeight: 1.0,
+                            showHeader: true,
+                            headerHeightMm: 9,
+                            visible: true,
+                          },
+                        ],
+                      });
+                    }}
+                  >
+                    + Add Column Section
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
           {tab === "import" && (
             <div className="tb-import-panel">
               <div className="tb-import-actions">
@@ -1423,6 +1801,9 @@ export function TitleBlockDesignerModal({
                 </button>
                 <button className="btn" onClick={() => imgLogoInputRef.current?.click()}>
                   Import Image Logo (PNG/JPG)…
+                </button>
+                <button className="btn" onClick={() => imgLogo2InputRef.current?.click()}>
+                  Import Logo 2 (Vendor)…
                 </button>
                 <button className="btn" onClick={() => void handleImportSvgLogo()}>
                   Embed Vector SVG Logo…
@@ -1436,18 +1817,29 @@ export function TitleBlockDesignerModal({
               </div>
               <div className="tb-subhdr">Built-In CAD Title Block Standards</div>
               <div className="tb-preset-grid">
-                {BUILTIN_TITLE_BLOCK_PRESETS.map((preset) => (
+                {ALL_BUILTIN_TITLE_BLOCK_PRESETS.map((preset) => (
                   <button
                     key={preset.id}
                     className={`tb-preset-card ${draft.id === preset.id ? "active" : ""}`}
                     onClick={() => {
                       commitDraft(() => cloneTb(preset));
+                      if (preset.paperStandard) {
+                        setPaperStandard(preset.paperStandard);
+                        const d = PAPER_DIMENSIONS_MM[preset.paperStandard];
+                        setSheetW(d.widthMm);
+                        setSheetH(d.heightMm);
+                      }
+                      if (preset.projectionStandard) setProjectionStandard(preset.projectionStandard);
+                      if (preset.displayUnits) setDisplayUnits(preset.displayUnits);
                       setSelection(preset.fields.length > 0 ? { kind: "field", index: 0 } : null);
                       setNotice(`Loaded preset: ${preset.name}`);
                     }}
                   >
                     <strong>{preset.name}</strong>
-                    <span>{preset.fields.length} fields · {preset.lines?.length ?? 0} lines</span>
+                    <span>
+                      {preset.fields.length} fields · {preset.lines?.length ?? 0} lines
+                      {preset.rightColumn?.enabled ? ` · ${preset.rightColumn.sections.length} col secs` : ""}
+                    </span>
                   </button>
                 ))}
               </div>

@@ -72,12 +72,21 @@ export interface ProjectionProgressEvent {
   message: string;
 }
 
+export interface ExportConverterStatus {
+  dwgAvailable: boolean;
+  converterName?: string | null;
+  converterPath?: string | null;
+  supportedDwgVersions: string[];
+}
+
 export interface ExportVectorParams {
   ed2dPath?: string;
   viewId?: number;
   format: ExportFormat;
   outputPath: string;
   overlayJson?: string;
+  dwgVersion?: string;
+  converterPath?: string;
 }
 
 export function isTauriRuntime(): boolean {
@@ -207,6 +216,16 @@ export async function openEdrawProjectDialog(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
+export async function openConverterExecutableDialog(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    multiple: false,
+    title: "Locate ODAFileConverter or dxf2dwg executable",
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
 export async function saveEdrawProjectDialog(defaultName?: string): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const { save } = await import("@tauri-apps/plugin-dialog");
@@ -225,7 +244,7 @@ export async function saveVectorExportDialog(
   const { save } = await import("@tauri-apps/plugin-dialog");
   const label =
     format === "dxf"
-      ? "AutoCAD DXF R2010"
+      ? "AutoCAD / MicroStation DXF"
       : format === "dwg"
       ? "AutoCAD Drawing (DWG)"
       : format === "svg"
@@ -256,6 +275,22 @@ export async function openEdrawProject(projectPath: string): Promise<string> {
   });
 }
 
+export async function checkExportConverters(
+  customConverterPath?: string
+): Promise<ExportConverterStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      dwgAvailable: false,
+      converterName: null,
+      converterPath: null,
+      supportedDwgVersions: ["ACAD2018", "ACAD2013", "ACAD2010", "ACAD2007", "ACAD2004", "ACAD2000"],
+    };
+  }
+  return tauriInvoke<ExportConverterStatus>("check_export_converters", {
+    customConverterPath: customConverterPath?.trim() ? customConverterPath.trim() : null,
+  });
+}
+
 export async function exportVector(params: ExportVectorParams): Promise<EngineExportInfo> {
   return tauriInvoke<EngineExportInfo>("export_vector", {
     ed2dPath: params.ed2dPath ?? null,
@@ -263,6 +298,8 @@ export async function exportVector(params: ExportVectorParams): Promise<EngineEx
     format: params.format,
     outputPath: params.outputPath,
     overlayJson: params.overlayJson ?? null,
+    dwgVersion: params.dwgVersion ?? null,
+    converterPath: params.converterPath ?? null,
   });
 }
 
@@ -270,14 +307,17 @@ export async function exportVectorFile(
   ed2dPath: string,
   format: ExportFormat,
   outputPath: string,
-  overlayJson?: string
-): Promise<void> {
+  overlayJson?: string,
+  dwgOptions?: { dwgVersion?: string; converterPath?: string }
+): Promise<EngineExportInfo | void> {
   if (!isTauriRuntime()) return;
-  await exportVector({
+  return exportVector({
     ed2dPath,
     format,
     outputPath,
     overlayJson,
+    dwgVersion: dwgOptions?.dwgVersion,
+    converterPath: dwgOptions?.converterPath,
   });
 }
 

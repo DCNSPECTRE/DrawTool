@@ -25,6 +25,12 @@ import {
 } from "@/bridge/tauriBridge";
 import { CadViewport } from "@/components/CadViewport";
 import { DerivedViewDialog } from "@/components/DerivedViewDialog";
+import {
+  ExportDialog,
+  PDF_QUALITY_STORAGE_KEY,
+  loadSavedPdfQuality,
+  type ExportDialogRequest,
+} from "@/components/ExportDialog";
 import { ModelBrowser } from "@/components/ModelBrowser";
 import { PropertyInspector } from "@/components/PropertyInspector";
 import { RibbonBar } from "@/components/RibbonBar";
@@ -56,6 +62,7 @@ import {
   PAPER_DIMENSIONS_MM,
   type CutSectionLoop,
   type DrawingView,
+  type PdfExportQuality,
   type ProjectionTier,
   type StandardViewOrientation,
   type XcafTreeNode,
@@ -137,7 +144,7 @@ const SHORTCUT_TO_TOOL: Record<string, ToolId> = {
   j: "break_view",
 };
 
-type TitleBlockTab = "design" | "import" | "page";
+type TitleBlockTab = "design" | "columns" | "import" | "page";
 
 export function App() {
   const uiTheme = useViewportStore((s) => s.uiTheme);
@@ -155,6 +162,11 @@ export function App() {
   });
   const [textStylesOpen, setTextStylesOpen] = useState(false);
   const [splashOpen, setSplashOpen] = useState<boolean>(() => shouldShowSplashOnStartup());
+  const [pdfQuality, setPdfQuality] = useState<PdfExportQuality>(() => loadSavedPdfQuality());
+  const [exportDialog, setExportDialog] = useState<{ open: boolean; format: ExportFormat }>({
+    open: false,
+    format: "pdf",
+  });
 
   const openTbDesigner = useCallback((initialTab: TitleBlockTab = "design") => {
     setTbInitialTab(initialTab);
@@ -491,21 +503,10 @@ export function App() {
     }
   }, []);
 
-  const handleExportVector = useCallback(async (format: ExportFormat) => {
-    const doc = useDocumentStore.getState().doc;
-    const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
-    if (!isTauriRuntime()) {
-      useViewportStore
-        .getState()
-        .setStatusMessage(`Vector export (${format.toUpperCase()}) requires desktop sidecar`);
-      return;
-    }
-    const defaultName = deriveDefaultProjectFilename(doc.projectName, format);
-    const outPath = await saveVectorExportDialog(format, defaultName);
-    if (!outPath) return;
-
-    setIsBusy(true);
-    try {
+  const handleExportVector = useCallback(
+    async (format: ExportFormat, req?: ExportDialogRequest) => {
+      const doc = useDocumentStore.getState().doc;
+      const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
       const mode = useViewportStore.getState().workspaceMode;
       const snap =
         (activeView ? geometryStore.getViewSnapshot(activeView.id) : undefined) ??
@@ -515,25 +516,86 @@ export function App() {
       for (const [vid, vs] of allSnaps.entries()) {
         if (vs.segmentCount > 0) viewBboxes.set(vid, vs.bbox2d);
       }
+      const pdfOptions =
+        format === "pdf"
+          ? (req?.pdfOptions ?? { quality: pdfQuality, compress: true, includeShading: true })
+          : undefined;
+      const dxfOptions =
+        format === "dxf" || format === "dwg"
+          ? (req?.dxfOptions ??
+              (format === "dwg" ? { version: "R2010", profile: "autocad" } : undefined))
+          : undefined;
       const overlay = buildExportOverlayPayload(doc, {
         mode,
         activeSheetId: doc.activeSheetId,
         activeViewId: activeView?.id ?? 1,
         modelBbox2d: snap.bbox2d,
         viewBboxes,
+        pdfOptions,
+        dxfOptions,
       });
-      await exportVectorFile(activeView?.ed2dPath ?? "", format, outPath, JSON.stringify(overlay));
-      useViewportStore
-        .getState()
-        .setStatusMessage(`Exported ${format.toUpperCase()} (${mode} mode): ${outPath}`);
-    } catch (err) {
-      useViewportStore
-        .getState()
-        .setStatusMessage(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsBusy(false);
-    }
-  }, []);
+
+      const details =
+        format === "pdf" && pdfOptions
+          ? `${pdfOptions.quality}${pdfOptions.compress ? ", FlateDecode" : ", raw"}${pdfOptions.includeShading ? "" : ", no shading"}`
+          : (format === "dxf" || format === "dwg") && dxfOptions
+          ? `${format === "dwg" ? (req?.dwgVersion ?? "ACAD2018") : dxfOptions.version}, ${dxfOptions.profile}`
+          : mode;
+
+      if (!isTauriRuntime()) {
+        const entityCount =
+          overlay.lines.length +
+          overlay.polylines.length +
+          overlay.circles.length +
+          overlay.arcs.length +
+          overlay.polygons.length +
+          overlay.texts.length;
+        useViewportStore
+          .getState()
+          .setStatusMessage(
+            `${format.toUpperCase()} export (${details}, ${entityCount} overlay entities) requires desktop sidecar to write file`
+          );
+        return;
+      }
+
+      const defaultName = deriveDefaultProjectFilename(doc.projectName, format);
+      const outPath = await saveVectorExportDialog(format, defaultName);
+      if (!outPath) return;
+
+      setIsBusy(true);
+      try {
+        const info = await exportVectorFile(
+          activeView?.ed2dPath ?? "",
+          format,
+          outPath,
+          JSON.stringify(overlay),
+          format === "dwg"
+            ? { dwgVersion: req?.dwgVersion, converterPath: req?.converterPath }
+            : undefined
+        );
+        const bytes = info?.bytesWritten ?? 0;
+        const sizeText =
+          bytes >= 1024 * 1024
+            ? `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+            : bytes > 0
+            ? `${Math.max(1, Math.round(bytes / 1024))} KB`
+            : "";
+        const actualPath = info?.outputPath || outPath;
+        const summary = [details, sizeText].filter(Boolean).join(" · ");
+        useViewportStore
+          .getState()
+          .setStatusMessage(`Exported ${format.toUpperCase()} (${summary}): ${actualPath}`);
+        setExportDialog((prev) => ({ ...prev, open: false }));
+      } catch (err) {
+        useViewportStore
+          .getState()
+          .setStatusMessage(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setIsBusy(false);
+      }
+    },
+    [pdfQuality]
+  );
 
   const handleOpenModel = useCallback(async () => {
     if (isBusy) return;
@@ -1109,7 +1171,8 @@ export function App() {
           Boolean(viewDialog) ||
           tableEditor.open ||
           textStylesOpen ||
-          derivedDialogOpen;
+          derivedDialogOpen ||
+          exportDialog.open;
         if (!e.defaultPrevented && !anyModalOpen) {
           if (target && (target.tagName === "INPUT" || target.tagName === "SELECT")) {
             target.blur();
@@ -1199,6 +1262,7 @@ export function App() {
     tableEditor.open,
     textStylesOpen,
     derivedDialogOpen,
+    exportDialog.open,
   ]);
 
   return (
@@ -1209,6 +1273,18 @@ export function App() {
         onOpenEdraw={() => void handleOpenEdrawDialog()}
         onSaveEdraw={() => void handleSaveEdraw()}
         onExportVector={(fmt) => void handleExportVector(fmt)}
+        onOpenExportDialog={(fmt) => setExportDialog({ open: true, format: fmt ?? "pdf" })}
+        pdfQuality={pdfQuality}
+        onChangePdfQuality={(q) => {
+          setPdfQuality(q);
+          if (typeof localStorage !== "undefined") {
+            try {
+              localStorage.setItem(PDF_QUALITY_STORAGE_KEY, q);
+            } catch {
+              // ignore storage errors
+            }
+          }
+        }}
         onChangeOrientation={(o) => void handleChangeOrientation(o)}
         onChangeTier={(t) => void handleChangeTier(t)}
         onApplyZCut={(en, zMin, zMax) => void handleApplyZCut(en, zMin, zMax)}
@@ -1354,6 +1430,16 @@ export function App() {
       <TextStyleSettingsModal
         open={textStylesOpen}
         onClose={() => setTextStylesOpen(false)}
+      />
+      <ExportDialog
+        open={exportDialog.open}
+        initialFormat={exportDialog.format}
+        isBusy={isBusy}
+        onClose={() => setExportDialog((prev) => ({ ...prev, open: false }))}
+        onRunExport={(req) => {
+          if (req.pdfOptions?.quality) setPdfQuality(req.pdfOptions.quality);
+          void handleExportVector(req.format, req);
+        }}
       />
     </div>
   );

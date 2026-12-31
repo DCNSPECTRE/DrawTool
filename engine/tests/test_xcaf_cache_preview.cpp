@@ -1518,6 +1518,134 @@ int main() {
     }
   }
 
+  // 20) Phase 10: FlateDecode PDF quality tiers, upgraded R2010 DXF handles/tables, and R12 MicroStation profile
+  {
+    nlohmann::json base_pdf_overlay = {
+        {"schemaVersion", 1},
+        {"mode", "sheet"},
+        {"sheet",
+         {{"paperStandard", "ISO_A1"},
+          {"widthMm", 841.0},
+          {"heightMm", 594.0},
+          {"marginLeftMm", 14.0},
+          {"marginMm", 12.0},
+          {"sheetNumber", "1/1"},
+          {"sheetName", "Phase 10 Export"}}},
+        {"viewTransform",
+         {{"originMm", {120.0, 120.0}},
+          {"scale", 0.05},
+          {"displayStyle", "shaded_color"}}},
+        {"layers",
+         nlohmann::json::array({
+             {{"id", 0}, {"name", "Very Long Layer Name Exceeding MicroStation Thirty One Char Limit"}, {"visible", true}, {"frozen", false}, {"plottable", true}, {"colorOverrideRgba", nullptr}, {"lineweightMm", 0.25}, {"linetype", "Continuous"}},
+             {{"id", 1}, {"name", "Hidden Lines For MicroStation Export Verification"}, {"visible", true}, {"frozen", false}, {"plottable", true}, {"colorOverrideRgba", nullptr}, {"lineweightMm", 0.18}, {"linetype", "Dashed"}},
+         })},
+        {"hiddenNodeIds", nlohmann::json::array()},
+        {"lines", nlohmann::json::array()},
+        {"polylines", nlohmann::json::array()},
+        {"circles", nlohmann::json::array()},
+        {"arcs", nlohmann::json::array()},
+        {"polygons", nlohmann::json::array()},
+        {"texts",
+         nlohmann::json::array({
+             {{"x", 200.0}, {"y", 100.0}, {"text", "EQUIPMENT DESIGNATION"}, {"heightMm", 4.0}, {"rotationDeg", 0.0}, {"align", "left"}, {"rgba", 0xFF0F172Au}, {"layerId", 0}, {"bold", true}},
+         })},
+    };
+
+    const auto fileSize = [](const std::filesystem::path& p) {
+      return std::filesystem::file_size(p);
+    };
+
+    // Uncompressed baseline (maximum quality, compress=false)
+    nlohmann::json raw_ov = base_pdf_overlay;
+    raw_ov["pdfOptions"] = {{"quality", "maximum"}, {"compress", false}, {"includeShading", true}};
+    const auto pdf_raw = work_dir / "phase10_raw.pdf";
+    CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Pdf, pdf_raw, raw_ov.dump()).ok);
+    const std::string raw_text = slurp(pdf_raw);
+    CHECK(raw_text.find("/Filter /FlateDecode") == std::string::npos);
+
+    // Compressed quality tiers
+    std::vector<std::pair<std::string, uintmax_t>> tier_sizes;
+    for (const std::string& q : {"draft", "standard", "high", "maximum"}) {
+      nlohmann::json ov = base_pdf_overlay;
+      ov["pdfOptions"] = {{"quality", q}, {"compress", true}, {"includeShading", true}};
+      const auto p = work_dir / ("phase10_" + q + ".pdf");
+      CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Pdf, p, ov.dump()).ok);
+      const std::string txt = slurp(p);
+      CHECK(txt.find("/Filter /FlateDecode") != std::string::npos);
+      tier_sizes.emplace_back(q, fileSize(p));
+    }
+    CHECK(tier_sizes[0].second < fileSize(pdf_raw));  // draft compressed < uncompressed baseline
+    CHECK(tier_sizes[3].second < fileSize(pdf_raw));  // maximum compressed < uncompressed baseline
+
+    // Shading disabled should produce an even smaller or equal draft PDF
+    nlohmann::json noshade_ov = base_pdf_overlay;
+    noshade_ov["pdfOptions"] = {{"quality", "draft"}, {"compress", true}, {"includeShading", false}};
+    const auto pdf_noshade = work_dir / "phase10_draft_noshade.pdf";
+    CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Pdf, pdf_noshade, noshade_ov.dump()).ok);
+    const std::string noshade_text = slurp(pdf_noshade);
+    CHECK(noshade_text.find("/Filter /FlateDecode") != std::string::npos);
+    CHECK(fileSize(pdf_noshade) <= tier_sizes[0].second);
+
+    // Optionally keep one compressed PDF for external Python zlib inspection
+    if (const char* keep = std::getenv("DRAWTOOL_KEEP_TEST_PDF"); keep && *keep) {
+      std::filesystem::copy_file(
+          work_dir / "phase10_standard.pdf",
+          keep,
+          std::filesystem::copy_options::overwrite_existing);
+    }
+
+    // Upgraded R2010 (AC1024) DXF: handles, tables, objects, $HANDSEED, $MEASUREMENT
+    nlohmann::json dxf2010_ov = base_pdf_overlay;
+    dxf2010_ov["dxfOptions"] = {{"version", "R2010"}, {"profile", "autocad"}};
+    const auto dxf_r2010 = work_dir / "phase10_r2010.dxf";
+    CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Dxf, dxf_r2010, dxf2010_ov.dump()).ok);
+    const std::string dxf2010_text = slurp(dxf_r2010);
+    CHECK(dxf2010_text.find("AC1024") != std::string::npos);
+    CHECK(dxf2010_text.find("\n5\n") != std::string::npos);
+    CHECK(dxf2010_text.find("BLOCK_RECORD") != std::string::npos);
+    CHECK(dxf2010_text.find("STYLE") != std::string::npos);
+    CHECK(dxf2010_text.find("APPID") != std::string::npos);
+    CHECK(dxf2010_text.find("VPORT") != std::string::npos);
+    CHECK(dxf2010_text.find("ACAD_GROUP") != std::string::npos);
+    CHECK(dxf2010_text.find("$HANDSEED") != std::string::npos);
+    CHECK(dxf2010_text.find("$MEASUREMENT") != std::string::npos);
+
+    // R12 (AC1009) + MicroStation profile DXF: sanitized layer names <= 31 chars, AC1009 header, POLYLINE/TEXT
+    nlohmann::json dxf12_ov = base_pdf_overlay;
+    dxf12_ov["polylines"].push_back({
+        {"points", nlohmann::json::array({{10.0, 10.0}, {40.0, 10.0}, {40.0, 30.0}})},
+        {"closed", true},
+        {"rgba", 0xFF0F172Au},
+        {"layerId", 0},
+        {"lineweightMm", 0.35},
+        {"linetype", "Continuous"},
+    });
+    dxf12_ov["dxfOptions"] = {{"version", "R12"}, {"profile", "microstation"}};
+    const auto dxf_r12 = work_dir / "phase10_r12_ustn.dxf";
+    CHECK(drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Dxf, dxf_r12, dxf12_ov.dump()).ok);
+    const std::string dxf12_text = slurp(dxf_r12);
+    CHECK(dxf12_text.find("AC1009") != std::string::npos);
+    CHECK(dxf12_text.find("POLYLINE") != std::string::npos);
+    CHECK(dxf12_text.find("TEXT") != std::string::npos);
+    CHECK(dxf12_text.find("Very Long Layer Name Exceeding MicroStation") == std::string::npos);
+    // Verify all LAYER table names (group code 2 right after "0\nLAYER\n") are <= 31 chars
+    size_t scan_pos = 0;
+    while ((scan_pos = dxf12_text.find("\nLAYER\n", scan_pos)) != std::string::npos) {
+      size_t end_pos = dxf12_text.find("\n0\n", scan_pos + 7);
+      if (end_pos == std::string::npos) end_pos = dxf12_text.size();
+      const std::string rec = dxf12_text.substr(scan_pos, end_pos - scan_pos);
+      const size_t code2 = rec.find("\n2\n");
+      if (code2 != std::string::npos) {
+        const size_t ns = code2 + 3;
+        const size_t ne = rec.find('\n', ns);
+        const std::string lname = rec.substr(ns, (ne == std::string::npos ? rec.size() : ne) - ns);
+        CHECK(lname.size() <= 31);
+      }
+      scan_pos += 7;
+    }
+  }
+
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()
             << " instances=" << reloaded.scene.instances.size()
             << " total_edges=" << written.total_edges

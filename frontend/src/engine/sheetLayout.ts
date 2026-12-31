@@ -54,12 +54,23 @@ export interface SheetImageLogoGeometry {
   preserveAspect: boolean;
 }
 
+export interface SheetColumnSectionGeometry {
+  id: string;
+  title: string;
+  box: SheetRectMm;
+  headerRect?: SheetRectMm;
+  headerText?: SheetTextMm;
+  bodyLines: SheetTextMm[];
+}
+
 export interface SheetLayoutGeometry {
   outerRect: SheetRectMm;
   borderRect: SheetRectMm;
   outerBorderLineweightMm: number;
   viewportRect: SheetRectMm;
   titleBlockRect: SheetRectMm;
+  omitTitleBlockOuterRect?: boolean;
+  zoneOuterFrameRect?: SheetRectMm;
   zoneLines: SheetLineMm[];
   zoneLabels: SheetTextMm[];
   centerMarkLines: SheetLineMm[];
@@ -69,6 +80,9 @@ export interface SheetLayoutGeometry {
   titleBlockTexts: SheetTextMm[];
   titleBlockLogo?: SheetLogoGeometry;
   titleBlockLogoImage?: SheetImageLogoGeometry;
+  titleBlockLogoImage2?: SheetImageLogoGeometry;
+  rightColumnRect?: SheetRectMm;
+  rightColumnSections?: SheetColumnSectionGeometry[];
   marginLeftMm: number;
   marginRightMm: number;
   marginTopMm: number;
@@ -101,53 +115,99 @@ export function computeSheetLayout(
 
   const rawTbW = tb.widthMm ?? Math.min(180, borderW * 0.45);
   const rawTbH = tb.heightMm ?? Math.min(52, borderH * 0.25);
-  const tbW = Math.min(rawTbW, borderW);
+  const isFullWidth = tb.anchorMode === "full_width";
+  const tbW = isFullWidth ? borderW : Math.min(rawTbW, borderW);
   const tbH = Math.min(rawTbH, borderH * 0.55);
-  const tbX = borderX + borderW - tbW;
+  const tbX = isFullWidth ? borderX : borderX + borderW - tbW;
   const tbY = borderY;
   const scaleX = rawTbW > 0 ? tbW / rawTbW : 1;
   const scaleY = rawTbH > 0 ? tbH / rawTbH : 1;
 
   const zoneLines: SheetLineMm[] = [];
   const zoneLabels: SheetTextMm[] = [];
+  let zoneOuterFrameRect: SheetRectMm | undefined;
   const cols = Math.max(0, tb.zoneColumns || 8);
   const rows = Math.max(0, tb.zoneRows || 6);
 
   if (tb.borderZoneGrid && cols > 0 && rows > 0) {
     const colW = borderW / cols;
     const rowH = borderH / rows;
-    const tickLen = 4;
-    for (let c = 1; c < cols; c++) {
-      const x = borderX + c * colW;
-      zoneLines.push(
-        { p0: { x, y: borderY }, p1: { x, y: borderY + tickLen }, lineweightMm: 0.25 },
-        { p0: { x, y: borderY + borderH - tickLen }, p1: { x, y: borderY + borderH }, lineweightMm: 0.25 }
+    if (tb.zoneGridOuterFrame) {
+      const framePad = Math.max(
+        4,
+        Math.min(marginLeftMm, marginRightMm, marginTopMm, marginBottomMm) * 0.55
       );
-    }
-    for (let c = 0; c < cols; c++) {
-      const cx = borderX + (c + 0.5) * colW;
-      const num = String(tb.reverseZoneColumns ? cols - c : c + 1);
-      zoneLabels.push(
-        { x: cx, y: Math.max(2.5, borderY - 4.5), text: num, heightMm: 3, align: "center" },
-        { x: cx, y: Math.min(H - 2.5, borderY + borderH + 2.5), text: num, heightMm: 3, align: "center" }
-      );
-    }
-    for (let r = 1; r < rows; r++) {
-      const y = borderY + r * rowH;
-      zoneLines.push(
-        { p0: { x: borderX, y }, p1: { x: borderX + tickLen, y }, lineweightMm: 0.25 },
-        { p0: { x: borderX + borderW - tickLen, y }, p1: { x: borderX + borderW, y }, lineweightMm: 0.25 }
-      );
-    }
-    for (let r = 0; r < rows; r++) {
-      const cy = tb.bottomToTopZoneRows
-        ? borderY + (r + 0.5) * rowH - 1
-        : borderY + borderH - (r + 0.5) * rowH - 1;
-      const letter = String.fromCharCode(65 + (r % 26));
-      zoneLabels.push(
-        { x: Math.max(3.5, borderX - 4), text: letter, y: cy, heightMm: 3, align: "center" },
-        { x: Math.min(W - 3.5, borderX + borderW + 4), y: cy, text: letter, heightMm: 3, align: "center" }
-      );
+      const outerX = borderX - framePad;
+      const outerY = borderY - framePad;
+      const outerW = borderW + framePad * 2;
+      const outerH = borderH + framePad * 2;
+      zoneOuterFrameRect = { x: outerX, y: outerY, width: outerW, height: outerH };
+      for (let c = 1; c < cols; c++) {
+        const x = borderX + c * colW;
+        zoneLines.push(
+          { p0: { x, y: outerY }, p1: { x, y: borderY }, lineweightMm: 0.25 },
+          { p0: { x, y: borderY + borderH }, p1: { x, y: outerY + outerH }, lineweightMm: 0.25 }
+        );
+      }
+      for (let c = 0; c < cols; c++) {
+        const cx = borderX + (c + 0.5) * colW;
+        const num = String(tb.reverseZoneColumns ? cols - c : c + 1);
+        zoneLabels.push(
+          { x: cx, y: borderY - framePad * 0.5, text: num, heightMm: 2.8, align: "center" },
+          { x: cx, y: borderY + borderH + framePad * 0.5, text: num, heightMm: 2.8, align: "center" }
+        );
+      }
+      for (let r = 1; r < rows; r++) {
+        const y = borderY + r * rowH;
+        zoneLines.push(
+          { p0: { x: outerX, y }, p1: { x: borderX, y }, lineweightMm: 0.25 },
+          { p0: { x: borderX + borderW, y }, p1: { x: outerX + outerW, y }, lineweightMm: 0.25 }
+        );
+      }
+      for (let r = 0; r < rows; r++) {
+        const cy = tb.bottomToTopZoneRows
+          ? borderY + (r + 0.5) * rowH
+          : borderY + borderH - (r + 0.5) * rowH;
+        const letter = String.fromCharCode(65 + (r % 26));
+        zoneLabels.push(
+          { x: borderX - framePad * 0.5, y: cy, text: letter, heightMm: 2.8, align: "center" },
+          { x: borderX + borderW + framePad * 0.5, y: cy, text: letter, heightMm: 2.8, align: "center" }
+        );
+      }
+    } else {
+      const tickLen = 4;
+      for (let c = 1; c < cols; c++) {
+        const x = borderX + c * colW;
+        zoneLines.push(
+          { p0: { x, y: borderY }, p1: { x, y: borderY + tickLen }, lineweightMm: 0.25 },
+          { p0: { x, y: borderY + borderH - tickLen }, p1: { x, y: borderY + borderH }, lineweightMm: 0.25 }
+        );
+      }
+      for (let c = 0; c < cols; c++) {
+        const cx = borderX + (c + 0.5) * colW;
+        const num = String(tb.reverseZoneColumns ? cols - c : c + 1);
+        zoneLabels.push(
+          { x: cx, y: Math.max(2.5, borderY - 4.5), text: num, heightMm: 3, align: "center" },
+          { x: cx, y: Math.min(H - 2.5, borderY + borderH + 2.5), text: num, heightMm: 3, align: "center" }
+        );
+      }
+      for (let r = 1; r < rows; r++) {
+        const y = borderY + r * rowH;
+        zoneLines.push(
+          { p0: { x: borderX, y }, p1: { x: borderX + tickLen, y }, lineweightMm: 0.25 },
+          { p0: { x: borderX + borderW - tickLen, y }, p1: { x: borderX + borderW, y }, lineweightMm: 0.25 }
+        );
+      }
+      for (let r = 0; r < rows; r++) {
+        const cy = tb.bottomToTopZoneRows
+          ? borderY + (r + 0.5) * rowH - 1
+          : borderY + borderH - (r + 0.5) * rowH - 1;
+        const letter = String.fromCharCode(65 + (r % 26));
+        zoneLabels.push(
+          { x: Math.max(3.5, borderX - 4), text: letter, y: cy, heightMm: 3, align: "center" },
+          { x: Math.min(W - 3.5, borderX + borderW + 4), y: cy, text: letter, heightMm: 3, align: "center" }
+        );
+      }
     }
   }
 
@@ -194,6 +254,14 @@ export function computeSheetLayout(
     revision: doc.revision,
   };
 
+  const hasPrimaryLogo = Boolean(tb.logoImage?.dataUrl) || tb.vectorLogoPaths.length > 0;
+  const hasSecondaryLogo = Boolean(tb.secondaryLogoImage?.dataUrl);
+  const visibleFields = tb.fields.filter((f) => {
+    if (f.key === "logo_1_placeholder" && hasPrimaryLogo) return false;
+    if (f.key === "logo_2_placeholder" && hasSecondaryLogo) return false;
+    return true;
+  });
+
   let titleBlockRects: SheetStyledRectMm[] = [];
   let titleBlockLines: SheetLineMm[] = [];
   let titleBlockTexts: SheetTextMm[] = [];
@@ -217,12 +285,12 @@ export function computeSheetLayout(
       rgba: l.rgba,
       dashed: l.dashed,
     }));
-    titleBlockTexts = tb.fields.map((f) => ({
+    titleBlockTexts = visibleFields.map((f) => ({
       x: tbX + f.xMm * scaleX,
       y: tbY + f.yMm * scaleY,
       text: resolveTitleBlockTokens(f.templateText, tokenCtx),
       label: f.label,
-      heightMm: Math.max(1.6, (f.fontSizeMm || 3.2) * Math.min(scaleX, scaleY)),
+      heightMm: Math.max(1.5, (f.fontSizeMm || 3.2) * Math.min(scaleX, scaleY)),
       align: f.align ?? "left",
       bold: f.bold,
       italic: f.italic,
@@ -236,7 +304,7 @@ export function computeSheetLayout(
       { p0: { x: tbX, y: tbY + tbH * 0.31 }, p1: { x: tbX + tbW, y: tbY + tbH * 0.31 }, lineweightMm: 0.25 },
       { p0: { x: tbX + tbW * 0.62, y: tbY }, p1: { x: tbX + tbW * 0.62, y: tbY + tbH * 0.31 }, lineweightMm: 0.25 },
     ];
-    titleBlockTexts = tb.fields.map((f, idx) => {
+    titleBlockTexts = visibleFields.map((f, idx) => {
       const resolved = resolveTitleBlockTokens(f.templateText, tokenCtx);
       const relY = idx === 0 ? tbH * 0.76 : idx === 1 ? tbH * 0.43 : tbH * 0.12;
       return {
@@ -284,12 +352,111 @@ export function computeSheetLayout(
     };
   }
 
-  // Primary model viewport inside the border, above the title block
+  let titleBlockLogoImage2: SheetImageLogoGeometry | undefined;
+  if (tb.secondaryLogoImage && tb.secondaryLogoImage.dataUrl) {
+    const li = tb.secondaryLogoImage;
+    titleBlockLogoImage2 = {
+      box: {
+        x: tbX + li.xMm * scaleX,
+        y: tbY + li.yMm * scaleY,
+        width: li.widthMm * scaleX,
+        height: li.heightMm * scaleY,
+      },
+      dataUrl: li.dataUrl,
+      opacity: Math.max(0.05, Math.min(1, li.opacity ?? 1)),
+      preserveAspect: li.preserveAspect !== false,
+    };
+  }
+
+  let rightColumnRect: SheetRectMm | undefined;
+  let rightColumnSections: SheetColumnSectionGeometry[] | undefined;
+  if (tb.rightColumn?.enabled) {
+    const visSecs = tb.rightColumn.sections.filter((s) => s.visible !== false);
+    if (visSecs.length > 0) {
+      const colW = Math.min(borderW * 0.45, Math.max(30, tb.rightColumn.widthMm) * scaleX);
+      const colX = borderX + borderW - colW;
+      const colBottomY = borderY + Math.max(0, tb.rightColumn.bottomOffsetMm) * scaleY;
+      const colTopY = borderY + borderH;
+      const colTotalH = Math.max(20, colTopY - colBottomY);
+      rightColumnRect = { x: colX, y: colBottomY, width: colW, height: colTotalH };
+
+      const totalWeight = visSecs.reduce((acc, s) => acc + Math.max(0.2, s.heightWeight || 1), 0);
+      const minScale = Math.min(scaleX, scaleY);
+      const built: SheetColumnSectionGeometry[] = [];
+      let curTop = colTopY;
+      for (const sec of visSecs) {
+        const w = Math.max(0.2, sec.heightWeight || 1);
+        const secH = colTotalH * (w / totalWeight);
+        const secBottom = curTop - secH;
+        const box: SheetRectMm = { x: colX, y: secBottom, width: colW, height: secH };
+        const showHdr = sec.showHeader !== false && sec.title.trim().length > 0;
+        const hdrH = showHdr
+          ? Math.min(secH * 0.4, Math.max(5, sec.headerHeightMm ?? 9) * scaleY)
+          : 0;
+        const headerRect: SheetRectMm | undefined = showHdr
+          ? { x: colX, y: curTop - hdrH, width: colW, height: hdrH }
+          : undefined;
+        const headerText: SheetTextMm | undefined = showHdr
+          ? {
+              x: colX + colW * 0.5,
+              y: curTop - hdrH * 0.5,
+              text: sec.title,
+              heightMm: Math.max(2.2, 3.6 * minScale),
+              align: "center",
+              bold: true,
+              fontFamily: tb.defaultFontFamily,
+            }
+          : undefined;
+
+        const bodyLines: SheetTextMm[] = [];
+        const rawBody = resolveTitleBlockTokens(sec.bodyText ?? "", tokenCtx);
+        if (rawBody.trim().length > 0) {
+          const lineH = Math.max(2.4, 2.4 * minScale);
+          const stepY = Math.max(3.0, 4.2 * scaleY);
+          const splitLines = rawBody.replace(/\r\n/g, "\n").split("\n");
+          let ly = curTop - hdrH - 4.5 * scaleY;
+          for (const ln of splitLines) {
+            if (ly < secBottom + 2.0 * scaleY) break;
+            if (ln.length > 0) {
+              bodyLines.push({
+                x: colX + 3.0 * scaleX,
+                y: ly,
+                text: ln,
+                heightMm: lineH,
+                align: "left",
+                fontFamily: tb.defaultFontFamily,
+              });
+            }
+            ly -= stepY;
+          }
+        }
+
+        built.push({
+          id: sec.id,
+          title: sec.title,
+          box,
+          headerRect,
+          headerText,
+          bodyLines,
+        });
+        curTop = secBottom;
+      }
+      rightColumnSections = built;
+    }
+  }
+
+  // Primary model viewport inside the border, respecting bottom strip & optional right column
+  const reserveBottom =
+    tb.viewportBottomReserveMm !== undefined
+      ? Math.min(borderH * 0.55, Math.max(0, tb.viewportBottomReserveMm * scaleY))
+      : tbH;
+  const reserveRight = rightColumnRect ? rightColumnRect.width : 0;
+  const bottomPad = tb.viewportBottomReserveMm !== undefined ? 14 : 6;
   const viewportRect: SheetRectMm = {
     x: borderX + 6,
-    y: borderY + tbH + 6,
-    width: Math.max(20, borderW - 12),
-    height: Math.max(20, borderH - tbH - 12),
+    y: borderY + reserveBottom + bottomPad,
+    width: Math.max(20, borderW - reserveRight - 12),
+    height: Math.max(20, borderH - reserveBottom - bottomPad - 6),
   };
 
   return {
@@ -298,6 +465,8 @@ export function computeSheetLayout(
     outerBorderLineweightMm,
     viewportRect,
     titleBlockRect: { x: tbX, y: tbY, width: tbW, height: tbH },
+    omitTitleBlockOuterRect: Boolean(tb.omitOuterRect),
+    zoneOuterFrameRect,
     zoneLines,
     zoneLabels,
     centerMarkLines,
@@ -307,6 +476,9 @@ export function computeSheetLayout(
     titleBlockTexts,
     titleBlockLogo,
     titleBlockLogoImage,
+    titleBlockLogoImage2,
+    rightColumnRect,
+    rightColumnSections,
     marginLeftMm,
     marginRightMm,
     marginTopMm,

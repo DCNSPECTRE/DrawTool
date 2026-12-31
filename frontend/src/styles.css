@@ -3331,3 +3331,252 @@ button.tb-preset-card {
     grid-template-columns: 1fr;
   }
 }
+
+/* ── Export Dialog & Modular Column Sections ── */
+.export-modal {
+  width: min(620px, 94vw);
+  max-height: 90vh;
+}
+
+.export-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+}
+
+.export-format-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.export-fmt-tab {
+  padding: 7px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--chrome-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+
+.export-fmt-tab:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.export-fmt-tab.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.export-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.export-quality-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.export-quality-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--chrome-bg);
+  cursor: pointer;
+}
+
+.export-quality-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft, rgba(2, 132, 199, 0.1));
+}
+
+.export-q-content {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.export-q-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.export-q-badge {
+  font-size: 9.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--panel-bg);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.export-q-desc {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.export-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.export-status-pill {
+  padding: 8px 10px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.4;
+  border: 1px solid var(--border);
+}
+
+.export-status-pill.ok {
+  background: rgba(22, 163, 74, 0.12);
+  border-color: rgba(22, 163, 74, 0.45);
+  color: var(--text);
+}
+
+.export-status-pill.warn {
+  background: rgba(217, 119, 6, 0.12);
+  border-color: rgba(217, 119, 6, 0.45);
+  color: var(--text);
+}
+
+.export-path-row {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+
+.export-path-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.export-fallback-row {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.export-info-box {
+  padding: 8px 10px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--chrome-bg);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.export-info-box.subtle {
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.col-sec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.col-sec-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--chrome-bg);
+}
+
+.col-sec-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft, rgba(2, 132, 199, 0.08));
+}
+
+.col-sec-hdr {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.col-sec-hdr input {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.col-sec-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+}
+
+.col-sec-wt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.col-sec-wt input {
+  width: 52px;
+}
+
+.col-sec-card textarea {
+  width: 100%;
+  resize: vertical;
+  font-size: 10.5px;
+  line-height: 1.35;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--input-bg, var(--panel-bg));
+  color: var(--text);
+  box-sizing: border-box;
+}
+
+.insp-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--chrome-bg);
+}
+
+.insp-subtitle {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+@media (max-width: 580px) {
+  .export-quality-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
