@@ -38,8 +38,8 @@ import {
 const LINEWEIGHTS: IsoLineweightMm[] = [0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1.4, 2.0];
 
 export interface PropertyInspectorProps {
-  onChangeOrientation?: (orientation: StandardViewOrientation) => void;
-  onChangeTier?: (tier: ProjectionTier) => void;
+  onChangeOrientation?: (orientation: StandardViewOrientation, viewId?: number) => void;
+  onChangeTier?: (tier: ProjectionTier, viewId?: number) => void;
   onReprojectView?: (viewId: number) => void;
 }
 
@@ -1534,7 +1534,7 @@ export function PropertyInspector({
               onChange={(e) => {
                 const orientation = e.target.value as StandardViewOrientation;
                 if (onChangeOrientation) {
-                  onChangeOrientation(orientation);
+                  onChangeOrientation(orientation, inspectedView.id);
                 } else {
                   setViewOrientation(inspectedView.id, orientation, getViewPresetMatrix(orientation));
                 }
@@ -1607,7 +1607,7 @@ export function PropertyInspector({
             onChange={(e) => {
               const tier = e.target.value as ProjectionTier;
               if (onChangeTier) {
-                onChangeTier(tier);
+                onChangeTier(tier, inspectedView.id);
               } else {
                 setViewProjectionTier(inspectedView.id, tier);
               }

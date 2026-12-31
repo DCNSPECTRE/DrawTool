@@ -570,9 +570,9 @@ export function App() {
   }, [isBusy, openEdrawFromPath]);
 
   const handleChangeOrientation = useCallback(
-    async (orientation: StandardViewOrientation) => {
+    async (orientation: StandardViewOrientation, targetViewId?: number) => {
       const docStore = useDocumentStore.getState();
-      const viewId = docStore.doc.activeViewId;
+      const viewId = targetViewId ?? docStore.doc.activeViewId;
       const matrix = getViewPresetMatrix(orientation);
       docStore.setViewOrientation(viewId, orientation, matrix);
       if (isTauriRuntime() && docStore.doc.cachePath) {
@@ -590,9 +590,9 @@ export function App() {
   );
 
   const handleChangeTier = useCallback(
-    async (tier: ProjectionTier) => {
+    async (tier: ProjectionTier, targetViewId?: number) => {
       const docStore = useDocumentStore.getState();
-      const viewId = docStore.doc.activeViewId;
+      const viewId = targetViewId ?? docStore.doc.activeViewId;
       docStore.setViewProjectionTier(viewId, tier);
       if (isTauriRuntime() && docStore.doc.cachePath) {
         setIsBusy(true);
@@ -632,6 +632,7 @@ export function App() {
     async (viewId: number) => {
       const docStore = useDocumentStore.getState();
       docStore.setActiveView(viewId);
+      useViewportStore.getState().setSelection({ kind: "view", id: viewId });
       if (!isTauriRuntime()) return;
       const view = docStore.doc.views.find((v) => v.id === viewId);
       if (view?.ed2dPath) {
@@ -1248,8 +1249,8 @@ export function App() {
         </div>
         {rightInspectorOpen && (
           <PropertyInspector
-            onChangeOrientation={(o) => void handleChangeOrientation(o)}
-            onChangeTier={(t) => void handleChangeTier(t)}
+            onChangeOrientation={(o, vid) => void handleChangeOrientation(o, vid)}
+            onChangeTier={(t, vid) => void handleChangeTier(t, vid)}
             onReprojectView={(id) => void handleReprojectView(id)}
           />
         )}

@@ -22,6 +22,8 @@ inline constexpr uint32_t kStyleFlagSectionCut = 1u << 2;
 inline constexpr uint32_t kStyleLineweightShift = 8u;
 inline constexpr uint32_t kStyleLineweightMask = 0xFFu << kStyleLineweightShift;
 
+inline constexpr uint32_t kEdgeFlagSeam = 1u << 0;
+
 struct CacheHeader {
   uint8_t magic[4];
   uint32_t version;

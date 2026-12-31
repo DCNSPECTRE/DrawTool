@@ -373,7 +373,7 @@ int runIpcServer(const std::string& endpoint) {
           break;
         }
 
-        std::string cache_stem = sha_hex + "_v2";
+        std::string cache_stem = sha_hex + "_v3";
         if (opts.meta_json_path.has_value() && !opts.meta_json_path->empty() &&
             std::filesystem::exists(*opts.meta_json_path)) {
           std::array<uint8_t, 32> meta_bytes{};

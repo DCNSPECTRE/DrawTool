@@ -25,6 +25,12 @@ Mat3Basis orthonormalizeMatrixRows(const std::array<double, 16>& m);
 
 bool makeInstanceTrsf(const std::array<double, 16>& m, gp_Trsf& out_trsf);
 
+bool makeLocatedOrTransformedShape(const TopoDS_Shape& proto_shape,
+                                   const std::array<double, 16>& m,
+                                   TopoDS_Shape& out_shape);
+
+bool shapeHasCurvedFaces(const TopoDS_Shape& shape);
+
 std::unordered_set<uint32_t> buildHiddenNodeSet(
     const CachedScene& scene,
     const std::vector<uint32_t>& explicit_hidden);
@@ -94,6 +100,13 @@ void buildShadedTriangles(const ProjectionOptions& options,
                           std::vector<RawShadeTri>& out_tris,
                           bool for_zbuffer_only = false,
                           bool apply_post_clips = true);
+
+void extractCurvedSilhouettes(
+    const ProjectionOptions& options,
+    const std::unordered_set<uint32_t>& hidden_set,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<SegmentWithZ>& out_segs_z,
+    const std::unordered_set<size_t>* only_instance_indices = nullptr);
 
 void classifyHiddenSegmentsWithZBuffer(
     std::vector<SegmentWithZ>& segs_with_z,

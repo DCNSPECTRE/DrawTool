@@ -160,6 +160,9 @@ class FastPreviewProjector final : public IProjector {
                             for (uint32_t e = proto.edge_start;
                                  e < end_edge && e < scene.edges.size(); ++e) {
                               const auto& edge = scene.edges[e];
+                              if (use_zbuf && (edge.flags & format::kEdgeFlagSeam) != 0) {
+                                continue;
+                              }
                               Point3D v0{};
                               Point3D v1{};
                               bool cut_clipped = false;
@@ -225,6 +228,15 @@ class FastPreviewProjector final : public IProjector {
         detail::buildShadedTriangles(options, hidden_set, cancel_flag, shaded_tris,
                                      false, /*apply_post_clips=*/false);
         built_shade = true;
+
+        // Add smooth marching silhouettes for curved/swept STEP faces (pipes, hoses, cylinders)
+        if (!cancel_flag.load(std::memory_order_relaxed)) {
+          std::vector<detail::SegmentWithZ> sil_segs_z;
+          detail::extractCurvedSilhouettes(options, hidden_set, cancel_flag, sil_segs_z);
+          if (!sil_segs_z.empty()) {
+            segs_z.insert(segs_z.end(), sil_segs_z.begin(), sil_segs_z.end());
+          }
+        }
 
         // Pre-clip to a padded detail circle before Z-buffer rasterization so the full 2048x2048
         // depth buffer focuses on the detail region instead of the whole assembly

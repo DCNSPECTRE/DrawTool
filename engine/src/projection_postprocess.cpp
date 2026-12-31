@@ -1,12 +1,15 @@
 #include "projection_postprocess.hpp"
 
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
 #include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_Transform.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
 #include <BRepTools.hxx>
 #include <BRepTools_WireExplorer.hxx>
 #include <BRep_Tool.hxx>
 #include <Bnd_Box.hxx>
+#include <GeomAbs_SurfaceType.hxx>
 #include <Poly_Triangulation.hxx>
 #include <Standard_Failure.hxx>
 #include <TopAbs_ShapeEnum.hxx>
@@ -16,7 +19,11 @@
 #include <TopoDS_Edge.hxx>
 #include <TopoDS_Face.hxx>
 #include <TopoDS_Wire.hxx>
+#include <gp_Cone.hxx>
+#include <gp_Cylinder.hxx>
 #include <gp_Pnt.hxx>
+#include <gp_Sphere.hxx>
+#include <gp_Torus.hxx>
 
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
@@ -520,6 +527,10 @@ Mat3Basis orthonormalizeMatrixRows(const std::array<double, 16>& m) {
 }
 
 bool makeInstanceTrsf(const std::array<double, 16>& m, gp_Trsf& out_trsf) {
+  const double det =
+      m[0] * (m[5] * m[10] - m[6] * m[9]) -
+      m[1] * (m[4] * m[10] - m[6] * m[8]) +
+      m[2] * (m[4] * m[9] - m[5] * m[8]);
   try {
     out_trsf.SetValues(
         m[0], m[1], m[2], m[3],
@@ -529,15 +540,66 @@ bool makeInstanceTrsf(const std::array<double, 16>& m, gp_Trsf& out_trsf) {
   } catch (const Standard_Failure&) {
     try {
       const Mat3Basis b = orthonormalizeMatrixRows(m);
+      const double w_sign = (det < 0.0) ? -1.0 : 1.0;
       out_trsf.SetValues(
           b.u[0], b.u[1], b.u[2], m[3],
           b.v[0], b.v[1], b.v[2], m[7],
-          b.w[0], b.w[1], b.w[2], m[11]);
+          b.w[0] * w_sign, b.w[1] * w_sign, b.w[2] * w_sign, m[11]);
       return true;
     } catch (const Standard_Failure&) {
       return false;
     }
   }
+}
+
+bool makeLocatedOrTransformedShape(const TopoDS_Shape& proto_shape,
+                                   const std::array<double, 16>& m,
+                                   TopoDS_Shape& out_shape) {
+  out_shape.Nullify();
+  if (proto_shape.IsNull()) return false;
+  const double det =
+      m[0] * (m[5] * m[10] - m[6] * m[9]) -
+      m[1] * (m[4] * m[10] - m[6] * m[8]) +
+      m[2] * (m[4] * m[9] - m[5] * m[8]);
+  gp_Trsf trsf;
+  if (!makeInstanceTrsf(m, trsf)) return false;
+
+  if (det >= 0.0 && !trsf.IsNegative()) {
+    try {
+      out_shape = proto_shape.Located(TopLoc_Location(trsf));
+      if (!out_shape.IsNull()) return true;
+    } catch (const Standard_Failure&) {
+      out_shape.Nullify();
+    }
+  }
+
+  try {
+    BRepBuilderAPI_Transform xform(proto_shape, trsf, Standard_True);
+    if (xform.IsDone()) {
+      out_shape = xform.Shape();
+      return !out_shape.IsNull();
+    }
+  } catch (const Standard_Failure&) {
+    out_shape.Nullify();
+  }
+  return false;
+}
+
+bool shapeHasCurvedFaces(const TopoDS_Shape& shape) {
+  if (shape.IsNull()) return false;
+  try {
+    for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
+      try {
+        BRepAdaptor_Surface surf(TopoDS::Face(exp.Current()), Standard_False);
+        if (surf.GetType() != GeomAbs_Plane) return true;
+      } catch (const Standard_Failure&) {
+        continue;
+      }
+    }
+  } catch (const Standard_Failure&) {
+    return false;
+  }
+  return false;
 }
 
 std::unordered_set<uint32_t> buildHiddenNodeSet(
@@ -558,13 +620,70 @@ void ensurePrototypeMeshed(const TopoDS_Shape& shape,
                            bool large_assembly) {
   if (shape.IsNull()) return;
   bool needs_mesh = false;
+  bool has_curved = false;
+  bool has_organic = false;
+  double min_curved_radius = std::numeric_limits<double>::infinity();
+  constexpr double kTwoPi = 6.28318530717958647692;
+
   try {
     for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
-      TopLoc_Location loc;
-      auto tri = BRep_Tool::Triangulation(TopoDS::Face(exp.Current()), loc);
-      if (tri.IsNull() || tri->NbTriangles() == 0) {
-        needs_mesh = true;
-        break;
+      const TopoDS_Face face = TopoDS::Face(exp.Current());
+      if (!needs_mesh) {
+        TopLoc_Location loc;
+        auto tri = BRep_Tool::Triangulation(face, loc);
+        if (tri.IsNull() || tri->NbTriangles() == 0) {
+          needs_mesh = true;
+        }
+      }
+      try {
+        BRepAdaptor_Surface surf(face, Standard_False);
+        const GeomAbs_SurfaceType stype = surf.GetType();
+        if (stype == GeomAbs_Plane) continue;
+        has_curved = true;
+        if (stype == GeomAbs_Cylinder) {
+          const double r = surf.Cylinder().Radius();
+          if (std::isfinite(r) && r > 1e-3) min_curved_radius = std::min(min_curved_radius, r);
+        } else if (stype == GeomAbs_Torus) {
+          const double r = surf.Torus().MinorRadius();
+          if (std::isfinite(r) && r > 1e-3) min_curved_radius = std::min(min_curved_radius, r);
+        } else if (stype == GeomAbs_Sphere) {
+          const double r = surf.Sphere().Radius();
+          if (std::isfinite(r) && r > 1e-3) min_curved_radius = std::min(min_curved_radius, r);
+        } else if (stype == GeomAbs_Cone) {
+          const double r = std::max(surf.Cone().RefRadius(), 0.5);
+          if (std::isfinite(r) && r > 1e-3) min_curved_radius = std::min(min_curved_radius, r);
+        } else {
+          has_organic = true;
+          const double u0 = surf.FirstUParameter();
+          const double u1 = surf.LastUParameter();
+          const double v0 = surf.FirstVParameter();
+          const double v1 = surf.LastVParameter();
+          if (std::isfinite(u0) && std::isfinite(u1) && std::isfinite(v0) && std::isfinite(v1) &&
+              u1 > u0 + 1e-9 && v1 > v0 + 1e-9 &&
+              (u1 - u0) < 1e6 && (v1 - v0) < 1e6) {
+            const double um = 0.5 * (u0 + u1);
+            const double vm = 0.5 * (v0 + v1);
+            double u_len = 0.0;
+            double v_len = 0.0;
+            gp_Pnt prev_u = surf.Value(u0, vm);
+            gp_Pnt prev_v = surf.Value(um, v0);
+            for (int k = 1; k <= 4; ++k) {
+              const double frac = static_cast<double>(k) * 0.25;
+              const gp_Pnt pu = surf.Value(u0 + frac * (u1 - u0), vm);
+              const gp_Pnt pv = surf.Value(um, v0 + frac * (v1 - v0));
+              u_len += prev_u.Distance(pu);
+              v_len += prev_v.Distance(pv);
+              prev_u = pu;
+              prev_v = pv;
+            }
+            const double min_span = std::min(u_len, v_len);
+            if (std::isfinite(min_span) && min_span > 1e-3) {
+              min_curved_radius = std::min(min_curved_radius, min_span / kTwoPi);
+            }
+          }
+        }
+      } catch (const Standard_Failure&) {
+        continue;
       }
     }
   } catch (const Standard_Failure&) {
@@ -589,11 +708,27 @@ void ensurePrototypeMeshed(const TopoDS_Shape& shape,
     } catch (const Standard_Failure&) {
       // Fallback to default diag
     }
-    eff_lin = large_assembly ? std::clamp(diag * 0.006, 0.35, 30.0)
-                             : std::clamp(diag * 0.004, 0.25, 25.0);
+    const double diag_lin = large_assembly ? std::clamp(diag * 0.006, 0.35, 30.0)
+                                           : std::clamp(diag * 0.004, 0.25, 25.0);
+    if (has_curved) {
+      if (std::isfinite(min_curved_radius) && min_curved_radius > 1e-3) {
+        const double r_lin = std::clamp(min_curved_radius * 0.05, 0.15, 2.5);
+        eff_lin = std::min(diag_lin, r_lin);
+      } else {
+        eff_lin = std::min(diag_lin, large_assembly ? 2.0 : 1.0);
+      }
+    } else {
+      eff_lin = diag_lin;
+    }
   }
-  const double eff_ang =
-      std::max(0.1, ang_def > 0.0 ? ang_def : (large_assembly ? 0.48 : 0.35));
+
+  double default_ang = large_assembly ? 0.48 : 0.35;
+  if (has_organic) {
+    default_ang = large_assembly ? 0.25 : 0.20;
+  } else if (has_curved) {
+    default_ang = large_assembly ? 0.30 : 0.24;
+  }
+  const double eff_ang = std::max(0.1, ang_def > 0.0 ? ang_def : default_ang);
 
   try {
     BRepMesh_IncrementalMesh mesher(shape, std::max(0.05, eff_lin),
@@ -1262,6 +1397,10 @@ bool runSectionProjection(const CachedScene& scene,
                         for (uint32_t e = proto.edge_start;
                              e < end_edge && e < scene.edges.size(); ++e) {
                           const auto& edge = scene.edges[e];
+                          if (options.live_scene != nullptr &&
+                              (edge.flags & format::kEdgeFlagSeam) != 0) {
+                            continue;
+                          }
                           const Vec3 orig_w0 =
                               transformPoint(inst.matrix, edge.p0[0], edge.p0[1], edge.p0[2]);
                           const Vec3 orig_w1 =
@@ -1310,6 +1449,14 @@ bool runSectionProjection(const CachedScene& scene,
   segs_z.reserve(segs_z.size() + bg_total);
   for (const auto& chunk : per_inst_bg) {
     segs_z.insert(segs_z.end(), chunk.begin(), chunk.end());
+  }
+
+  if (options.live_scene != nullptr && !cancel_flag.load(std::memory_order_relaxed)) {
+    std::vector<SegmentWithZ> sil_segs_z;
+    extractCurvedSilhouettes(options, hidden_set, cancel_flag, sil_segs_z);
+    if (!sil_segs_z.empty()) {
+      segs_z.insert(segs_z.end(), sil_segs_z.begin(), sil_segs_z.end());
+    }
   }
 
   // 3) Build shaded section triangles in raw section space and run Z-buffer hidden-line classification
@@ -2112,6 +2259,443 @@ void buildShadedTriangles(const ProjectionOptions& options,
   out_tris = std::move(tris);
 }
 
+void extractCurvedSilhouettes(
+    const ProjectionOptions& options,
+    const std::unordered_set<uint32_t>& hidden_set,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<SegmentWithZ>& out_segs_z,
+    const std::unordered_set<size_t>* only_instance_indices) {
+  out_segs_z.clear();
+  if (options.live_scene == nullptr) return;
+  if (cancel_flag.load(std::memory_order_relaxed)) return;
+
+  const auto& scene = *options.live_scene;
+  if (scene.instances.empty() || scene.protos.empty()) return;
+
+  const bool large_assembly = scene.instances.size() > 300;
+  const auto& sec = options.section;
+  const bool use_section = (sec.kind != SectionKind::None && sec.cutting_polyline.size() >= 2);
+  const bool sec_has_depth = sec.depth_mm > 1e-6;
+  const bool is_half = (sec.kind == SectionKind::Half);
+  const double sec_x_sign = sec.flip ? -1.0 : 1.0;
+
+  std::vector<SectionPlaneSeg> sec_planes;
+  SectionBasis sec_basis;
+  double half_split_u = 0.0;
+  if (use_section) {
+    const Mat3Basis parent = orthonormalizeMatrixRows(sec.parent_view_matrix);
+    sec_planes = buildSectionPlanes(parent, sec);
+    sec_basis = computeSectionFrame(parent, sec_planes, sec);
+    double u_cursor = 0.0;
+    for (const auto& pl : sec_planes) u_cursor += pl.length;
+    half_split_u = 0.5 * u_cursor;
+  }
+  const bool is_multi_seg = sec_planes.size() > 1;
+
+  // Gather active visible instances and their unique prototypes
+  std::vector<size_t> active_indices;
+  active_indices.reserve(only_instance_indices ? only_instance_indices->size()
+                                               : scene.instances.size());
+  std::unordered_set<uint32_t> needed_protos;
+  for (size_t idx = 0; idx < scene.instances.size(); ++idx) {
+    if (only_instance_indices != nullptr && only_instance_indices->count(idx) == 0) continue;
+    const auto& inst = scene.instances[idx];
+    if (hidden_set.count(inst.node_id) > 0 || inst.proto_id >= scene.protos.size()) continue;
+    const auto& proto = scene.protos[inst.proto_id];
+    if (proto.shape.IsNull()) continue;
+
+    if (!use_section && options.z_cut.enabled && proto.local_bbox.valid) {
+      Vec3 corners[8];
+      evalInstanceWorldCorners(proto.local_bbox, inst.matrix.data(), corners);
+      double zmin = corners[0][2];
+      double zmax = corners[0][2];
+      for (int c = 1; c < 8; ++c) {
+        zmin = std::min(zmin, corners[c][2]);
+        zmax = std::max(zmax, corners[c][2]);
+      }
+      if (zmax < options.z_cut.z_min_mm || zmin > options.z_cut.z_max_mm) continue;
+    }
+
+    if (use_section && !sec_planes.empty() &&
+        !instanceInSectionHalfSpace(proto.local_bbox, inst.matrix.data(), sec_planes,
+                                    sec_has_depth, sec.depth_mm, is_half)) {
+      continue;
+    }
+
+    active_indices.push_back(idx);
+    needed_protos.insert(inst.proto_id);
+  }
+  if (active_indices.empty() || needed_protos.empty()) return;
+
+  std::vector<uint32_t> proto_list(needed_protos.begin(), needed_protos.end());
+  for (uint32_t pid : proto_list) {
+    if (cancel_flag.load(std::memory_order_relaxed)) return;
+    ensurePrototypeMeshed(scene.protos[pid].shape, 0.0, 0.0, large_assembly);
+  }
+
+  struct CurvedProtoMesh {
+    std::vector<Vec3> positions;
+    std::vector<Vec3> normals;
+    std::vector<std::array<uint32_t, 3>> tris;
+  };
+
+  struct WeldKey {
+    int64_t x = 0;
+    int64_t y = 0;
+    int64_t z = 0;
+    bool operator==(const WeldKey& o) const {
+      return x == o.x && y == o.y && z == o.z;
+    }
+  };
+  struct WeldKeyHash {
+    size_t operator()(const WeldKey& k) const {
+      size_t h = std::hash<int64_t>{}(k.x);
+      h ^= std::hash<int64_t>{}(k.y) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h ^= std::hash<int64_t>{}(k.z) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+
+  // Build smooth angle-weighted curved-surface meshes per unique prototype in parallel
+  std::vector<CurvedProtoMesh> proto_meshes(proto_list.size());
+  tbb::parallel_for(
+      tbb::blocked_range<size_t>(0, proto_list.size()),
+      [&](const tbb::blocked_range<size_t>& range) {
+        for (size_t pi = range.begin(); pi != range.end(); ++pi) {
+          if (cancel_flag.load(std::memory_order_relaxed)) return;
+          const auto& proto = scene.protos[proto_list[pi]];
+          auto& mesh = proto_meshes[pi];
+          std::unordered_map<WeldKey, std::vector<uint32_t>, WeldKeyHash> weld_map;
+
+          auto weldVertex = [&](const Vec3& p, const Vec3& tri_n, double angle) -> uint32_t {
+            const WeldKey key{
+                static_cast<int64_t>(std::llround(p[0] * 100.0)),
+                static_cast<int64_t>(std::llround(p[1] * 100.0)),
+                static_cast<int64_t>(std::llround(p[2] * 100.0)),
+            };
+            auto& bucket = weld_map[key];
+            for (uint32_t vid : bucket) {
+              const Vec3 unit_acc = normalize3(mesh.normals[vid], tri_n);
+              if (dot3(tri_n, unit_acc) > 0.5) {
+                mesh.normals[vid] = add3(mesh.normals[vid], scale3(tri_n, angle));
+                return vid;
+              }
+            }
+            const uint32_t vid = static_cast<uint32_t>(mesh.positions.size());
+            mesh.positions.push_back(p);
+            mesh.normals.push_back(scale3(tri_n, angle));
+            bucket.push_back(vid);
+            return vid;
+          };
+
+          try {
+            for (TopExp_Explorer exp(proto.shape, TopAbs_FACE); exp.More(); exp.Next()) {
+              const TopoDS_Face face = TopoDS::Face(exp.Current());
+              try {
+                BRepAdaptor_Surface surf(face, Standard_False);
+                if (surf.GetType() == GeomAbs_Plane) continue;
+
+                TopLoc_Location face_loc;
+                const auto tri = BRep_Tool::Triangulation(face, face_loc);
+                if (tri.IsNull() || tri->NbTriangles() == 0 || tri->NbNodes() == 0) continue;
+
+                const gp_Trsf face_trsf = face_loc.Transformation();
+                const bool reversed = (face.Orientation() == TopAbs_REVERSED);
+                const Standard_Integer n_tri = tri->NbTriangles();
+                const Standard_Integer n_nodes = tri->NbNodes();
+
+                for (Standard_Integer t = 1; t <= n_tri; ++t) {
+                  Standard_Integer n1 = 0, n2 = 0, n3 = 0;
+                  tri->Triangle(t).Get(n1, n2, n3);
+                  if (reversed) std::swap(n2, n3);
+                  if (n1 < 1 || n1 > n_nodes || n2 < 1 || n2 > n_nodes || n3 < 1 || n3 > n_nodes) {
+                    continue;
+                  }
+                  const gp_Pnt gp0 = tri->Node(n1).Transformed(face_trsf);
+                  const gp_Pnt gp1 = tri->Node(n2).Transformed(face_trsf);
+                  const gp_Pnt gp2 = tri->Node(n3).Transformed(face_trsf);
+                  const Vec3 p0{gp0.X(), gp0.Y(), gp0.Z()};
+                  const Vec3 p1{gp1.X(), gp1.Y(), gp1.Z()};
+                  const Vec3 p2{gp2.X(), gp2.Y(), gp2.Z()};
+
+                  const Vec3 e01 = sub3(p1, p0);
+                  const Vec3 e02 = sub3(p2, p0);
+                  const Vec3 raw_n = cross3(e01, e02);
+                  const double nlen = norm3(raw_n);
+                  if (nlen < 1e-9) continue;
+                  const Vec3 tri_n = scale3(raw_n, 1.0 / nlen);
+
+                  const Vec3 u01 = normalize3(e01, {1.0, 0.0, 0.0});
+                  const Vec3 u02 = normalize3(e02, {0.0, 1.0, 0.0});
+                  const Vec3 u12 = normalize3(sub3(p2, p1), {0.0, 1.0, 0.0});
+                  const double a0 = std::acos(std::clamp(dot3(u01, u02), -1.0, 1.0));
+                  const double a1 = std::acos(std::clamp(dot3(scale3(u01, -1.0), u12), -1.0, 1.0));
+                  const double a2 = std::max(0.0, 3.14159265358979323846 - a0 - a1);
+
+                  const uint32_t v0 = weldVertex(p0, tri_n, std::max(a0, 1e-6));
+                  const uint32_t v1 = weldVertex(p1, tri_n, std::max(a1, 1e-6));
+                  const uint32_t v2 = weldVertex(p2, tri_n, std::max(a2, 1e-6));
+                  mesh.tris.push_back({v0, v1, v2});
+                }
+              } catch (const Standard_Failure&) {
+                continue;
+              }
+            }
+          } catch (const Standard_Failure&) {
+            mesh.positions.clear();
+            mesh.normals.clear();
+            mesh.tris.clear();
+          }
+
+          for (auto& n : mesh.normals) {
+            const double len = norm3(n);
+            if (len > 1e-12) {
+              n = scale3(n, 1.0 / len);
+            } else {
+              n = {0.0, 0.0, 0.0};
+            }
+          }
+        }
+      });
+
+  if (cancel_flag.load(std::memory_order_relaxed)) return;
+
+  std::unordered_map<uint32_t, size_t> proto_to_mesh_idx;
+  proto_to_mesh_idx.reserve(proto_list.size());
+  for (size_t i = 0; i < proto_list.size(); ++i) {
+    if (!proto_meshes[i].tris.empty()) {
+      proto_to_mesh_idx[proto_list[i]] = i;
+    }
+  }
+  if (proto_to_mesh_idx.empty()) return;
+
+  // Exact 3x3 inverse * d_world handles rotation, non-uniform scale, and reflection (det < 0)
+  auto transformDirInverse = [](const double m[16], const Vec3& d_world) -> Vec3 {
+    const double a00 = m[0], a01 = m[1], a02 = m[2];
+    const double a10 = m[4], a11 = m[5], a12 = m[6];
+    const double a20 = m[8], a21 = m[9], a22 = m[10];
+    const double c00 = a11 * a22 - a12 * a21;
+    const double c01 = a12 * a20 - a10 * a22;
+    const double c02 = a10 * a21 - a11 * a20;
+    const double c10 = a02 * a21 - a01 * a22;
+    const double c11 = a00 * a22 - a02 * a20;
+    const double c12 = a01 * a20 - a00 * a21;
+    const double c20 = a01 * a12 - a02 * a11;
+    const double c21 = a02 * a10 - a00 * a12;
+    const double c22 = a00 * a11 - a01 * a10;
+    const double det = a00 * c00 + a01 * c01 + a02 * c02;
+    if (std::abs(det) < 1e-12) {
+      return normalize3({
+          a00 * d_world[0] + a10 * d_world[1] + a20 * d_world[2],
+          a01 * d_world[0] + a11 * d_world[1] + a21 * d_world[2],
+          a02 * d_world[0] + a12 * d_world[1] + a22 * d_world[2],
+      }, {0.0, 0.0, 1.0});
+    }
+    const double inv_det = 1.0 / det;
+    return normalize3({
+        (c00 * d_world[0] + c10 * d_world[1] + c20 * d_world[2]) * inv_det,
+        (c01 * d_world[0] + c11 * d_world[1] + c21 * d_world[2]) * inv_det,
+        (c02 * d_world[0] + c12 * d_world[1] + c22 * d_world[2]) * inv_det,
+    }, {0.0, 0.0, 1.0});
+  };
+
+  auto clipAlongU = [](Vec3& a, Vec3& b, const SectionPlaneSeg& pl,
+                       double u_lo, double u_hi) -> bool {
+    const double u0 = dot3(sub3(a, pl.origin), pl.tangent_u);
+    const double u1 = dot3(sub3(b, pl.origin), pl.tangent_u);
+    const double du = u1 - u0;
+    if (std::abs(du) < 1e-12) {
+      return u0 >= u_lo - 1e-6 && u0 <= u_hi + 1e-6;
+    }
+    double ta = (u_lo - u0) / du;
+    double tb = (u_hi - u0) / du;
+    if (ta > tb) std::swap(ta, tb);
+    const double t0 = std::max(0.0, ta);
+    const double t1 = std::min(1.0, tb);
+    if (t1 <= t0 + 1e-9) return false;
+    const Vec3 oa = a;
+    const Vec3 d = sub3(b, oa);
+    a = add3(oa, scale3(d, t0));
+    b = add3(oa, scale3(d, t1));
+    return true;
+  };
+
+  auto clipWorldZ = [](Vec3& a, Vec3& b, double z_min, double z_max, bool& out_clipped) -> bool {
+    out_clipped = false;
+    double t0 = 0.0;
+    double t1 = 1.0;
+    const double dz = b[2] - a[2];
+    if (std::abs(dz) < 1e-12) {
+      return a[2] >= z_min && a[2] <= z_max;
+    }
+    auto upd = [&](double p, double q) -> bool {
+      const double r = q / p;
+      if (p < 0.0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+      return true;
+    };
+    if (!upd(-dz, a[2] - z_min) || !upd(dz, z_max - a[2])) return false;
+    if (t0 > 0.0 || t1 < 1.0) {
+      out_clipped = true;
+      const Vec3 oa = a;
+      const Vec3 d = sub3(b, oa);
+      a = add3(oa, scale3(d, t0));
+      b = add3(oa, scale3(d, t1));
+    }
+    return true;
+  };
+
+  const double* vm = options.view_matrix.data();
+  const Vec3 normal_view_w = normalize3({vm[8], vm[9], vm[10]}, {0.0, 0.0, 1.0});
+
+  std::vector<std::vector<SegmentWithZ>> per_active(active_indices.size());
+  tbb::parallel_for(
+      tbb::blocked_range<size_t>(0, active_indices.size()),
+      [&](const tbb::blocked_range<size_t>& range) {
+        for (size_t ai = range.begin(); ai != range.end(); ++ai) {
+          if (cancel_flag.load(std::memory_order_relaxed)) return;
+          const auto& inst = scene.instances[active_indices[ai]];
+          auto mit = proto_to_mesh_idx.find(inst.proto_id);
+          if (mit == proto_to_mesh_idx.end()) continue;
+          const auto& mesh = proto_meshes[mit->second];
+          auto& out_vec = per_active[ai];
+
+          auto runPass = [&](const Vec3& view_w, const SectionPlaneSeg* sec_pl) {
+            const Vec3 d_local = transformDirInverse(inst.matrix.data(), view_w);
+            std::vector<double> f(mesh.normals.size(), 0.0);
+            for (size_t v = 0; v < mesh.normals.size(); ++v) {
+              f[v] = dot3(mesh.normals[v], d_local);
+            }
+
+            for (const auto& tri : mesh.tris) {
+              double fa = f[tri[0]];
+              double fb = f[tri[1]];
+              double fc = f[tri[2]];
+              if (std::max({std::abs(fa), std::abs(fb), std::abs(fc)}) < 1e-3) continue;
+              if (fa == 0.0) fa = 1e-9;
+              if (fb == 0.0) fb = 1e-9;
+              if (fc == 0.0) fc = 1e-9;
+              if ((fa > 0.0 && fb > 0.0 && fc > 0.0) || (fa < 0.0 && fb < 0.0 && fc < 0.0)) {
+                continue;
+              }
+
+              Vec3 hits[2]{};
+              int nh = 0;
+              auto checkEdge = [&](uint32_t i0, double f0, uint32_t i1, double f1) {
+                if (nh >= 2) return;
+                if ((f0 > 0.0 && f1 < 0.0) || (f0 < 0.0 && f1 > 0.0)) {
+                  const double t = f0 / (f0 - f1);
+                  const Vec3& p0 = mesh.positions[i0];
+                  const Vec3& p1 = mesh.positions[i1];
+                  hits[nh++] = add3(p0, scale3(sub3(p1, p0), t));
+                }
+              };
+              checkEdge(tri[0], fa, tri[1], fb);
+              checkEdge(tri[1], fb, tri[2], fc);
+              checkEdge(tri[2], fc, tri[0], fa);
+              if (nh < 2) continue;
+
+              const Vec3 w0 = transformPoint(inst.matrix.data(), hits[0][0], hits[0][1], hits[0][2]);
+              const Vec3 w1 = transformPoint(inst.matrix.data(), hits[1][0], hits[1][1], hits[1][2]);
+
+              if (sec_pl != nullptr) {
+                auto emitSec = [&](const Vec3& a3, const Vec3& b3) {
+                  const Vec3 pr0 = projectPointToSectionView(a3, *sec_pl, sec_basis, sec_x_sign);
+                  const Vec3 pr1 = projectPointToSectionView(b3, *sec_pl, sec_basis, sec_x_sign);
+                  const double dx = pr1[0] - pr0[0];
+                  const double dy = pr1[1] - pr0[1];
+                  if ((dx * dx + dy * dy) < 1e-4) return;
+                  format::Segment2DRecord seg{};
+                  seg.x0 = pr0[0];
+                  seg.y0 = pr0[1];
+                  seg.x1 = pr1[0];
+                  seg.y1 = pr1[1];
+                  seg.rgba = inst.rgba;
+                  seg.layer_id = inst.layer_id;
+                  seg.entity_id = inst.node_id;
+                  seg.style_flags = format::kStyleFlagSilhouette | (3u << format::kStyleLineweightShift);
+                  out_vec.push_back({seg, pr0[2], pr1[2], 0.0, 0.0});
+                };
+
+                if (is_half) {
+                  Vec3 uw0 = w0, uw1 = w1;
+                  if (clipAlongU(uw0, uw1, *sec_pl, is_multi_seg ? 0.0 : -1e12,
+                                 half_split_u - sec_pl->u_offset)) {
+                    emitSec(uw0, uw1);
+                  }
+                  Vec3 cw0 = w0, cw1 = w1;
+                  if (clipSegmentAgainstHalfSpace(cw0, cw1, sec_pl->origin, sec_pl->normal, 0.0,
+                                                  sec_has_depth, sec.depth_mm) &&
+                      clipAlongU(cw0, cw1, *sec_pl, half_split_u - sec_pl->u_offset,
+                                 is_multi_seg ? sec_pl->length : 1e12)) {
+                    emitSec(cw0, cw1);
+                  }
+                } else {
+                  Vec3 cw0 = w0, cw1 = w1;
+                  if (!clipSegmentAgainstHalfSpace(cw0, cw1, sec_pl->origin, sec_pl->normal, 0.0,
+                                                   sec_has_depth, sec.depth_mm)) {
+                    continue;
+                  }
+                  if (is_multi_seg && !clipAlongU(cw0, cw1, *sec_pl, 0.0, sec_pl->length)) {
+                    continue;
+                  }
+                  emitSec(cw0, cw1);
+                }
+              } else {
+                Vec3 cw0 = w0, cw1 = w1;
+                bool cut_clipped = false;
+                if (options.z_cut.enabled) {
+                  if (!clipWorldZ(cw0, cw1, options.z_cut.z_min_mm, options.z_cut.z_max_mm,
+                                  cut_clipped)) {
+                    continue;
+                  }
+                }
+                const Vec3 v0 = transformPoint(vm, cw0[0], cw0[1], cw0[2]);
+                const Vec3 v1 = transformPoint(vm, cw1[0], cw1[1], cw1[2]);
+                const double dx = v1[0] - v0[0];
+                const double dy = v1[1] - v0[1];
+                if ((dx * dx + dy * dy) < 1e-4) continue;
+                format::Segment2DRecord seg{};
+                seg.x0 = v0[0];
+                seg.y0 = v0[1];
+                seg.x1 = v1[0];
+                seg.y1 = v1[1];
+                seg.rgba = inst.rgba;
+                seg.layer_id = inst.layer_id;
+                seg.entity_id = inst.node_id;
+                seg.style_flags = format::kStyleFlagSilhouette |
+                                  (3u << format::kStyleLineweightShift) |
+                                  (cut_clipped ? format::kStyleFlagSectionCut : 0u);
+                out_vec.push_back({seg, v0[2], v1[2], 0.0, 0.0});
+              }
+            }
+          };
+
+          if (use_section && !sec_planes.empty()) {
+            for (const auto& pl : sec_planes) {
+              runPass(scale3(pl.normal, -1.0), &pl);
+            }
+          } else {
+            runPass(normal_view_w, nullptr);
+          }
+        }
+      });
+
+  if (cancel_flag.load(std::memory_order_relaxed)) return;
+
+  size_t total = 0;
+  for (const auto& chunk : per_active) total += chunk.size();
+  out_segs_z.reserve(total);
+  for (auto& chunk : per_active) {
+    out_segs_z.insert(out_segs_z.end(), chunk.begin(), chunk.end());
+  }
+}
+
 void classifyHiddenSegmentsWithZBuffer(
     std::vector<SegmentWithZ>& segs_with_z,
     const std::vector<RawShadeTri>& tris,
@@ -2210,17 +2794,36 @@ void classifyHiddenSegmentsWithZBuffer(
     }
   }
 
-  const double base_bias = std::clamp(z_span * 0.0012, 0.25, 4.0);
+  const double px_mm = 1.0 / std::max(scale, 1e-9);
+  const double base_bias = std::clamp(std::max(z_span * 0.0012, px_mm * 0.6), 0.25, 6.0);
+  const double same_bias_edge = std::clamp(std::max(base_bias * 2.5, px_mm * 2.0), 0.6, 16.0);
+  const double same_bias_sil = std::clamp(std::max(base_bias * 4.5, px_mm * 5.0), 2.0, 40.0);
   out_segments.reserve(segs_with_z.size() + segs_with_z.size() / 4);
 
-  auto isSampleHidden = [&](double wx, double wy, double wz, uint32_t entity_id) -> bool {
+  auto isSampleHidden = [&](double wx, double wy, double wz,
+                            uint32_t entity_id, bool is_silhouette) -> bool {
     const int cx = std::clamp(static_cast<int>(std::floor((wx - min_x) * scale)), 0, W - 1);
     const int cy = std::clamp(static_cast<int>(std::floor((wy - min_y) * scale)), 0, H - 1);
     // 1) Center pixel empty -> sample is unoccluded (prevents hiding silhouette edges against background)
     const size_t cidx = static_cast<size_t>(cy) * static_cast<size_t>(W) + static_cast<size_t>(cx);
     if (zbuf[cidx] == neg_inf) return false;
 
-    // 2) 3x3 same-entity check prevents self-occlusion acne on front edges of the same body
+    static constexpr int kCrossDx[5] = {0, -1, 1, 0, 0};
+    static constexpr int kCrossDy[5] = {0, 0, 0, -1, 1};
+
+    // 2) Open-air boundary guard for thin cables & silhouettes belonging to the front-most entity
+    if (ebuf[cidx] == entity_id) {
+      for (int k = 1; k < 5; ++k) {
+        const int px = cx + kCrossDx[k];
+        const int py = cy + kCrossDy[k];
+        if (px < 0 || px >= W || py < 0 || py >= H) return false;
+        const size_t idx = static_cast<size_t>(py) * static_cast<size_t>(W) + static_cast<size_t>(px);
+        if (zbuf[idx] == neg_inf) return false;
+      }
+    }
+
+    // 3) 3x3 same-entity check prevents self-occlusion acne on front edges and grazing curved silhouettes
+    const double same_bias = is_silhouette ? same_bias_sil : same_bias_edge;
     for (int dy = -1; dy <= 1; ++dy) {
       const int py = cy + dy;
       if (py < 0 || py >= H) continue;
@@ -2229,15 +2832,13 @@ void classifyHiddenSegmentsWithZBuffer(
         const int px = cx + dx;
         if (px < 0 || px >= W) continue;
         const size_t idx = row_off + static_cast<size_t>(px);
-        if (ebuf[idx] == entity_id && wz + base_bias * 2.2 >= static_cast<double>(zbuf[idx])) {
+        if (ebuf[idx] == entity_id && wz + same_bias >= static_cast<double>(zbuf[idx])) {
           return false;
         }
       }
     }
 
-    // 3) 4-connected cross check against any front surface (ignores diagonal 1-px louver slits)
-    static constexpr int kCrossDx[5] = {0, -1, 1, 0, 0};
-    static constexpr int kCrossDy[5] = {0, 0, 0, -1, 1};
+    // 4) 4-connected cross check against any front surface (ignores diagonal 1-px louver slits)
     for (int k = 0; k < 5; ++k) {
       const int px = cx + kCrossDx[k];
       const int py = cy + kCrossDy[k];
@@ -2255,6 +2856,7 @@ void classifyHiddenSegmentsWithZBuffer(
       out_segments.push_back(s);
       continue;
     }
+    const bool is_sil = (s.style_flags & format::kStyleFlagSilhouette) != 0;
     const double len_px = std::hypot((s.x1 - s.x0) * scale, (s.y1 - s.y0) * scale);
     const int samples = std::clamp(static_cast<int>(std::ceil(len_px / 4.0)), 3, 32);
 
@@ -2262,7 +2864,8 @@ void classifyHiddenSegmentsWithZBuffer(
         s.x0 + 0.5 / static_cast<double>(samples) * (s.x1 - s.x0),
         s.y0 + 0.5 / static_cast<double>(samples) * (s.y1 - s.y0),
         swz.z0 + 0.5 / static_cast<double>(samples) * (swz.z1 - swz.z0),
-        s.entity_id);
+        s.entity_id,
+        is_sil);
     int run_start = 0;
 
     for (int i = 1; i < samples; ++i) {
@@ -2271,7 +2874,8 @@ void classifyHiddenSegmentsWithZBuffer(
           s.x0 + tm * (s.x1 - s.x0),
           s.y0 + tm * (s.y1 - s.y0),
           swz.z0 + tm * (swz.z1 - swz.z0),
-          s.entity_id);
+          s.entity_id,
+          is_sil);
       if (h != run_hidden) {
         const double t0 = static_cast<double>(run_start) / static_cast<double>(samples);
         const double t1 = static_cast<double>(i) / static_cast<double>(samples);

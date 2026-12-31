@@ -4,13 +4,20 @@
 #include "cad_engine/vector_exporter.hpp"
 #include "edrawcache_format.hpp"
 
+#include <Bnd_Box.hxx>
+#include <BRepBndLib.hxx>
+#include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepPrimAPI_MakeBox.hxx>
 #include <BRepPrimAPI_MakeCylinder.hxx>
+#include <GeomAPI_PointsToBSpline.hxx>
+#include <GeomFill_Pipe.hxx>
+#include <Geom_BSplineCurve.hxx>
 #include <Interface_Static.hxx>
 #include <Quantity_Color.hxx>
 #include <Quantity_TypeOfColor.hxx>
 #include <STEPCAFControl_Writer.hxx>
 #include <TCollection_ExtendedString.hxx>
+#include <TColgp_Array1OfPnt.hxx>
 #include <TDataStd_Name.hxx>
 #include <TDF_Label.hxx>
 #include <TDocStd_Document.hxx>
@@ -1158,6 +1165,255 @@ int main() {
       CHECK(!loops_json.empty());
       CHECK(loops_json[0].contains("points"));
     }
+  }
+
+  // 18) Organic/swept STEP shapes (Fusion-style BSpline pipe, thin hanging cable, mast, mirrored pipe)
+  {
+    auto countShadeEntityTris = [](const std::filesystem::path& ed2d_file, uint32_t target_id) -> size_t {
+      const std::filesystem::path sp = ed2d_file.string() + ".shade";
+      std::ifstream ifs(sp, std::ios::binary | std::ios::ate);
+      CHECK(ifs.is_open());
+      const auto fsize = static_cast<size_t>(ifs.tellg());
+      CHECK(fsize >= 32);
+      ifs.seekg(0, std::ios::beg);
+      std::vector<uint8_t> buf(fsize);
+      ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsize));
+      uint32_t tri_count = 0;
+      std::memcpy(&tri_count, buf.data() + 12, 4);
+      CHECK(fsize == 32 + static_cast<size_t>(tri_count) * 48);
+      size_t count = 0;
+      for (uint32_t i = 0; i < tri_count; ++i) {
+        uint32_t eid = 0;
+        std::memcpy(&eid, buf.data() + 32 + static_cast<size_t>(i) * 48 + 40, 4);
+        if (eid == target_id) ++count;
+      }
+      return count;
+    };
+
+    TColgp_Array1OfPnt pts(1, 6);
+    pts.SetValue(1, gp_Pnt(0.0, 0.0, 1000.0));
+    pts.SetValue(2, gp_Pnt(800.0, 0.0, 400.0));
+    pts.SetValue(3, gp_Pnt(1600.0, 0.0, 1600.0));
+    pts.SetValue(4, gp_Pnt(2400.0, 0.0, 300.0));
+    pts.SetValue(5, gp_Pnt(3200.0, 0.0, 1400.0));
+    pts.SetValue(6, gp_Pnt(4000.0, 0.0, 1000.0));
+    Handle(Geom_BSplineCurve) path = GeomAPI_PointsToBSpline(pts).Curve();
+    GeomFill_Pipe pipe(path, 35.0);
+    pipe.Perform(1e-2, Standard_False, GeomAbs_C1, 8, 24);
+    TopoDS_Shape hose_shape = BRepBuilderAPI_MakeFace(pipe.Surface(), 1e-4).Shape();
+    TopoDS_Shape cable_shape = BRepPrimAPI_MakeCylinder(3.0, 2000.0).Shape();
+    TopoDS_Shape mast_shape = BRepPrimAPI_MakeCylinder(40.0, 1000.0).Shape();
+    TopoDS_Shape box_shape = BRepPrimAPI_MakeBox(1000.0, 100.0, 1800.0).Shape();
+
+    auto makeProto = [](uint32_t pid, const std::string& key, const TopoDS_Shape& shape) {
+      drawtool::ShapeProtoData p;
+      p.proto_id = pid;
+      p.shape_key = key;
+      p.shape = shape;
+      Bnd_Box bb;
+      BRepBndLib::Add(shape, bb, Standard_False);
+      if (!bb.IsVoid()) {
+        Standard_Real xmin, ymin, zmin, xmax, ymax, zmax;
+        bb.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+        p.local_bbox.expand(xmin, ymin, zmin);
+        p.local_bbox.expand(xmax, ymax, zmax);
+      }
+      return p;
+    };
+
+    drawtool::XcafScene org_scene;
+    org_scene.protos.push_back(makeProto(0u, "bspline_hose", hose_shape));
+    org_scene.protos.push_back(makeProto(1u, "thin_cable", cable_shape));
+    org_scene.protos.push_back(makeProto(2u, "mast", mast_shape));
+    org_scene.protos.push_back(makeProto(3u, "occluder", box_shape));
+
+    auto addOrgInst = [&](uint32_t nid, uint32_t pid, const std::array<double, 16>& mat, uint32_t rgba) {
+      drawtool::XcafNodeData n;
+      n.node_id = nid;
+      n.rgba = rgba;
+      org_scene.nodes.push_back(n);
+      drawtool::SceneInstanceData inst;
+      inst.proto_id = pid;
+      inst.node_id = nid;
+      inst.rgba = rgba;
+      inst.matrix = mat;
+      org_scene.instances.push_back(inst);
+    };
+
+    constexpr uint32_t kHoseId = 2001u;
+    constexpr uint32_t kMirrorHoseId = 2002u;
+    constexpr uint32_t kCableId = 2003u;
+    constexpr uint32_t kMastId = 2004u;
+    constexpr uint32_t kOccluderId = 2005u;
+
+    addOrgInst(kHoseId, 0u, {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, 0xFFC0C0B8u);
+    addOrgInst(kMirrorHoseId, 0u, {-1, 0, 0, 4000, 0, 1, 0, 0, 0, 0, 1, 2000, 0, 0, 0, 1}, 0xFFA0C8E0u);
+    addOrgInst(kCableId, 1u, {1, 0, 0, 4600, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, 0xFF333333u);
+    addOrgInst(kMastId, 2u, {1, 0, 0, 5200, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, 0xFF556677u);
+    // Front view has view_z = -y, so y=[-300,-200] sits in front of the hose at y=0
+    addOrgInst(kOccluderId, 3u, {1, 0, 0, 1500, 0, 1, 0, -300, 0, 0, 1, 0, 0, 0, 0, 1}, 0xFF8899AAu);
+    org_scene.bbox.expand(-50.0, -350.0, 0.0);
+    org_scene.bbox.expand(5300.0, 100.0, 3700.0);
+
+    drawtool::CachedScene org_cached;
+    const auto org_cache_path = work_dir / "organic_pipes.edrawcache";
+    CHECK(drawtool::writeSceneCache(org_scene, org_cache_path, {}, &org_cached).ok);
+
+    // Verify UV seam edges were tagged and BSpline curve resolution exceeds old 32-seg cap
+    size_t seam_edge_count = 0;
+    for (uint32_t e = org_cached.protos[0].edge_start;
+         e < org_cached.protos[0].edge_start + org_cached.protos[0].edge_count; ++e) {
+      if ((org_cached.edges[e].flags & drawtool::format::kEdgeFlagSeam) != 0) {
+        ++seam_edge_count;
+      }
+    }
+    CHECK(seam_edge_count > 32);
+
+    // 18a) FastPreview (Front view)
+    drawtool::ProjectionOptions fp_org_opts;
+    fp_org_opts.view_id = 60;
+    fp_org_opts.tier = drawtool::ProjectionTier::FastPreview;
+    fp_org_opts.live_scene = &org_scene;
+    fp_org_opts.view_matrix = poly_front_opts.view_matrix;
+    const auto ed2d_fp_org = work_dir / "org_fp_front.ed2d";
+    auto proj_fp_org = drawtool::projectSceneToEd2d(org_cached, fp_org_opts, ed2d_fp_org, cancel);
+    CHECK(proj_fp_org.ok);
+    const auto fp_org_segs = readEd2dSegments(ed2d_fp_org);
+
+    size_t hose_vis_sil = 0;
+    size_t hose_hid_behind_box = 0;
+    double hose_min_x = 1e9, hose_max_x = -1e9;
+    size_t mirror_vis_sil = 0;
+    size_t cable_hid = 0;
+    double cable_min_y = 1e9, cable_max_y = -1e9;
+    double mast_min_x = 1e9, mast_max_x = -1e9;
+
+    for (const auto& s : fp_org_segs) {
+      const bool is_hid = (s.style_flags & drawtool::format::kStyleFlagHidden) != 0;
+      const bool is_sil = (s.style_flags & drawtool::format::kStyleFlagSilhouette) != 0;
+      if (s.entity_id == kHoseId) {
+        hose_min_x = std::min({hose_min_x, s.x0, s.x1});
+        hose_max_x = std::max({hose_max_x, s.x0, s.x1});
+        if (!is_hid && is_sil) ++hose_vis_sil;
+        const double mx = 0.5 * (s.x0 + s.x1);
+        if (is_hid && mx > 1650.0 && mx < 2350.0) ++hose_hid_behind_box;
+      } else if (s.entity_id == kMirrorHoseId) {
+        if (!is_hid && is_sil) ++mirror_vis_sil;
+      } else if (s.entity_id == kCableId) {
+        if (is_hid) ++cable_hid;
+        cable_min_y = std::min({cable_min_y, s.y0, s.y1});
+        cable_max_y = std::max({cable_max_y, s.y0, s.y1});
+      } else if (s.entity_id == kMastId && is_sil && !is_hid) {
+        mast_min_x = std::min({mast_min_x, s.x0, s.x1});
+        mast_max_x = std::max({mast_max_x, s.x0, s.x1});
+      }
+    }
+    CHECK(hose_vis_sil >= 40);
+    CHECK(hose_min_x < 100.0 && hose_max_x > 3900.0);
+    CHECK(hose_hid_behind_box > 0);
+    CHECK(mirror_vis_sil >= 40);
+    CHECK(cable_hid == 0);
+    CHECK((cable_max_y - cable_min_y) > 1800.0);
+    CHECK(mast_min_x < 5175.0 && mast_max_x > 5225.0);
+    CHECK(countShadeEntityTris(ed2d_fp_org, kHoseId) >= 200);
+
+    // 18b) FastPreview (Top view) - mast must produce zero spurious interior silhouette segments
+    drawtool::ProjectionOptions fp_top_opts = fp_org_opts;
+    fp_top_opts.view_id = 61;
+    fp_top_opts.view_matrix = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const auto ed2d_fp_top = work_dir / "org_fp_top.ed2d";
+    CHECK(drawtool::projectSceneToEd2d(org_cached, fp_top_opts, ed2d_fp_top, cancel).ok);
+    size_t mast_top_sil = 0;
+    for (const auto& s : readEd2dSegments(ed2d_fp_top)) {
+      if (s.entity_id == kMastId && (s.style_flags & drawtool::format::kStyleFlagSilhouette) != 0) {
+        ++mast_top_sil;
+      }
+    }
+    CHECK(mast_top_sil == 0);
+
+    // 18c) HlrPoly (Front view) including mirrored BSpline hose
+    drawtool::ProjectionOptions poly_org_opts = fp_org_opts;
+    poly_org_opts.view_id = 62;
+    poly_org_opts.tier = drawtool::ProjectionTier::HlrPoly;
+    const auto ed2d_poly_org = work_dir / "org_poly_front.ed2d";
+    auto proj_poly_org = drawtool::projectSceneToEd2d(org_cached, poly_org_opts, ed2d_poly_org, cancel);
+    CHECK(proj_poly_org.ok);
+    double ph_min_x = 1e9, ph_max_x = -1e9, pm_min_x = 1e9, pm_max_x = -1e9;
+    size_t ph_vis = 0, pm_vis = 0;
+    for (const auto& s : readEd2dSegments(ed2d_poly_org)) {
+      if ((s.style_flags & drawtool::format::kStyleFlagHidden) != 0) continue;
+      if (s.entity_id == kHoseId) {
+        ++ph_vis;
+        ph_min_x = std::min({ph_min_x, s.x0, s.x1});
+        ph_max_x = std::max({ph_max_x, s.x0, s.x1});
+      } else if (s.entity_id == kMirrorHoseId) {
+        ++pm_vis;
+        pm_min_x = std::min({pm_min_x, s.x0, s.x1});
+        pm_max_x = std::max({pm_max_x, s.x0, s.x1});
+      }
+    }
+    CHECK(ph_vis >= 20 && ph_min_x < 100.0 && ph_max_x > 3900.0);
+    CHECK(pm_vis >= 20 && pm_min_x < 100.0 && pm_max_x > 3900.0);
+
+    // 18d) HlrExact (Front view) including mirrored BSpline hose
+    drawtool::ProjectionOptions exact_org_opts = fp_org_opts;
+    exact_org_opts.view_id = 63;
+    exact_org_opts.tier = drawtool::ProjectionTier::HlrExact;
+    const auto ed2d_exact_org = work_dir / "org_exact_front.ed2d";
+    auto proj_exact_org = drawtool::projectSceneToEd2d(org_cached, exact_org_opts, ed2d_exact_org, cancel);
+    CHECK(proj_exact_org.ok);
+    double eh_min_x = 1e9, eh_max_x = -1e9, em_min_x = 1e9, em_max_x = -1e9;
+    size_t eh_vis = 0, em_vis = 0;
+    for (const auto& s : readEd2dSegments(ed2d_exact_org)) {
+      if ((s.style_flags & drawtool::format::kStyleFlagHidden) != 0) continue;
+      if (s.entity_id == kHoseId) {
+        ++eh_vis;
+        eh_min_x = std::min({eh_min_x, s.x0, s.x1});
+        eh_max_x = std::max({eh_max_x, s.x0, s.x1});
+      } else if (s.entity_id == kMirrorHoseId) {
+        ++em_vis;
+        em_min_x = std::min({em_min_x, s.x0, s.x1});
+        em_max_x = std::max({em_max_x, s.x0, s.x1});
+      }
+    }
+    CHECK(eh_vis >= 20 && eh_min_x < 100.0 && eh_max_x > 3900.0);
+    CHECK(em_vis >= 20 && em_min_x < 100.0 && em_max_x > 3900.0);
+
+    // 18e) Section view looking at the S-curved hose behind the cutting plane
+    drawtool::ProjectionOptions sec_org_opts;
+    sec_org_opts.view_id = 64;
+    sec_org_opts.tier = drawtool::ProjectionTier::FastPreview;
+    sec_org_opts.live_scene = &org_scene;
+    sec_org_opts.section.kind = drawtool::SectionKind::Full;
+    sec_org_opts.section.cutting_polyline = {{-500.0, -500.0}, {6000.0, -500.0}};
+    const auto ed2d_sec_org = work_dir / "org_section.ed2d";
+    CHECK(drawtool::projectSceneToEd2d(org_cached, sec_org_opts, ed2d_sec_org, cancel).ok);
+    size_t sec_hose_sil = 0;
+    for (const auto& s : readEd2dSegments(ed2d_sec_org)) {
+      if (s.entity_id == kHoseId &&
+          (s.style_flags & drawtool::format::kStyleFlagHidden) == 0 &&
+          (s.style_flags & drawtool::format::kStyleFlagSilhouette) != 0) {
+        ++sec_hose_sil;
+      }
+    }
+    CHECK(sec_hose_sil >= 40);
+
+    // 18f) Cache-only fallback (live_scene = nullptr) preserves smooth hose seam edges
+    drawtool::ProjectionOptions cache_only_opts = fp_org_opts;
+    cache_only_opts.view_id = 65;
+    cache_only_opts.live_scene = nullptr;
+    const auto ed2d_cache_only = work_dir / "org_cache_only.ed2d";
+    CHECK(drawtool::projectSceneToEd2d(org_cached, cache_only_opts, ed2d_cache_only, cancel).ok);
+    double co_min_x = 1e9, co_max_x = -1e9;
+    size_t co_count = 0;
+    for (const auto& s : readEd2dSegments(ed2d_cache_only)) {
+      if (s.entity_id == kHoseId) {
+        ++co_count;
+        co_min_x = std::min({co_min_x, s.x0, s.x1});
+        co_max_x = std::max({co_max_x, s.x0, s.x1});
+      }
+    }
+    CHECK(co_count >= 40 && co_min_x < 100.0 && co_max_x > 3900.0);
   }
 
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()
