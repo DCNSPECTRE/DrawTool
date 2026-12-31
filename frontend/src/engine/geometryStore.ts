@@ -7,7 +7,7 @@ import {
 } from "@shared/cache-format/edrawcache_format";
 import type { ShadedMesh2D } from "./shadeDecoder";
 import { getViewPresetMatrix } from "./viewPresets";
-import { buildSectionViewMatrix } from "./derivedViewGeometry";
+import { buildSectionViewMatrix, resolveEffectiveProjectionParams } from "./derivedViewGeometry";
 import type { BreakInterval, CutSectionLoop, DrawingView, Point2DMm, StandardViewOrientation } from "@/types/cad";
 
 export interface GeometryStoreSnapshot {
@@ -961,7 +961,12 @@ function projectDemo3DToSnapshot(
     segs.push([e.x0, e.y0, e.x1, e.y1, e.rgba, e.layerId, e.entityId, flags]);
   }
 
-  // Detail & break post-clips applied AFTER HLR classification (matching C++ FastPreviewProjector)
+  // Break compression runs BEFORE detail circle clip when both are active (detail center is picked in compressed coords)
+  if (options?.breakView && options.breakView.intervals.length > 0) {
+    segs = applyBreakToSegments2D(segs, options.breakView.axis, options.breakView.intervals, options.breakView.gapMm);
+    rawTris = applyBreakToTriangles2D(rawTris, options.breakView.axis, options.breakView.intervals, options.breakView.gapMm);
+  }
+
   if (options?.detail) {
     const { centerMm, radiusMm, boundaryStyle } = options.detail;
     const r = Math.max(1, radiusMm);
@@ -982,11 +987,6 @@ function projectDemo3DToSnapshot(
       clippedTris.push(...clipTriToHalfPlanes2D(t, clipPlanes));
     }
     rawTris = clippedTris;
-  }
-
-  if (options?.breakView && options.breakView.intervals.length > 0) {
-    segs = applyBreakToSegments2D(segs, options.breakView.axis, options.breakView.intervals, options.breakView.gapMm);
-    rawTris = applyBreakToTriangles2D(rawTris, options.breakView.axis, options.breakView.intervals, options.breakView.gapMm);
   }
 
   // Draw order: hidden first, visible on top, section cuts topmost
@@ -1192,30 +1192,37 @@ class GeometryStore {
 
   loadDemoProjectionForView(
     view: DrawingView,
-    parentView?: DrawingView
+    parentView?: DrawingView,
+    allViews?: readonly DrawingView[]
   ): GeometryStoreSnapshot {
-    const parentMat =
+    const viewList = allViews ?? (parentView ? [parentView, view] : [view]);
+    const eff = resolveEffectiveProjectionParams(view, viewList);
+    const fallbackParentMat =
       parentView?.viewMatrix && parentView.viewMatrix.length === 16
         ? parentView.viewMatrix
         : getViewPresetMatrix(parentView?.orientation ?? "top");
+    const sectionParentMat =
+      eff.sectionParentMatrix && eff.sectionParentMatrix.length === 16
+        ? eff.sectionParentMatrix
+        : fallbackParentMat;
     const isSection =
-      view.kind.startsWith("section") &&
-      Boolean(view.cuttingPlanePolyline && view.cuttingPlanePolyline.length >= 2);
+      Boolean(eff.sectionKind && eff.sectionKind.startsWith("section")) &&
+      Boolean(eff.cuttingPlanePolyline && eff.cuttingPlanePolyline.length >= 2);
     const viewMat =
       view.viewMatrix && view.viewMatrix.length === 16
         ? view.viewMatrix
-        : isSection && view.cuttingPlanePolyline
-        ? buildSectionViewMatrix(parentMat, view.cuttingPlanePolyline, Boolean(view.sectionFlip))
+        : isSection && eff.cuttingPlanePolyline
+        ? buildSectionViewMatrix(sectionParentMat, eff.cuttingPlanePolyline, Boolean(eff.sectionFlip))
         : getViewPresetMatrix(view.orientation ?? "top");
 
     const options: DemoProjectionOptions = {};
-    if (isSection && view.cuttingPlanePolyline) {
+    if (isSection && eff.sectionKind && eff.cuttingPlanePolyline) {
       options.section = {
-        kind: view.kind,
-        parentMatrix: parentMat,
-        cuttingPlanePolyline: view.cuttingPlanePolyline,
-        depthMm: view.sectionDepthMm,
-        flip: view.sectionFlip,
+        kind: eff.sectionKind,
+        parentMatrix: sectionParentMat,
+        cuttingPlanePolyline: eff.cuttingPlanePolyline,
+        depthMm: eff.sectionDepthMm,
+        flip: eff.sectionFlip,
       };
     }
     if (view.kind === "detail" && view.detailCenterMm && view.detailRadiusMm && view.detailRadiusMm > 0) {
@@ -1225,11 +1232,11 @@ class GeometryStore {
         boundaryStyle: view.detailBoundaryStyle,
       };
     }
-    if (view.breakAxis && view.breakIntervals && view.breakIntervals.length > 0) {
+    if (eff.breakAxis && eff.breakIntervals && eff.breakIntervals.length > 0) {
       options.breakView = {
-        axis: view.breakAxis,
-        intervals: view.breakIntervals,
-        gapMm: view.breakGapMm ?? 5,
+        axis: eff.breakAxis,
+        intervals: eff.breakIntervals,
+        gapMm: eff.breakGapMm ?? 5,
       };
     }
     const snap = projectDemo3DToSnapshot(view.id, viewMat, options);

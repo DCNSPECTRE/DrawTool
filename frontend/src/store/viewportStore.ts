@@ -138,6 +138,7 @@ function createInitialViewportState() {
     gridSpacingMm: 5,
     osnapModes: { ...DEFAULT_OSNAP_MODES },
     activeSnap: null as SnapCandidate | null,
+    activeSnapViewId: null as number | null,
     selectedEntityId: null as number | null,
     selection: null as TypedSelection | null,
     hoveredViewId: null as number | null,
@@ -177,6 +178,7 @@ export interface ViewportState {
   gridSpacingMm: number;
   osnapModes: OsnapModes;
   activeSnap: SnapCandidate | null;
+  activeSnapViewId: number | null;
   selectedEntityId: number | null;
   selection: TypedSelection | null;
   hoveredViewId: number | null;
@@ -192,7 +194,7 @@ export interface ViewportState {
 
   setCamera: (xMm: number, yMm: number, pxPerMm: number, sheetId?: string) => void;
   fitBounds: (bbox: [number, number, number, number], widthPx: number, heightPx: number) => void;
-  setCursorMm: (pt: Point2DMm, snap: SnapCandidate | null) => void;
+  setCursorMm: (pt: Point2DMm, snap: SnapCandidate | null, snapViewId?: number | null) => void;
   setActiveTool: (tool: ToolId) => void;
   setActiveToolHint: (hint: string | null) => void;
   setWorkspaceMode: (mode: WorkspaceMode, sheetId?: string) => void;
@@ -289,14 +291,15 @@ export const useViewportStore = create<ViewportState>((set) => ({
     });
   },
 
-  setCursorMm: (cursorMm, activeSnap) =>
+  setCursorMm: (cursorMm, activeSnap, activeSnapViewId) =>
     set({
       cursorMm: { x: cursorMm.x, y: cursorMm.y },
       activeSnap: activeSnap
         ? { ...activeSnap, pointMm: { x: activeSnap.pointMm.x, y: activeSnap.pointMm.y } }
         : null,
+      activeSnapViewId: activeSnap ? (activeSnapViewId ?? null) : null,
     }),
-  setActiveTool: (activeTool) => set({ activeTool }),
+  setActiveTool: (activeTool) => set({ activeTool, activeSnap: null, activeSnapViewId: null }),
   setActiveToolHint: (activeToolHint) => set({ activeToolHint }),
 
   switchWorkspaceMode: (mode, sheetId) => {
@@ -327,6 +330,8 @@ export const useViewportStore = create<ViewportState>((set) => ({
         return {
           workspaceMode: mode,
           activeSheetKey: targetSheet,
+          activeSnap: null,
+          activeSnapViewId: null,
           modelCamera: nextModelCamera,
           hasVisitedModel: nextHasVisitedModel,
           sheetCameras: nextSheetCameras,
@@ -344,6 +349,8 @@ export const useViewportStore = create<ViewportState>((set) => ({
       return {
         workspaceMode: mode,
         activeSheetKey: targetSheet,
+        activeSnap: null,
+        activeSnapViewId: null,
         modelCamera: nextModelCamera,
         hasVisitedModel: nextHasVisitedModel,
         sheetCameras: nextSheetCameras,
@@ -382,6 +389,8 @@ export const useViewportStore = create<ViewportState>((set) => ({
         return {
           workspaceMode,
           activeSheetKey: targetSheet,
+          activeSnap: null,
+          activeSnapViewId: null,
           modelCamera: nextModelCamera,
           hasVisitedModel: nextHasVisitedModel,
           sheetCameras: nextSheetCameras,
@@ -398,6 +407,8 @@ export const useViewportStore = create<ViewportState>((set) => ({
       return {
         workspaceMode,
         activeSheetKey: targetSheet,
+        activeSnap: null,
+        activeSnapViewId: null,
         modelCamera: nextModelCamera,
         hasVisitedModel: nextHasVisitedModel,
         sheetCameras: nextSheetCameras,
@@ -446,7 +457,11 @@ export const useViewportStore = create<ViewportState>((set) => ({
   toggleLeftBrowser: () => set((s) => ({ leftBrowserOpen: !s.leftBrowserOpen })),
   toggleRightInspector: () => set((s) => ({ rightInspectorOpen: !s.rightInspectorOpen })),
   setActiveLayerId: (activeLayerId) => set({ activeLayerId }),
-  toggleSnap: () => set((s) => ({ snapEnabled: !s.snapEnabled })),
+  toggleSnap: () =>
+    set((s) => ({
+      snapEnabled: !s.snapEnabled,
+      ...(s.snapEnabled ? { activeSnap: null, activeSnapViewId: null } : {}),
+    })),
   toggleOrtho: () => set((s) => ({ orthoEnabled: !s.orthoEnabled })),
   toggleGridSnap: () => set((s) => ({ gridSnapEnabled: !s.gridSnapEnabled })),
   setGridSpacingMm: (mm) => set({ gridSpacingMm: Math.max(0.5, Number(mm) || 5) }),

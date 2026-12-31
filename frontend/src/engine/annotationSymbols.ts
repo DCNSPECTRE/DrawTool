@@ -268,9 +268,54 @@ export interface TableGridGeometry {
   rows: string[][];
 }
 
+export const DEFAULT_BOM_COL_WIDTHS: readonly number[] = [14, 34, 48, 30, 14, 18];
+export const DEFAULT_REVISION_COL_WIDTHS: readonly number[] = [14, 24, 26, 78];
+export const DEFAULT_HOLE_COL_WIDTHS: readonly number[] = [16, 22, 22, 24, 22, 30];
+
+export function buildBomTableGrid(table: import("@/types/cad").BomTable): TableGridGeometry {
+  const cols =
+    table.columns && table.columns.length > 0
+      ? table.columns
+      : [
+          { key: "itemNumber", header: "ITEM", widthMm: table.columnWidthsMm?.[0] ?? DEFAULT_BOM_COL_WIDTHS[0] },
+          { key: "partNumber", header: "PART NO.", widthMm: table.columnWidthsMm?.[1] ?? DEFAULT_BOM_COL_WIDTHS[1] },
+          { key: "description", header: "DESCRIPTION", widthMm: table.columnWidthsMm?.[2] ?? DEFAULT_BOM_COL_WIDTHS[2] },
+          { key: "material", header: "MATERIAL", widthMm: table.columnWidthsMm?.[3] ?? DEFAULT_BOM_COL_WIDTHS[3] },
+          { key: "quantity", header: "QTY", widthMm: table.columnWidthsMm?.[4] ?? DEFAULT_BOM_COL_WIDTHS[4] },
+          { key: "massKg", header: "MASS", widthMm: table.columnWidthsMm?.[5] ?? DEFAULT_BOM_COL_WIDTHS[5] },
+        ];
+  const colWidths = cols.map((c) => Math.max(8, c.widthMm || 20));
+  const rowHeight = Math.max(4, table.rowHeightMm ?? 6.5);
+  const width = colWidths.reduce((a, b) => a + b, 0);
+  const height = (table.rows.length + 1) * rowHeight;
+  return {
+    x0: table.originMm.x,
+    yBottom: table.originMm.y,
+    width,
+    height,
+    rowHeight,
+    colWidths,
+    headers: cols.map((c) => c.header),
+    rows: table.rows.map((row) =>
+      cols.map((col) => {
+        if (col.key === "itemNumber") return String(row.itemNumber);
+        if (col.key === "partNumber") return row.partNumber;
+        if (col.key === "description") return row.description;
+        if (col.key === "material") return row.material;
+        if (col.key === "quantity") return String(row.quantity);
+        if (col.key === "massKg") return row.massKg.toFixed(1);
+        return row.customProperties?.[col.key] ?? "";
+      })
+    ),
+  };
+}
+
 export function buildRevisionTableGrid(table: RevisionTable): TableGridGeometry {
-  const colWidths = [14, 24, 26, 78];
-  const rowHeight = 6.5;
+  const colWidths =
+    table.colWidthsMm && table.colWidthsMm.length === 4
+      ? table.colWidthsMm.map((w) => Math.max(8, w))
+      : [...DEFAULT_REVISION_COL_WIDTHS];
+  const rowHeight = Math.max(4, table.rowHeightMm ?? 6.5);
   const headers = ["REV", "DATE", "AUTHOR", "DESCRIPTION"];
   const rows = table.rows.map((r) => [r.rev, r.date, r.author, r.description]);
   const width = colWidths.reduce((a, b) => a + b, 0);
@@ -288,8 +333,11 @@ export function buildRevisionTableGrid(table: RevisionTable): TableGridGeometry 
 }
 
 export function buildHoleTableGrid(table: HoleTable): TableGridGeometry {
-  const colWidths = [16, 22, 22, 24, 22, 30];
-  const rowHeight = 6.5;
+  const colWidths =
+    table.colWidthsMm && table.colWidthsMm.length === 6
+      ? table.colWidthsMm.map((w) => Math.max(8, w))
+      : [...DEFAULT_HOLE_COL_WIDTHS];
+  const rowHeight = Math.max(4, table.rowHeightMm ?? 6.5);
   const headers = ["TAG", "X (mm)", "Y (mm)", "DIA (mm)", "DEPTH", "SPEC"];
   const rows = table.rows.map((r) => [
     r.tag,
@@ -476,9 +524,9 @@ export function buildGeneralTableGrid(
   const colCount = Math.max(1, table.headers.length);
   const colWidths =
     table.colWidthsMm && table.colWidthsMm.length === colCount
-      ? table.colWidthsMm
+      ? table.colWidthsMm.map((w) => Math.max(8, w))
       : Array.from({ length: colCount }, (_, i) => (i === colCount - 1 ? 58 : 34));
-  const rowHeight = table.rowHeightMm ?? 6.5;
+  const rowHeight = Math.max(4, table.rowHeightMm ?? 6.5);
   const width = colWidths.reduce((a, b) => a + b, 0);
   const height = (table.rows.length + 1) * rowHeight;
   return {

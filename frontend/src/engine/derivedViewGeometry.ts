@@ -1,4 +1,4 @@
-import type { BreakInterval, Point2DMm } from "@/types/cad";
+import type { BreakInterval, DrawingView, Point2DMm } from "@/types/cad";
 
 export interface SectionCalloutGeometry {
   lines: Array<{ p0: Point2DMm; p1: Point2DMm; thick?: boolean; dashed?: boolean }>;
@@ -228,4 +228,107 @@ export function buildSectionViewMatrix(
     w[0], w[1], w[2], 0,
     0, 0, 0, 1,
   ];
+}
+
+export interface EffectiveProjectionParams {
+  sectionKind: DrawingView["kind"] | null;
+  cuttingPlanePolyline?: Point2DMm[];
+  sectionParentMatrix?: number[];
+  sectionFlip?: boolean;
+  sectionDepthMm?: number;
+  breakAxis?: DrawingView["breakAxis"];
+  breakIntervals?: BreakInterval[];
+  breakGapMm?: number;
+}
+
+/**
+ * Resolves effective section and break projection parameters for a view.
+ * Detail views created from a section view or break view inherit the ancestor's
+ * section cut (including the grandparent viewMatrix as sectionParentMatrix) and/or
+ * break intervals so detail projections match the parent view accurately.
+ */
+export function resolveEffectiveProjectionParams(
+  view: DrawingView,
+  allViews: readonly DrawingView[]
+): EffectiveProjectionParams {
+  const byId = new Map<number, DrawingView>();
+  for (const v of allViews) byId.set(v.id, v);
+
+  let sectionKind: DrawingView["kind"] | null = null;
+  let cuttingPlanePolyline: Point2DMm[] | undefined;
+  let sectionParentMatrix: number[] | undefined;
+  let sectionFlip: boolean | undefined;
+  let sectionDepthMm: number | undefined;
+
+  let breakAxis: DrawingView["breakAxis"] = view.breakAxis;
+  let breakIntervals: BreakInterval[] | undefined =
+    view.breakIntervals && view.breakIntervals.length > 0 ? view.breakIntervals : undefined;
+  let breakGapMm: number | undefined = view.breakGapMm;
+
+  const directParent =
+    view.parentViewId !== undefined ? byId.get(view.parentViewId) : undefined;
+
+  if (view.kind.startsWith("section")) {
+    sectionKind = view.kind;
+    cuttingPlanePolyline = view.cuttingPlanePolyline;
+    sectionParentMatrix = directParent?.viewMatrix ? [...directParent.viewMatrix] : undefined;
+    sectionFlip = view.sectionFlip;
+    sectionDepthMm = view.sectionDepthMm;
+    return {
+      sectionKind,
+      cuttingPlanePolyline,
+      sectionParentMatrix,
+      sectionFlip,
+      sectionDepthMm,
+      breakAxis,
+      breakIntervals,
+      breakGapMm,
+    };
+  }
+
+  if (view.kind === "detail") {
+    const visited = new Set<number>([view.id]);
+    let cur: DrawingView | undefined = directParent;
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      if (
+        !sectionKind &&
+        cur.kind.startsWith("section") &&
+        cur.cuttingPlanePolyline &&
+        cur.cuttingPlanePolyline.length >= 2
+      ) {
+        const sectionParent =
+          cur.parentViewId !== undefined ? byId.get(cur.parentViewId) : undefined;
+        sectionKind = cur.kind;
+        cuttingPlanePolyline = cur.cuttingPlanePolyline;
+        sectionParentMatrix = sectionParent?.viewMatrix
+          ? [...sectionParent.viewMatrix]
+          : undefined;
+        sectionFlip = cur.sectionFlip;
+        sectionDepthMm = cur.sectionDepthMm;
+      }
+      if (
+        (!breakAxis || !breakIntervals) &&
+        cur.breakAxis &&
+        cur.breakIntervals &&
+        cur.breakIntervals.length > 0
+      ) {
+        breakAxis = cur.breakAxis;
+        breakIntervals = cur.breakIntervals;
+        breakGapMm = cur.breakGapMm;
+      }
+      cur = cur.parentViewId !== undefined ? byId.get(cur.parentViewId) : undefined;
+    }
+  }
+
+  return {
+    sectionKind,
+    cuttingPlanePolyline,
+    sectionParentMatrix,
+    sectionFlip,
+    sectionDepthMm,
+    breakAxis,
+    breakIntervals,
+    breakGapMm,
+  };
 }

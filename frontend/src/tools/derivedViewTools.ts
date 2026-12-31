@@ -502,6 +502,15 @@ export class DetailViewTool implements ICadTool {
     const boundary = pending?.detailBoundaryStyle ?? "circle";
     const { width: diamMm } = computeDetailFrameSizeForScale(this.radiusMm, scale, 20);
 
+    const inheritedBreak =
+      parent?.breakAxis && parent.breakIntervals && parent.breakIntervals.length > 0
+        ? {
+            breakAxis: parent.breakAxis,
+            breakIntervals: parent.breakIntervals.map((iv) => ({ ...iv })),
+            breakGapMm: parent.breakGapMm,
+          }
+        : {};
+
     ctx.createDerivedView?.({
       sheetId: ctx.getActiveSheetId?.() ?? doc.activeSheetId,
       name: `Detail ${this.pendingLabel}`,
@@ -511,6 +520,7 @@ export class DetailViewTool implements ICadTool {
       projectionTier: parent?.projectionTier ?? "FastPreview",
       displayStyle: style,
       detailBoundaryStyle: boundary,
+      rotationDeg: parent?.rotationDeg,
       scale,
       originMm: { x: 0, y: 0 },
       viewMatrix: parent?.viewMatrix ? [...parent.viewMatrix] : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
@@ -526,6 +536,7 @@ export class DetailViewTool implements ICadTool {
       parentViewId: parent?.id,
       detailCenterMm: this.center ?? undefined,
       detailRadiusMm: this.radiusMm,
+      ...inheritedBreak,
       showLabel: true,
       showZoneRef: true,
       showBorder: false,
@@ -554,6 +565,9 @@ export class DetailViewTool implements ICadTool {
 
     if (ev.button !== 0) return;
     if (this.phase === "center" || !this.center) {
+      const { doc } = useDocumentStore.getState();
+      const parentId = ctx.getActiveViewId?.() ?? doc.activeViewId;
+      this.pendingParent = doc.views.find((v) => v.id === parentId) ?? doc.views[0] ?? null;
       this.center = { ...ev.worldMm };
       this.current = { ...ev.worldMm };
       this.phase = "radius";
@@ -564,11 +578,19 @@ export class DetailViewTool implements ICadTool {
     if (radiusMm > 1e-3) {
       const { doc } = useDocumentStore.getState();
       const parentId = ctx.getActiveViewId?.() ?? doc.activeViewId;
-      const parent = doc.views.find((v) => v.id === parentId) ?? doc.views[0];
+      const parent = this.pendingParent ?? doc.views.find((v) => v.id === parentId) ?? doc.views[0];
       const label = nextDerivedLabel(doc.views);
       const isSheet = ctx.getWorkspaceMode?.() === "sheet" && Boolean(ev.sheetMm);
 
       if (!isSheet) {
+        const inheritedBreak =
+          parent?.breakAxis && parent.breakIntervals && parent.breakIntervals.length > 0
+            ? {
+                breakAxis: parent.breakAxis,
+                breakIntervals: parent.breakIntervals.map((iv) => ({ ...iv })),
+                breakGapMm: parent.breakGapMm,
+              }
+            : {};
         ctx.createDerivedView?.({
           sheetId: ctx.getActiveSheetId?.() ?? doc.activeSheetId,
           name: `Detail ${label}`,
@@ -576,6 +598,7 @@ export class DetailViewTool implements ICadTool {
           kind: "detail",
           orientation: parent?.orientation ?? "custom",
           projectionTier: parent?.projectionTier ?? "FastPreview",
+          rotationDeg: parent?.rotationDeg,
           scale: (parent?.scale ?? 0.01) * 2,
           originMm: { x: 0, y: 0 },
           viewMatrix: parent?.viewMatrix ? [...parent.viewMatrix] : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
@@ -591,6 +614,7 @@ export class DetailViewTool implements ICadTool {
           parentViewId: parent?.id,
           detailCenterMm: this.center,
           detailRadiusMm: radiusMm,
+          ...inheritedBreak,
         });
         this.reset(ctx);
         return;

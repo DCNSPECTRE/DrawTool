@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  buildBomTableGrid,
   buildCenterlinePrimitives,
   buildCenterMarkPrimitives,
   buildDatumTagPrimitives,
@@ -20,7 +21,11 @@ import {
   buildDetailCalloutGeometry,
   buildSectionCalloutGeometry,
 } from "@/engine/derivedViewGeometry";
-import { buildDimensionGeometry, formatDimensionLabel } from "@/engine/dimensionGeometry";
+import {
+  buildDimensionGeometry,
+  formatDimensionLabel,
+  resolveDimensionTextAngleDeg,
+} from "@/engine/dimensionGeometry";
 import { geometryStore } from "@/engine/geometryStore";
 import { generateHatchLines } from "@/engine/hatchGeometry";
 import { buildCompassGeometry, buildScaleBarGeometry } from "@/engine/sheetAnnotationsGeometry";
@@ -36,6 +41,13 @@ import {
   type SheetViewportTransformResult,
 } from "@/engine/sheetLayout";
 import { computeWrappedCustomTableLayout } from "@/engine/tableClipboard";
+import {
+  applyBomColumnWidths,
+  computeColumnDividerResize,
+  computeTableFrameResize,
+  type ResizableTableKind,
+  type TableResizeHandle,
+} from "@/engine/tableResize";
 import { resolveEntityTextStyle, type EntityTextStyleOverrides } from "@/engine/textStyleResolver";
 import { computeAlignedViewPosition } from "@/engine/viewAlignment";
 import { formatScaleRatio } from "@/engine/viewPresets";
@@ -48,6 +60,7 @@ export interface VectorOverlayLayerProps {
   widthPx: number;
   heightPx: number;
   previewAnnotations: ToolPreviewAnnotation[];
+  toolTargetViewId?: number | null;
   modelBbox2d?: [number, number, number, number];
   onDoubleClickTitleBlock?: () => void;
   onEditView?: (viewId: number) => void;
@@ -59,6 +72,25 @@ type DragTarget =
   | { kind: "view_label"; viewId: number; baseOffset: Point2DMm }
   | { kind: "callout_label"; viewId: number; baseOffset: Point2DMm }
   | { kind: "view_resize"; viewId: number; handle: "nw" | "ne" | "sw" | "se"; baseRect: SheetRectMm }
+  | {
+      kind: "table_resize";
+      tableKind: ResizableTableKind;
+      id: string;
+      handle: TableResizeHandle;
+      baseOriginMm: Point2DMm;
+      baseColWidthsMm: number[];
+      baseTotalHeightMm: number;
+      baseRowHeightMm: number;
+      effectiveRowSlots: number;
+      fixedHeightMm: number;
+    }
+  | {
+      kind: "table_col_resize";
+      tableKind: ResizableTableKind;
+      id: string;
+      colIndex: number;
+      baseColWidthsMm: number[];
+    }
   | { kind: "projection_symbol"; id: string; basePos: Point2DMm }
   | { kind: "scale_bar"; id: string; basePos: Point2DMm }
   | { kind: "compass"; id: string; basePos: Point2DMm }
@@ -205,6 +237,7 @@ export function VectorOverlayLayer({
   widthPx,
   heightPx,
   previewAnnotations,
+  toolTargetViewId,
   modelBbox2d,
   onDoubleClickTitleBlock,
   onEditView,
@@ -251,6 +284,7 @@ export function VectorOverlayLayer({
   const pxPerMmRef = useRef(pxPerMm);
   pxPerMmRef.current = pxPerMm;
   const viewScaleMapRef = useRef<Map<number, number>>(new Map());
+  const viewRotMapRef = useRef<Map<number, number>>(new Map());
   const isSheetRef = useRef(false);
 
   const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
@@ -365,6 +399,7 @@ export function VectorOverlayLayer({
       { rect: SheetRectMm; vt: SheetViewportTransformResult | null; bbox?: [number, number, number, number] }
     >();
     const scales = new Map<number, number>();
+    const rots = new Map<number, number>();
     for (const sv of sheetViews) {
       const rect = previewRects.get(sv.id) ?? sheetLayout?.viewportRect;
       if (!rect) continue;
@@ -379,11 +414,14 @@ export function VectorOverlayLayer({
         isSheet && sheetLayout ? computeSheetViewportTransform(sheetLayout, sv, bbox, rect) : null;
       map.set(sv.id, { rect, vt, bbox });
       scales.set(sv.id, vt?.scale ?? 1);
+      rots.set(sv.id, sv.rotationDeg ?? 0);
     }
     if (!isSheet && activeView) {
       scales.set(activeView.id, 1);
+      rots.set(activeView.id, activeView.rotationDeg ?? 0);
     }
     viewScaleMapRef.current = scales;
+    viewRotMapRef.current = rots;
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sheetViews, previewRects, sheetLayout, isSheet, activeView, modelBbox2d, geoRev]);
@@ -589,10 +627,126 @@ export function VectorOverlayLayer({
         return;
       }
 
+      if (t.kind === "table_resize") {
+        const res = computeTableFrameResize({
+          handle: t.handle,
+          baseOriginMm: t.baseOriginMm,
+          baseColWidthsMm: t.baseColWidthsMm,
+          baseTotalHeightMm: t.baseTotalHeightMm,
+          baseRowHeightMm: t.baseRowHeightMm,
+          effectiveRowSlots: t.effectiveRowSlots,
+          fixedHeightMm: t.fixedHeightMm,
+          dxSheetMm: d.dxSheetMm,
+          dySheetMm: d.dySheetMm,
+        });
+        if (t.tableKind === "custom_table") {
+          const cur = ds.doc.customTables.find((x) => x.id === t.id);
+          if (cur) {
+            updateCustomTable(t.id, {
+              originMm: res.originMm,
+              rowHeightMm: res.rowHeightMm,
+              columns: cur.columns.map((c, ci) => ({ ...c, widthMm: res.colWidthsMm[ci] ?? c.widthMm })),
+            });
+          }
+        } else if (t.tableKind === "bom") {
+          const cur = ds.doc.bomTables.find((x) => x.id === t.id);
+          if (cur) {
+            upsertBomTable({
+              ...cur,
+              originMm: res.originMm,
+              rowHeightMm: res.rowHeightMm,
+              ...applyBomColumnWidths(cur, res.colWidthsMm),
+            });
+          }
+        } else if (t.tableKind === "general_table") {
+          const cur = (ds.doc.generalTables ?? []).find((x) => x.id === t.id);
+          if (cur) {
+            upsertGeneralTable({
+              ...cur,
+              originMm: res.originMm,
+              rowHeightMm: res.rowHeightMm,
+              colWidthsMm: res.colWidthsMm,
+            });
+          }
+        } else if (t.tableKind === "revision_table") {
+          const cur = (ds.doc.revisionTables ?? []).find((x) => x.id === t.id);
+          if (cur) {
+            upsertRevisionTable({
+              ...cur,
+              originMm: res.originMm,
+              rowHeightMm: res.rowHeightMm,
+              colWidthsMm: res.colWidthsMm,
+            });
+          }
+        } else if (t.tableKind === "hole_table") {
+          const cur = (ds.doc.holeTables ?? []).find((x) => x.id === t.id);
+          if (cur) {
+            upsertHoleTable({
+              ...cur,
+              originMm: res.originMm,
+              rowHeightMm: res.rowHeightMm,
+              colWidthsMm: res.colWidthsMm,
+            });
+          }
+        }
+        return;
+      }
+      if (t.kind === "table_col_resize") {
+        const nextCols = computeColumnDividerResize({
+          colIndex: t.colIndex,
+          baseColWidthsMm: t.baseColWidthsMm,
+          dxSheetMm: d.dxSheetMm,
+          keepTotalWidth: Boolean(d.shiftKey),
+        });
+        if (t.tableKind === "custom_table") {
+          const cur = ds.doc.customTables.find((x) => x.id === t.id);
+          if (cur) {
+            updateCustomTable(t.id, {
+              columns: cur.columns.map((c, ci) => ({ ...c, widthMm: nextCols[ci] ?? c.widthMm })),
+            });
+          }
+        } else if (t.tableKind === "bom") {
+          const cur = ds.doc.bomTables.find((x) => x.id === t.id);
+          if (cur) {
+            upsertBomTable({
+              ...cur,
+              ...applyBomColumnWidths(cur, nextCols),
+            });
+          }
+        } else if (t.tableKind === "general_table") {
+          const cur = (ds.doc.generalTables ?? []).find((x) => x.id === t.id);
+          if (cur) {
+            upsertGeneralTable({ ...cur, colWidthsMm: nextCols });
+          }
+        } else if (t.tableKind === "revision_table") {
+          const cur = (ds.doc.revisionTables ?? []).find((x) => x.id === t.id);
+          if (cur) {
+            upsertRevisionTable({ ...cur, colWidthsMm: nextCols });
+          }
+        } else if (t.tableKind === "hole_table") {
+          const cur = (ds.doc.holeTables ?? []).find((x) => x.id === t.id);
+          if (cur) {
+            upsertHoleTable({ ...cur, colWidthsMm: nextCols });
+          }
+        }
+        return;
+      }
+
       const scaleFor = (viewId?: number) => {
         if (!isSheetRef.current) return 1;
         if (viewId === undefined) return 1;
         return Math.max(viewScaleMapRef.current.get(viewId) ?? 1, 1e-5);
+      };
+      const sheetDeltaToModel = (viewId?: number): Point2DMm => {
+        const s = scaleFor(viewId);
+        const ux = d.dxSheetMm / s;
+        const uy = d.dySheetMm / s;
+        const rotDeg = viewId !== undefined ? viewRotMapRef.current.get(viewId) ?? 0 : 0;
+        if (Math.abs(rotDeg) < 1e-6) return { x: ux, y: uy };
+        const rad = (-rotDeg * Math.PI) / 180;
+        const c = Math.cos(rad);
+        const sn = Math.sin(rad);
+        return { x: ux * c - uy * sn, y: ux * sn + uy * c };
       };
 
       if (t.kind === "text_note") {
@@ -648,20 +802,21 @@ export function VectorOverlayLayer({
         return;
       }
       if (t.kind === "dimension") {
-        const s = scaleFor(t.viewId);
+        const md = sheetDeltaToModel(t.viewId);
         updateDimension(t.id, {
           textPositionMm: {
-            x: Number((t.basePos.x + d.dxSheetMm / s).toFixed(2)),
-            y: Number((t.basePos.y + d.dySheetMm / s).toFixed(2)),
+            x: Number((t.basePos.x + md.x).toFixed(2)),
+            y: Number((t.basePos.y + md.y).toFixed(2)),
           },
         });
         return;
       }
       if (t.kind === "balloon") {
         const s = scaleFor(t.viewId);
+        const md = sheetDeltaToModel(t.viewId);
         const candidate: Point2DMm = {
-          x: t.basePos.x + d.dxSheetMm / s,
-          y: t.basePos.y + d.dySheetMm / s,
+          x: t.basePos.x + md.x,
+          y: t.basePos.y + md.y,
         };
         const others = ds.doc.balloons.filter((b) => b.id !== t.id && b.viewId === t.viewId);
         const snapped = snapBalloonToMagneticLine(candidate, others, 8 / s);
@@ -675,51 +830,51 @@ export function VectorOverlayLayer({
         return;
       }
       if (t.kind === "gdt") {
-        const s = scaleFor(t.viewId);
+        const md = sheetDeltaToModel(t.viewId);
         updateGdtFrame(t.id, {
           positionMm: {
-            x: Number((t.basePos.x + d.dxSheetMm / s).toFixed(2)),
-            y: Number((t.basePos.y + d.dySheetMm / s).toFixed(2)),
+            x: Number((t.basePos.x + md.x).toFixed(2)),
+            y: Number((t.basePos.y + md.y).toFixed(2)),
           },
         });
         return;
       }
       if (t.kind === "datum") {
-        const s = scaleFor(t.viewId);
+        const md = sheetDeltaToModel(t.viewId);
         updateDatumTag(t.id, {
           positionMm: {
-            x: Number((t.basePos.x + d.dxSheetMm / s).toFixed(2)),
-            y: Number((t.basePos.y + d.dySheetMm / s).toFixed(2)),
+            x: Number((t.basePos.x + md.x).toFixed(2)),
+            y: Number((t.basePos.y + md.y).toFixed(2)),
           },
         });
         return;
       }
       if (t.kind === "surface_finish") {
-        const s = scaleFor(t.viewId);
+        const md = sheetDeltaToModel(t.viewId);
         updateSurfaceFinish(t.id, {
           positionMm: {
-            x: Number((t.basePos.x + d.dxSheetMm / s).toFixed(2)),
-            y: Number((t.basePos.y + d.dySheetMm / s).toFixed(2)),
+            x: Number((t.basePos.x + md.x).toFixed(2)),
+            y: Number((t.basePos.y + md.y).toFixed(2)),
           },
         });
         return;
       }
       if (t.kind === "weld") {
-        const s = scaleFor(t.viewId);
+        const md = sheetDeltaToModel(t.viewId);
         updateWeldSymbol(t.id, {
           positionMm: {
-            x: Number((t.basePos.x + d.dxSheetMm / s).toFixed(2)),
-            y: Number((t.basePos.y + d.dySheetMm / s).toFixed(2)),
+            x: Number((t.basePos.x + md.x).toFixed(2)),
+            y: Number((t.basePos.y + md.y).toFixed(2)),
           },
         });
         return;
       }
       if (t.kind === "center_mark") {
-        const s = scaleFor(t.viewId);
+        const md = sheetDeltaToModel(t.viewId);
         updateCenterMark(t.id, {
           centerMm: {
-            x: Number((t.basePos.x + d.dxSheetMm / s).toFixed(2)),
-            y: Number((t.basePos.y + d.dySheetMm / s).toFixed(2)),
+            x: Number((t.basePos.x + md.x).toFixed(2)),
+            y: Number((t.basePos.y + md.y).toFixed(2)),
           },
         });
       }
@@ -786,7 +941,15 @@ export function VectorOverlayLayer({
     const t = dragState.target;
     if (t.kind === kind && "id" in t && t.id === id) {
       const s = isSheet ? Math.max(viewScale, 1e-5) : 1;
-      return { x: dragState.dxSheetMm / s, y: dragState.dySheetMm / s };
+      const ux = dragState.dxSheetMm / s;
+      const uy = dragState.dySheetMm / s;
+      const vid = "viewId" in t ? t.viewId : undefined;
+      const rotDeg = vid !== undefined ? viewRotMapRef.current.get(vid) ?? 0 : 0;
+      if (Math.abs(rotDeg) < 1e-6) return { x: ux, y: uy };
+      const rad = (-rotDeg * Math.PI) / 180;
+      const c = Math.cos(rad);
+      const sn = Math.sin(rad);
+      return { x: ux * c - uy * sn, y: ux * sn + uy * c };
     }
     return { x: 0, y: 0 };
   };
@@ -797,21 +960,203 @@ export function VectorOverlayLayer({
   const accentStroke = "#0284c7";
   const lwPx = (lwMm: number, min = 0.9) => Math.max(min, lwMm * pxPerMm * 1.15);
 
+  const getPreviewGridTable = (
+    tableKind: ResizableTableKind,
+    id: string,
+    baseOriginMm: Point2DMm,
+    baseColWidthsMm: number[],
+    baseRowHeightMm: number,
+    rowCount: number
+  ): { originMm: Point2DMm; colWidthsMm: number[]; rowHeightMm: number; draggingColIdx: number | null } => {
+    const slots = Math.max(1, rowCount + 1);
+    if (dragState?.target.kind === "table_resize" && dragState.target.tableKind === tableKind && dragState.target.id === id) {
+      const res = computeTableFrameResize({
+        handle: dragState.target.handle,
+        baseOriginMm: dragState.target.baseOriginMm,
+        baseColWidthsMm: dragState.target.baseColWidthsMm,
+        baseTotalHeightMm: dragState.target.baseTotalHeightMm,
+        baseRowHeightMm: dragState.target.baseRowHeightMm,
+        effectiveRowSlots: dragState.target.effectiveRowSlots,
+        fixedHeightMm: dragState.target.fixedHeightMm,
+        dxSheetMm: dragState.dxSheetMm,
+        dySheetMm: dragState.dySheetMm,
+      });
+      return { originMm: res.originMm, colWidthsMm: res.colWidthsMm, rowHeightMm: res.rowHeightMm, draggingColIdx: null };
+    }
+    if (dragState?.target.kind === "table_col_resize" && dragState.target.tableKind === tableKind && dragState.target.id === id) {
+      const nextCols = computeColumnDividerResize({
+        colIndex: dragState.target.colIndex,
+        baseColWidthsMm: dragState.target.baseColWidthsMm,
+        dxSheetMm: dragState.dxSheetMm,
+        keepTotalWidth: Boolean(dragState.shiftKey),
+      });
+      return { originMm: baseOriginMm, colWidthsMm: nextCols, rowHeightMm: baseRowHeightMm, draggingColIdx: dragState.target.colIndex };
+    }
+    void slots;
+    return { originMm: baseOriginMm, colWidthsMm: baseColWidthsMm, rowHeightMm: baseRowHeightMm, draggingColIdx: null };
+  };
+
+  const renderTableResizeChrome = (opts: {
+    tableKind: ResizableTableKind;
+    id: string;
+    x0: number;
+    yBottom: number;
+    totalWidthMm: number;
+    totalHeightMm: number;
+    colWidthsMm: number[];
+    baseOriginMm: Point2DMm;
+    baseColWidthsMm: number[];
+    baseTotalHeightMm: number;
+    baseRowHeightMm: number;
+    effectiveRowSlots: number;
+    fixedHeightMm: number;
+    draggingColIdx?: number | null;
+  }) => {
+    const {
+      tableKind,
+      id,
+      x0,
+      yBottom,
+      totalWidthMm,
+      totalHeightMm,
+      colWidthsMm,
+      baseOriginMm,
+      baseColWidthsMm,
+      baseTotalHeightMm,
+      baseRowHeightMm,
+      effectiveRowSlots,
+      fixedHeightMm,
+      draggingColIdx,
+    } = opts;
+    const yTop = yBottom + totalHeightMm;
+    const sxL = toSx(x0);
+    const sxR = toSx(x0 + totalWidthMm);
+    const syT = toSy(yTop);
+    const syB = toSy(yBottom);
+    const hPx = Math.max(8, syB - syT);
+    const sxM = 0.5 * (sxL + sxR);
+    const syM = 0.5 * (syT + syB);
+
+    const handles: Array<{ key: TableResizeHandle; cx: number; cy: number; cursor: string }> = [
+      { key: "nw", cx: sxL, cy: syT, cursor: "nwse-resize" },
+      { key: "n", cx: sxM, cy: syT, cursor: "ns-resize" },
+      { key: "ne", cx: sxR, cy: syT, cursor: "nesw-resize" },
+      { key: "e", cx: sxR, cy: syM, cursor: "ew-resize" },
+      { key: "se", cx: sxR, cy: syB, cursor: "nwse-resize" },
+      { key: "s", cx: sxM, cy: syB, cursor: "ns-resize" },
+      { key: "sw", cx: sxL, cy: syB, cursor: "nesw-resize" },
+      { key: "w", cx: sxL, cy: syM, cursor: "ew-resize" },
+    ];
+
+    let accX = x0;
+    const colDividerEls = colWidthsMm.map((cw, ci) => {
+      accX += cw;
+      const dxPx = toSx(accX);
+      const isDraggingThis = draggingColIdx === ci;
+      return (
+        <g key={`tcol-${tableKind}-${id}-${ci}`}>
+          {isDraggingThis && (
+            <line
+              x1={dxPx}
+              y1={syT}
+              x2={dxPx}
+              y2={syB}
+              stroke={accentStroke}
+              strokeWidth={1.8}
+              strokeDasharray="4,2"
+              pointerEvents="none"
+            />
+          )}
+          <rect
+            className="table-col-resize-handle"
+            data-col-index={ci}
+            x={dxPx - 4}
+            y={syT}
+            width={8}
+            height={hPx}
+            fill="transparent"
+            pointerEvents="auto"
+            style={{ cursor: "col-resize" }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              startDrag(e, {
+                kind: "table_col_resize",
+                tableKind,
+                id,
+                colIndex: ci,
+                baseColWidthsMm: [...baseColWidthsMm],
+              });
+            }}
+          >
+            <title>Drag to resize column (Shift: keep total width)</title>
+          </rect>
+        </g>
+      );
+    });
+
+    return (
+      <g className="table-resize-chrome">
+        {colDividerEls}
+        {handles.map((h) => (
+          <rect
+            key={`th-${tableKind}-${id}-${h.key}`}
+            className="table-resize-handle"
+            data-handle={h.key}
+            x={h.cx - 4}
+            y={h.cy - 4}
+            width={8}
+            height={8}
+            rx={1.2}
+            fill="#ffffff"
+            stroke={accentStroke}
+            strokeWidth={1.5}
+            pointerEvents="auto"
+            style={{ cursor: h.cursor }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              startDrag(e, {
+                kind: "table_resize",
+                tableKind,
+                id,
+                handle: h.key,
+                baseOriginMm: { ...baseOriginMm },
+                baseColWidthsMm: [...baseColWidthsMm],
+                baseTotalHeightMm,
+                baseRowHeightMm,
+                effectiveRowSlots,
+                fixedHeightMm,
+              });
+            }}
+          />
+        ))}
+      </g>
+    );
+  };
+
   const renderGridTable = (
     key: string,
     grid: TableGridGeometry,
     isSel: boolean,
     onPointerDown: (e: React.PointerEvent) => void,
     delta: Point2DMm = { x: 0, y: 0 },
-    textStyleOverride?: EntityTextStyleOverrides
+    textStyleOverride?: EntityTextStyleOverrides,
+    resizeChrome?: React.ReactNode
   ) => {
     const x0 = grid.x0 + delta.x;
     const yBottom = grid.yBottom + delta.y;
     const yTop = yBottom + grid.height;
     const tblStyle = resolveEntityTextStyle(doc.textSettings, "table", textStyleOverride);
     const tblFill = tblStyle.colorRgba !== undefined ? rgbaToCss(tblStyle.colorRgba) : "#0f172a";
-    const hdrFs = Math.max(5, (textStyleOverride?.fontSizeMm ? textStyleOverride.fontSizeMm * 1.09 : Math.max(2.35, tblStyle.fontSizeMm * 1.07)) * pxPerMm);
-    const cellFs = Math.max(4.5, (textStyleOverride?.fontSizeMm ?? tblStyle.fontSizeMm) * pxPerMm);
+    const cellFontMm = textStyleOverride?.fontSizeMm ?? tblStyle.fontSizeMm;
+    const hdrFontMm = textStyleOverride?.fontSizeMm
+      ? textStyleOverride.fontSizeMm * 1.09
+      : Math.max(2.35, tblStyle.fontSizeMm * 1.07);
+    const hdrFs = Math.max(5, hdrFontMm * pxPerMm);
+    const cellFs = Math.max(4.5, cellFontMm * pxPerMm);
+    const fitText = (text: string, colW: number, fontMm: number) => {
+      const maxChars = Math.max(2, Math.floor((colW - 2.6) / Math.max(0.9, fontMm * 0.56)));
+      return text.length > maxChars ? `${text.slice(0, Math.max(1, maxChars - 1))}…` : text;
+    };
     return (
       <g
         key={key}
@@ -843,6 +1188,7 @@ export function VectorOverlayLayer({
           );
         })}
         {grid.headers.map((h, ci) => {
+          const colW = grid.colWidths[ci] ?? 20;
           const cx = x0 + grid.colWidths.slice(0, ci).reduce((a, b) => a + b, 0);
           return (
             <g key={`h-${ci}`}>
@@ -865,7 +1211,7 @@ export function VectorOverlayLayer({
                 fontStyle={tblStyle.italic ? "italic" : undefined}
                 fontFamily={tblStyle.fontFamily}
               >
-                {h}
+                {fitText(h, colW, hdrFontMm)}
               </text>
             </g>
           );
@@ -875,6 +1221,7 @@ export function VectorOverlayLayer({
           return (
             <g key={`row-${ri}`}>
               {cells.map((val, ci) => {
+                const colW = grid.colWidths[ci] ?? 20;
                 const cx = x0 + grid.colWidths.slice(0, ci).reduce((a, b) => a + b, 0);
                 return (
                   <text
@@ -887,13 +1234,14 @@ export function VectorOverlayLayer({
                     fontStyle={tblStyle.italic ? "italic" : undefined}
                     fontFamily={tblStyle.fontFamily}
                   >
-                    {val.slice(0, 28)}
+                    {fitText(val, colW, cellFontMm)}
                   </text>
                 );
               })}
             </g>
           );
         })}
+        {isSel && canSelectSvg && resizeChrome}
       </g>
     );
   };
@@ -1346,7 +1694,11 @@ export function VectorOverlayLayer({
                       ? Math.max(7, dim.fontSizeMm * pxPerMm)
                       : Math.max(8.5, Math.min(18, prim.text.heightMm * mPx));
                   const tp = mPt(prim.text.x, prim.text.y);
-                  const totalRotDeg = prim.text.rotationDeg + rotDeg;
+                  const totalRotDeg = resolveDimensionTextAngleDeg(
+                    prim.text.rotationDeg,
+                    rotDeg,
+                    effectiveDim
+                  );
                   return (
                     <text
                       x={tp.x}
@@ -1366,6 +1718,7 @@ export function VectorOverlayLayer({
                           ? "end"
                           : "start"
                       }
+                      dominantBaseline="central"
                       fontFamily={dimStyle.fontFamily}
                       transform={
                         Math.abs(totalRotDeg) > 0.1
@@ -1798,7 +2151,7 @@ export function VectorOverlayLayer({
 
         {/* Active Tool Live Preview Annotations (Model Space) */}
         {showUnclipped &&
-          isPrimary &&
+          (!view || view.id === (toolTargetViewId ?? activeView?.id)) &&
           previewAnnotations
             .filter((pa) => pa.space !== "sheet")
             .map((pa, i) => {
@@ -2311,6 +2664,32 @@ export function VectorOverlayLayer({
                   }}
                 />
               )}
+              {isSheet &&
+                sv.kind === "detail" &&
+                Boolean(doc.cachePath) &&
+                (() => {
+                  const dSnap = geometryStore.getViewSnapshot(sv.id);
+                  const hasSegs = Boolean(dSnap && dSnap.segmentCount > 0);
+                  const hasTris = Boolean(
+                    dSnap?.shadedMesh && dSnap.shadedMesh.triangleCount > 0
+                  );
+                  if (hasSegs || hasTris) return null;
+                  return (
+                    <text
+                      x={toSx(cxSheet)}
+                      y={toSy(cySheet)}
+                      fill="#64748b"
+                      fontSize={Math.max(8, Math.min(12, rSheet * pxPerMm * 0.28))}
+                      fontWeight={500}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                      pointerEvents="none"
+                    >
+                      Empty — click Re-project
+                    </text>
+                  );
+                })()}
               {showBorder && (!isCircularDetail || isAct || isSel) && (
                 <rect
                   x={sx}
@@ -2813,44 +3192,29 @@ export function VectorOverlayLayer({
             );
           })}
 
-      {/* Draggable On-Sheet BOM Tables (honoring custom columns) */}
+      {/* Draggable On-Sheet BOM Tables (honoring custom columns & interactive resize handles) */}
       {isSheet &&
         doc.bomTables
           .filter((t) => t.sheetId === activeSheet?.id)
           .map((table) => {
             const d = getSheetDragDelta("bom", table.id);
-            const cols =
-              table.columns && table.columns.length > 0
-                ? table.columns
-                : [
-                    { key: "itemNumber", header: "ITEM", widthMm: table.columnWidthsMm?.[0] ?? 14 },
-                    { key: "partNumber", header: "PART NO.", widthMm: table.columnWidthsMm?.[1] ?? 34 },
-                    { key: "description", header: "DESCRIPTION", widthMm: table.columnWidthsMm?.[2] ?? 48 },
-                    { key: "material", header: "MATERIAL", widthMm: table.columnWidthsMm?.[3] ?? 30 },
-                    { key: "quantity", header: "QTY", widthMm: table.columnWidthsMm?.[4] ?? 14 },
-                    { key: "massKg", header: "MASS", widthMm: table.columnWidthsMm?.[5] ?? 18 },
-                  ];
-            const colWidths = cols.map((c) => c.widthMm);
-            const rowHeight = 6.5;
+            const baseGrid = buildBomTableGrid(table);
+            const preview = getPreviewGridTable(
+              "bom",
+              table.id,
+              table.originMm,
+              baseGrid.colWidths,
+              baseGrid.rowHeight,
+              table.rows.length
+            );
             const grid: TableGridGeometry = {
-              x0: table.originMm.x,
-              yBottom: table.originMm.y,
-              width: colWidths.reduce((a, b) => a + b, 0),
-              height: (table.rows.length + 1) * rowHeight,
-              rowHeight,
-              colWidths,
-              headers: cols.map((c) => c.header),
-              rows: table.rows.map((row) =>
-                cols.map((col) => {
-                  if (col.key === "itemNumber") return String(row.itemNumber);
-                  if (col.key === "partNumber") return row.partNumber;
-                  if (col.key === "description") return row.description;
-                  if (col.key === "material") return row.material;
-                  if (col.key === "quantity") return String(row.quantity);
-                  if (col.key === "massKg") return row.massKg.toFixed(1);
-                  return row.customProperties?.[col.key] ?? "";
-                })
-              ),
+              ...baseGrid,
+              x0: preview.originMm.x,
+              yBottom: preview.originMm.y,
+              colWidths: preview.colWidthsMm,
+              width: preview.colWidthsMm.reduce((a, b) => a + b, 0),
+              rowHeight: preview.rowHeightMm,
+              height: (table.rows.length + 1) * preview.rowHeightMm,
             };
             return renderGridTable(
               table.id,
@@ -2861,11 +3225,27 @@ export function VectorOverlayLayer({
                 startDrag(e, { kind: "bom", id: table.id, basePos: table.originMm });
               },
               d,
-              table
+              table,
+              renderTableResizeChrome({
+                tableKind: "bom",
+                id: table.id,
+                x0: grid.x0 + d.x,
+                yBottom: grid.yBottom + d.y,
+                totalWidthMm: grid.width,
+                totalHeightMm: grid.height,
+                colWidthsMm: grid.colWidths,
+                baseOriginMm: table.originMm,
+                baseColWidthsMm: baseGrid.colWidths,
+                baseTotalHeightMm: baseGrid.height,
+                baseRowHeightMm: baseGrid.rowHeight,
+                effectiveRowSlots: Math.max(1, table.rows.length + 1),
+                fixedHeightMm: 0,
+                draggingColIdx: preview.draggingColIdx,
+              })
             );
           })}
 
-      {/* Draggable On-Sheet Custom Tables (wrapped multi-line + merged title banner) */}
+      {/* Draggable On-Sheet Custom Tables (wrapped multi-line + merged title banner + interactive resize handles) */}
       {isSheet &&
         doc.customTables
           .filter((t) => t.sheetId === activeSheet?.id)
@@ -2874,10 +3254,35 @@ export function VectorOverlayLayer({
             const tblStyle = resolveEntityTextStyle(doc.textSettings, "table", table);
             const tblTextFill =
               tblStyle.colorRgba !== undefined ? rgbaToCss(tblStyle.colorRgba) : "#0f172a";
-            const lay = computeWrappedCustomTableLayout({
+            const baseLay = computeWrappedCustomTableLayout({
               ...table,
               fontSizeMm: table.fontSizeMm ?? tblStyle.fontSizeMm,
             });
+            const rowSlots = Math.max(1, (table.extraHeaderRows?.length ?? 0) + 1 + table.rows.length);
+            const preview = getPreviewGridTable(
+              "custom_table",
+              table.id,
+              table.originMm,
+              baseLay.colWidthsMm,
+              table.rowHeightMm ?? 5.5,
+              table.rows.length
+            );
+            const lay =
+              preview.draggingColIdx !== null ||
+              (dragState?.target.kind === "table_resize" &&
+                dragState.target.tableKind === "custom_table" &&
+                dragState.target.id === table.id)
+                ? computeWrappedCustomTableLayout({
+                    ...table,
+                    originMm: preview.originMm,
+                    rowHeightMm: preview.rowHeightMm,
+                    columns: table.columns.map((c, ci) => ({
+                      ...c,
+                      widthMm: preview.colWidthsMm[ci] ?? c.widthMm,
+                    })),
+                    fontSizeMm: table.fontSizeMm ?? tblStyle.fontSizeMm,
+                  })
+                : baseLay;
             const x0 = lay.x0Mm + d.x;
             const yBottom = lay.yBottomMm + d.y;
             const yTop = lay.yTopMm + d.y;
@@ -2888,6 +3293,25 @@ export function VectorOverlayLayer({
             const titleFs = Math.max(2.6, lay.fontSizeMm * 1.18 * pxPerMm);
             const cellFs = Math.max(2.2, lay.fontSizeMm * pxPerMm);
             const padV = Math.max(1.1, lay.fontSizeMm * 0.55);
+            const customTableResizeChrome =
+              isSel && canSelectSvg
+                ? renderTableResizeChrome({
+                    tableKind: "custom_table",
+                    id: table.id,
+                    x0,
+                    yBottom,
+                    totalWidthMm: lay.totalWidthMm,
+                    totalHeightMm: lay.totalHeightMm,
+                    colWidthsMm: lay.colWidthsMm,
+                    baseOriginMm: table.originMm,
+                    baseColWidthsMm: baseLay.colWidthsMm,
+                    baseTotalHeightMm: baseLay.totalHeightMm,
+                    baseRowHeightMm: table.rowHeightMm ?? 5.5,
+                    effectiveRowSlots: rowSlots,
+                    fixedHeightMm: baseLay.titleHeightMm,
+                    draggingColIdx: preview.draggingColIdx,
+                  })
+                : null;
             return (
               <g
                 key={`ct-${table.id}`}
@@ -3061,6 +3485,7 @@ export function VectorOverlayLayer({
                     </g>
                   );
                 })}
+                {customTableResizeChrome}
               </g>
             );
           })}
@@ -3222,53 +3647,158 @@ export function VectorOverlayLayer({
       {isSheet &&
         (doc.revisionTables ?? [])
           .filter((rt) => rt.sheetId === activeSheet?.id)
-          .map((rt) =>
-            renderGridTable(
+          .map((rt) => {
+            const d = getSheetDragDelta("revision_table", rt.id);
+            const baseGrid = buildRevisionTableGrid(rt);
+            const preview = getPreviewGridTable(
+              "revision_table",
+              rt.id,
+              rt.originMm,
+              baseGrid.colWidths,
+              baseGrid.rowHeight,
+              rt.rows.length
+            );
+            const grid: TableGridGeometry = {
+              ...baseGrid,
+              x0: preview.originMm.x,
+              yBottom: preview.originMm.y,
+              colWidths: preview.colWidthsMm,
+              width: preview.colWidthsMm.reduce((a, b) => a + b, 0),
+              rowHeight: preview.rowHeightMm,
+              height: (rt.rows.length + 1) * preview.rowHeightMm,
+            };
+            return renderGridTable(
               `rev-${rt.id}`,
-              buildRevisionTableGrid(rt),
+              grid,
               selection?.kind === "revision_table" && selection.id === rt.id,
               (e) => {
                 setSelection({ kind: "revision_table", id: rt.id });
                 startDrag(e, { kind: "revision_table", id: rt.id, basePos: rt.originMm });
               },
-              getSheetDragDelta("revision_table", rt.id),
-              rt
-            )
-          )}
+              d,
+              rt,
+              renderTableResizeChrome({
+                tableKind: "revision_table",
+                id: rt.id,
+                x0: grid.x0 + d.x,
+                yBottom: grid.yBottom + d.y,
+                totalWidthMm: grid.width,
+                totalHeightMm: grid.height,
+                colWidthsMm: grid.colWidths,
+                baseOriginMm: rt.originMm,
+                baseColWidthsMm: baseGrid.colWidths,
+                baseTotalHeightMm: baseGrid.height,
+                baseRowHeightMm: baseGrid.rowHeight,
+                effectiveRowSlots: Math.max(1, rt.rows.length + 1),
+                fixedHeightMm: 0,
+                draggingColIdx: preview.draggingColIdx,
+              })
+            );
+          })}
 
       {/* Draggable On-Sheet Hole Tables */}
       {isSheet &&
-        (doc.holeTables ?? []).map((ht) =>
-          renderGridTable(
+        (doc.holeTables ?? []).map((ht) => {
+          const d = getSheetDragDelta("hole_table", ht.id);
+          const baseGrid = buildHoleTableGrid(ht);
+          const preview = getPreviewGridTable(
+            "hole_table",
+            ht.id,
+            ht.originMm,
+            baseGrid.colWidths,
+            baseGrid.rowHeight,
+            ht.rows.length
+          );
+          const grid: TableGridGeometry = {
+            ...baseGrid,
+            x0: preview.originMm.x,
+            yBottom: preview.originMm.y,
+            colWidths: preview.colWidthsMm,
+            width: preview.colWidthsMm.reduce((a, b) => a + b, 0),
+            rowHeight: preview.rowHeightMm,
+            height: (ht.rows.length + 1) * preview.rowHeightMm,
+          };
+          return renderGridTable(
             `hole-${ht.id}`,
-            buildHoleTableGrid(ht),
+            grid,
             selection?.kind === "hole_table" && selection.id === ht.id,
             (e) => {
               setSelection({ kind: "hole_table", id: ht.id });
               startDrag(e, { kind: "hole_table", id: ht.id, basePos: ht.originMm });
             },
-            getSheetDragDelta("hole_table", ht.id),
-            ht
-          )
-        )}
+            d,
+            ht,
+            renderTableResizeChrome({
+              tableKind: "hole_table",
+              id: ht.id,
+              x0: grid.x0 + d.x,
+              yBottom: grid.yBottom + d.y,
+              totalWidthMm: grid.width,
+              totalHeightMm: grid.height,
+              colWidthsMm: grid.colWidths,
+              baseOriginMm: ht.originMm,
+              baseColWidthsMm: baseGrid.colWidths,
+              baseTotalHeightMm: baseGrid.height,
+              baseRowHeightMm: baseGrid.rowHeight,
+              effectiveRowSlots: Math.max(1, ht.rows.length + 1),
+              fixedHeightMm: 0,
+              draggingColIdx: preview.draggingColIdx,
+            })
+          );
+        })}
 
       {/* Draggable On-Sheet General Tables */}
       {isSheet &&
         (doc.generalTables ?? [])
           .filter((gt) => gt.sheetId === activeSheet?.id)
-          .map((gt) =>
-            renderGridTable(
+          .map((gt) => {
+            const d = getSheetDragDelta("general_table", gt.id);
+            const baseGrid = buildGeneralTableGrid(gt);
+            const preview = getPreviewGridTable(
+              "general_table",
+              gt.id,
+              gt.originMm,
+              baseGrid.colWidths,
+              baseGrid.rowHeight,
+              gt.rows.length
+            );
+            const grid: TableGridGeometry = {
+              ...baseGrid,
+              x0: preview.originMm.x,
+              yBottom: preview.originMm.y,
+              colWidths: preview.colWidthsMm,
+              width: preview.colWidthsMm.reduce((a, b) => a + b, 0),
+              rowHeight: preview.rowHeightMm,
+              height: (gt.rows.length + 1) * preview.rowHeightMm,
+            };
+            return renderGridTable(
               `gen-${gt.id}`,
-              buildGeneralTableGrid(gt),
+              grid,
               selection?.kind === "general_table" && selection.id === gt.id,
               (e) => {
                 setSelection({ kind: "general_table", id: gt.id });
                 startDrag(e, { kind: "general_table", id: gt.id, basePos: gt.originMm });
               },
-              getSheetDragDelta("general_table", gt.id),
-              gt
-            )
-          )}
+              d,
+              gt,
+              renderTableResizeChrome({
+                tableKind: "general_table",
+                id: gt.id,
+                x0: grid.x0 + d.x,
+                yBottom: grid.yBottom + d.y,
+                totalWidthMm: grid.width,
+                totalHeightMm: grid.height,
+                colWidthsMm: grid.colWidths,
+                baseOriginMm: gt.originMm,
+                baseColWidthsMm: baseGrid.colWidths,
+                baseTotalHeightMm: baseGrid.height,
+                baseRowHeightMm: baseGrid.rowHeight,
+                effectiveRowSlots: Math.max(1, gt.rows.length + 1),
+                fixedHeightMm: 0,
+                draggingColIdx: preview.draggingColIdx,
+              })
+            );
+          })}
     </svg>
   );
 }

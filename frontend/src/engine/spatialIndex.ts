@@ -476,6 +476,7 @@ export class SpatialIndex {
 }
 
 export const spatialIndex = new SpatialIndex();
+const emptySpatialIndex = new SpatialIndex();
 
 interface CachedViewSpatialIndex {
   revision: number;
@@ -491,7 +492,7 @@ export function getSpatialIndexForView(
 ): SpatialIndex {
   if (!snapshot || snapshot.segmentCount === 0) {
     viewSpatialIndexes.delete(viewId);
-    return spatialIndex;
+    return emptySpatialIndex;
   }
   const existing = viewSpatialIndexes.get(viewId);
   if (

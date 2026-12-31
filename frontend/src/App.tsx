@@ -35,6 +35,7 @@ import { TextStyleSettingsModal } from "@/components/TextStyleSettingsModal";
 import { TitleBlockDesignerModal } from "@/components/TitleBlockDesignerModal";
 import { ViewPropertiesDialog } from "@/components/ViewPropertiesDialog";
 import { ViewportHud } from "@/components/ViewportHud";
+import { resolveEffectiveProjectionParams } from "@/engine/derivedViewGeometry";
 import { buildExportOverlayPayload } from "@/engine/exportPayloadBuilder";
 import { computeDemoSectionCutLoops, geometryStore } from "@/engine/geometryStore";
 import {
@@ -211,10 +212,7 @@ export function App() {
       await waitNextFrame();
 
       try {
-        const parent =
-          view.parentViewId !== undefined
-            ? doc.views.find((v) => v.id === view.parentViewId)
-            : undefined;
+        const eff = resolveEffectiveProjectionParams(view, doc.views);
         const hiddenIds = expandHiddenNodeIds(doc.xcafNodes, [
           ...doc.hiddenNodeIds,
           ...(view.hiddenNodeIds ?? []),
@@ -236,22 +234,22 @@ export function App() {
           mode: view.projectionTier,
           sourcePath: overrides?.sourcePath ?? doc.sourceModelPath,
           hiddenNodeIds: hiddenIds,
-          sectionKind: mapSectionKind(view.kind),
-          cuttingPolyline: view.cuttingPlanePolyline
-            ? view.cuttingPlanePolyline.flatMap((p) => [p.x, p.y])
+          sectionKind: eff.sectionKind ? mapSectionKind(eff.sectionKind) : 0,
+          cuttingPolyline: eff.cuttingPlanePolyline
+            ? eff.cuttingPlanePolyline.flatMap((p) => [p.x, p.y])
             : undefined,
-          sectionParentMatrix: parent?.viewMatrix,
-          sectionFlip: view.sectionFlip,
-          sectionDepthMm: view.sectionDepthMm,
+          sectionParentMatrix: eff.sectionParentMatrix,
+          sectionFlip: eff.sectionFlip,
+          sectionDepthMm: eff.sectionDepthMm,
           detailClip:
             view.kind === "detail" && view.detailCenterMm && detailClipRadius
               ? [view.detailCenterMm.x, view.detailCenterMm.y, detailClipRadius]
               : undefined,
-          breakAxis: mapBreakAxis(view.breakAxis),
-          breakIntervals: view.breakIntervals
-            ? view.breakIntervals.flatMap((iv) => [iv.startMm, iv.endMm])
+          breakAxis: mapBreakAxis(eff.breakAxis),
+          breakIntervals: eff.breakIntervals
+            ? eff.breakIntervals.flatMap((iv) => [iv.startMm, iv.endMm])
             : undefined,
-          breakGapMm: view.breakGapMm,
+          breakGapMm: eff.breakGapMm,
         });
         const elapsedMs = performance.now() - t0;
 
@@ -280,16 +278,20 @@ export function App() {
         });
         const snap = geometryStore.loadFromEd2dBuffer(buffer, view.id);
         await loadCompanionShade(meta.ed2dPath, view.id);
-        if (overrides?.autoFitFrame && snap.segmentCount > 0) {
-          useDocumentStore.getState().resizeViewFrameToGeometry(view.id, snap.bbox2d);
+        const latestSnap = geometryStore.getViewSnapshot(view.id) ?? snap;
+        const hasShadedTris = Boolean(latestSnap.shadedMesh && latestSnap.shadedMesh.triangleCount > 0);
+        if (overrides?.autoFitFrame && (latestSnap.segmentCount > 0 || hasShadedTris)) {
+          useDocumentStore.getState().resizeViewFrameToGeometry(view.id, latestSnap.bbox2d);
         }
-        if (snap.segmentCount === 0) {
+        if (latestSnap.segmentCount === 0 && !hasShadedTris) {
           vp.setStatusMessage(
-            `${view.name}: 0 segments projected — verify cutting plane crosses model or toggle Flip Section`
+            view.kind === "detail"
+              ? `${view.name}: 0 segments projected — verify detail circle overlaps model or click Re-project View`
+              : `${view.name}: 0 segments projected — verify cutting plane crosses model or toggle Flip Section`
           );
         } else {
           vp.setStatusMessage(
-            `${view.name} [${view.projectionTier}] -> ${snap.segmentCount.toLocaleString()} segs (${(elapsedMs / 1000).toFixed(2)}s)`
+            `${view.name} [${view.projectionTier}] -> ${latestSnap.segmentCount.toLocaleString()} segs (${(elapsedMs / 1000).toFixed(2)}s)`
           );
         }
       } catch (err) {
@@ -301,7 +303,9 @@ export function App() {
       } finally {
         if (projGenRef.current.get(view.id) === gen) {
           inFlightProjRef.current.delete(view.id);
-          useViewportStore.getState().setProjectionJob(null);
+          if (inFlightProjRef.current.size === 0) {
+            useViewportStore.getState().setProjectionJob(null);
+          }
         }
       }
     },
@@ -678,7 +682,7 @@ export function App() {
             created.parentViewId !== undefined
               ? doc.views.find((v) => v.id === created.parentViewId)
               : undefined;
-          const snap = geometryStore.loadDemoProjectionForView(created, parent);
+          const snap = geometryStore.loadDemoProjectionForView(created, parent, doc.views);
           if (created.kind.startsWith("section")) {
             const cutLoops = computeDemoSectionCutLoops(created, parent);
             useDocumentStore.getState().setViewRuntimeData(id, { cutLoops });
@@ -710,7 +714,7 @@ export function App() {
           v.parentViewId !== undefined
             ? doc.views.find((pv) => pv.id === v.parentViewId)
             : undefined;
-        const snap = geometryStore.loadDemoProjectionForView(v, parent);
+        const snap = geometryStore.loadDemoProjectionForView(v, parent, doc.views);
         if (v.kind.startsWith("section")) {
           const cutLoops = computeDemoSectionCutLoops(v, parent);
           useDocumentStore.getState().setViewRuntimeData(viewId, { cutLoops });

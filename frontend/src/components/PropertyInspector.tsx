@@ -1,4 +1,13 @@
 import { useEffect, useState } from "react";
+import {
+  DEFAULT_BOM_COL_WIDTHS,
+  DEFAULT_HOLE_COL_WIDTHS,
+  DEFAULT_REVISION_COL_WIDTHS,
+  buildBomTableGrid,
+  buildGeneralTableGrid,
+  buildHoleTableGrid,
+  buildRevisionTableGrid,
+} from "@/engine/annotationSymbols";
 import { buildSectionViewMatrix } from "@/engine/derivedViewGeometry";
 import { geometryStore } from "@/engine/geometryStore";
 import {
@@ -6,6 +15,11 @@ import {
   computeViewFrameSizeForScale,
   resizeViewRectKeepingCenter,
 } from "@/engine/sheetLayout";
+import {
+  applyBomColumnWidths,
+  computeAutoFitColumnWidths,
+  scaleColumnWidthsToTotal,
+} from "@/engine/tableResize";
 import {
   CAD_SCALE_PRESETS,
   formatScaleRatio,
@@ -343,6 +357,98 @@ export function PropertyInspector({
     );
   };
 
+  const renderTableSizeControls = (opts: {
+    colWidthsMm: number[];
+    colHeaders: string[];
+    rowHeightMm: number;
+    defaultColWidthsMm: number[];
+    defaultRowHeightMm: number;
+    rows: string[][];
+    fontSizeMm?: number;
+    onApplyWidths: (nextWidths: number[]) => void;
+    onApplyRowHeight: (nextRowH: number) => void;
+    onReset: () => void;
+  }) => {
+    const totalW = opts.colWidthsMm.reduce((a, b) => a + b, 0);
+    return (
+      <div className="insp-style-section">
+        <div className="insp-sub-title">Table Size</div>
+        <label className="insp-row">
+          Total Width
+          <input
+            type="number"
+            min={opts.colWidthsMm.length * 8}
+            step={2}
+            value={Number(totalW.toFixed(1))}
+            onChange={(e) => {
+              const target = Number(e.target.value);
+              if (!Number.isFinite(target) || target <= 0) return;
+              opts.onApplyWidths(scaleColumnWidthsToTotal(opts.colWidthsMm, target, 8));
+            }}
+          />
+        </label>
+        <label className="insp-row">
+          Row Height
+          <input
+            type="number"
+            min={4}
+            max={30}
+            step={0.5}
+            value={opts.rowHeightMm}
+            onChange={(e) => {
+              const val = Math.max(4, Math.min(30, Number(e.target.value) || opts.defaultRowHeightMm));
+              opts.onApplyRowHeight(val);
+            }}
+          />
+        </label>
+        <div className="insp-sub-title" style={{ marginTop: 4 }}>Column Widths (mm)</div>
+        {opts.colWidthsMm.map((cw, ci) => (
+          <label key={`cw-${ci}`} className="insp-row" title={opts.colHeaders[ci] ?? `Column ${ci + 1}`}>
+            <span style={{ maxWidth: 88, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              C{ci + 1}: {opts.colHeaders[ci] ?? ""}
+            </span>
+            <input
+              type="number"
+              min={8}
+              max={200}
+              step={1}
+              value={Number(cw.toFixed(1))}
+              onChange={(e) => {
+                const val = Math.max(8, Number(e.target.value) || 8);
+                const next = [...opts.colWidthsMm];
+                next[ci] = val;
+                opts.onApplyWidths(next);
+              }}
+            />
+          </label>
+        ))}
+        <div className="insp-btn-row">
+          <button
+            type="button"
+            className="btn-mini"
+            onClick={() => {
+              const fitted = computeAutoFitColumnWidths(
+                opts.colHeaders,
+                opts.rows,
+                opts.fontSizeMm ?? 2.4
+              );
+              opts.onApplyWidths(fitted);
+            }}
+          >
+            Auto-Fit Columns
+          </button>
+          <button
+            type="button"
+            className="btn-mini"
+            onClick={opts.onReset}
+          >
+            Reset Size
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   let body: React.ReactNode = null;
 
   if (selection?.kind === "dimension") {
@@ -413,6 +519,96 @@ export function PropertyInspector({
               onChange={(e) =>
                 updateDimension(dim.id, { precision: Math.max(0, Math.min(4, Number(e.target.value))) })
               }
+            />
+          </label>
+          <label className="insp-row">
+            Orientation
+            <select
+              value={dim.textOrientation ?? "aligned"}
+              onChange={(e) =>
+                updateDimension(dim.id, {
+                  textOrientation: e.target.value as "aligned" | "horizontal" | "vertical",
+                })
+              }
+            >
+              <option value="aligned">Auto (Aligned)</option>
+              <option value="horizontal">Horizontal</option>
+              <option value="vertical">Vertical</option>
+            </select>
+          </label>
+          <div className="insp-btn-row" style={{ flexWrap: "wrap", gap: 4 }}>
+            <button
+              type="button"
+              className={`btn-mini${dim.textFlipped ? " active" : ""}`}
+              style={
+                dim.textFlipped
+                  ? { background: "#0284c7", color: "#fff", borderColor: "#0284c7" }
+                  : undefined
+              }
+              title="Rotate dimension text 180° (flip upside down / other way around)"
+              onClick={() => updateDimension(dim.id, { textFlipped: !dim.textFlipped })}
+            >
+              Flip 180°
+            </button>
+            <button
+              type="button"
+              className="btn-mini"
+              title="Rotate text -90°"
+              onClick={() => {
+                const raw = (dim.textRotationOffsetDeg ?? 0) - 90;
+                const wrapped = ((((raw + 180) % 360) + 360) % 360) - 180;
+                updateDimension(dim.id, {
+                  textRotationOffsetDeg: Math.abs(wrapped) < 1e-6 ? undefined : wrapped,
+                });
+              }}
+            >
+              -90°
+            </button>
+            <button
+              type="button"
+              className="btn-mini"
+              title="Rotate text +90°"
+              onClick={() => {
+                const raw = (dim.textRotationOffsetDeg ?? 0) + 90;
+                const wrapped = ((((raw + 180) % 360) + 360) % 360) - 180;
+                updateDimension(dim.id, {
+                  textRotationOffsetDeg: Math.abs(wrapped) < 1e-6 ? undefined : wrapped,
+                });
+              }}
+            >
+              +90°
+            </button>
+            {(dim.textFlipped ||
+              (dim.textRotationOffsetDeg ?? 0) !== 0 ||
+              (dim.textOrientation && dim.textOrientation !== "aligned")) && (
+              <button
+                type="button"
+                className="btn-mini"
+                title="Reset dimension text angle and orientation"
+                onClick={() =>
+                  updateDimension(dim.id, {
+                    textFlipped: undefined,
+                    textRotationOffsetDeg: undefined,
+                    textOrientation: undefined,
+                  })
+                }
+              >
+                0°
+              </button>
+            )}
+          </div>
+          <label className="insp-row">
+            Text Angle°
+            <input
+              type="number"
+              step={15}
+              value={dim.textRotationOffsetDeg ?? 0}
+              onChange={(e) => {
+                const val = Number(e.target.value) || 0;
+                updateDimension(dim.id, {
+                  textRotationOffsetDeg: Math.abs(val) < 1e-6 ? undefined : val,
+                });
+              }}
             />
           </label>
           {renderLayerSelect(dim.layerId, (layerId) => updateDimension(dim.id, { layerId }))}
@@ -793,12 +989,34 @@ export function PropertyInspector({
   } else if (selection?.kind === "bom") {
     const table = doc.bomTables.find((t) => t.id === selection.id);
     if (table) {
+      const bomGrid = buildBomTableGrid(table);
       body = (
         <div className="insp-body">
           <div className="insp-title">BOM Table ({table.rows.length} rows)</div>
           <div className="insp-meta">
-            Columns: {(table.columns ?? []).length || 6}
+            Columns: {bomGrid.colWidths.length}
           </div>
+          {renderTableSizeControls({
+            colWidthsMm: bomGrid.colWidths,
+            colHeaders: bomGrid.headers,
+            rowHeightMm: bomGrid.rowHeight,
+            defaultColWidthsMm: [...DEFAULT_BOM_COL_WIDTHS],
+            defaultRowHeightMm: 6.5,
+            rows: bomGrid.rows,
+            fontSizeMm: table.fontSizeMm,
+            onApplyWidths: (nextWidths) =>
+              upsertBomTable({ ...table, ...applyBomColumnWidths(table, nextWidths) }),
+            onApplyRowHeight: (rowHeightMm) => upsertBomTable({ ...table, rowHeightMm }),
+            onReset: () =>
+              upsertBomTable({
+                ...table,
+                rowHeightMm: undefined,
+                ...applyBomColumnWidths(
+                  table,
+                  bomGrid.colWidths.map((_, ci) => DEFAULT_BOM_COL_WIDTHS[ci] ?? 24)
+                ),
+              }),
+          })}
           {renderTextStyleControls("table", table, (patch) =>
             upsertBomTable({ ...table, ...patch })
           )}
@@ -952,20 +1170,37 @@ export function PropertyInspector({
               onChange={(e) => updateCustomTable(tbl.id, { title: e.target.value })}
             />
           </label>
-          <label className="insp-row">
-            Row Height
+          <label className="checkbox-row">
             <input
-              type="number"
-              min={4}
-              max={20}
-              step={0.5}
-              value={tbl.rowHeightMm ?? 6.5}
-              onChange={(e) =>
-                updateCustomTable(tbl.id, { rowHeightMm: Math.max(4, Number(e.target.value) || 6.5) })
-              }
+              type="checkbox"
+              checked={tbl.showTitle !== false}
+              onChange={(e) => updateCustomTable(tbl.id, { showTitle: e.target.checked })}
             />
+            Show Title Row
           </label>
-          <div className="insp-meta">Edit cells in Browser → BOM → Custom Tables.</div>
+          {renderTableSizeControls({
+            colWidthsMm: tbl.columns.map((c) => Math.max(8, c.widthMm || 24)),
+            colHeaders: tbl.columns.map((c) => c.header),
+            rowHeightMm: tbl.rowHeightMm ?? 5.5,
+            defaultColWidthsMm: tbl.columns.map(() => 28),
+            defaultRowHeightMm: 5.5,
+            rows: tbl.rows,
+            fontSizeMm: tbl.fontSizeMm,
+            onApplyWidths: (nextWidths) =>
+              updateCustomTable(tbl.id, {
+                columns: tbl.columns.map((c, ci) => ({
+                  ...c,
+                  widthMm: nextWidths[ci] ?? c.widthMm,
+                })),
+              }),
+            onApplyRowHeight: (rowHeightMm) => updateCustomTable(tbl.id, { rowHeightMm }),
+            onReset: () =>
+              updateCustomTable(tbl.id, {
+                rowHeightMm: 5.5,
+                columns: tbl.columns.map((c) => ({ ...c, widthMm: 28 })),
+              }),
+          })}
+          <div className="insp-meta">Tip: drag handles or column dividers on the sheet, or double-click to edit cells.</div>
           {renderTextStyleControls("table", tbl, (patch) => updateCustomTable(tbl.id, patch))}
           <button
             className="btn danger"
@@ -1274,6 +1509,8 @@ export function PropertyInspector({
   } else if (selection?.kind === "general_table") {
     const gt = (doc.generalTables ?? []).find((x) => x.id === selection.id);
     if (gt) {
+      const gtGrid = buildGeneralTableGrid(gt);
+      const gtDefaultCols = gt.headers.map((_, i) => (i === gt.headers.length - 1 ? 58 : 34));
       body = (
         <div className="insp-body">
           <div className="insp-title">General Table ({gt.rows.length} rows)</div>
@@ -1284,6 +1521,19 @@ export function PropertyInspector({
               onChange={(e) => upsertGeneralTable({ ...gt, title: e.target.value })}
             />
           </label>
+          {renderTableSizeControls({
+            colWidthsMm: gtGrid.colWidths,
+            colHeaders: gtGrid.headers,
+            rowHeightMm: gtGrid.rowHeight,
+            defaultColWidthsMm: gtDefaultCols,
+            defaultRowHeightMm: 6.5,
+            rows: gtGrid.rows,
+            fontSizeMm: gt.fontSizeMm,
+            onApplyWidths: (colWidthsMm) => upsertGeneralTable({ ...gt, colWidthsMm }),
+            onApplyRowHeight: (rowHeightMm) => upsertGeneralTable({ ...gt, rowHeightMm }),
+            onReset: () =>
+              upsertGeneralTable({ ...gt, colWidthsMm: undefined, rowHeightMm: undefined }),
+          })}
           {renderTextStyleControls("table", gt, (patch) =>
             upsertGeneralTable({ ...gt, ...patch })
           )}
@@ -1425,9 +1675,23 @@ export function PropertyInspector({
   } else if (selection?.kind === "revision_table") {
     const rt = (doc.revisionTables ?? []).find((x) => x.id === selection.id);
     if (rt) {
+      const rtGrid = buildRevisionTableGrid(rt);
       body = (
         <div className="insp-body">
           <div className="insp-title">Revision Table ({rt.rows.length})</div>
+          {renderTableSizeControls({
+            colWidthsMm: rtGrid.colWidths,
+            colHeaders: rtGrid.headers,
+            rowHeightMm: rtGrid.rowHeight,
+            defaultColWidthsMm: [...DEFAULT_REVISION_COL_WIDTHS],
+            defaultRowHeightMm: 6.5,
+            rows: rtGrid.rows,
+            fontSizeMm: rt.fontSizeMm,
+            onApplyWidths: (colWidthsMm) => upsertRevisionTable({ ...rt, colWidthsMm }),
+            onApplyRowHeight: (rowHeightMm) => upsertRevisionTable({ ...rt, rowHeightMm }),
+            onReset: () =>
+              upsertRevisionTable({ ...rt, colWidthsMm: undefined, rowHeightMm: undefined }),
+          })}
           {renderTextStyleControls("table", rt, (patch) =>
             upsertRevisionTable({ ...rt, ...patch })
           )}
@@ -1459,9 +1723,23 @@ export function PropertyInspector({
   } else if (selection?.kind === "hole_table") {
     const ht = (doc.holeTables ?? []).find((x) => x.id === selection.id);
     if (ht) {
+      const htGrid = buildHoleTableGrid(ht);
       body = (
         <div className="insp-body">
           <div className="insp-title">Hole Table ({ht.rows.length})</div>
+          {renderTableSizeControls({
+            colWidthsMm: htGrid.colWidths,
+            colHeaders: htGrid.headers,
+            rowHeightMm: htGrid.rowHeight,
+            defaultColWidthsMm: [...DEFAULT_HOLE_COL_WIDTHS],
+            defaultRowHeightMm: 6.5,
+            rows: htGrid.rows,
+            fontSizeMm: ht.fontSizeMm,
+            onApplyWidths: (colWidthsMm) => upsertHoleTable({ ...ht, colWidthsMm }),
+            onApplyRowHeight: (rowHeightMm) => upsertHoleTable({ ...ht, rowHeightMm }),
+            onReset: () =>
+              upsertHoleTable({ ...ht, colWidthsMm: undefined, rowHeightMm: undefined }),
+          })}
           {renderTextStyleControls("table", ht, (patch) =>
             upsertHoleTable({ ...ht, ...patch })
           )}
@@ -1618,6 +1896,50 @@ export function PropertyInspector({
             <option value="HlrExact">HlrExact</option>
           </select>
         </label>
+        {inspectedView.kind === "detail" && (
+          <div className="insp-style-section">
+            <div className="insp-sub-title">Detail Options</div>
+            <label className="insp-row">
+              Boundary
+              <select
+                value={inspectedView.detailBoundaryStyle ?? "circle"}
+                onChange={(e) => {
+                  updateView(inspectedView.id, {
+                    detailBoundaryStyle: e.target.value as "circle" | "rectangle",
+                  });
+                  onReprojectView?.(inspectedView.id);
+                }}
+              >
+                <option value="circle">Circle</option>
+                <option value="rectangle">Rectangle</option>
+              </select>
+            </label>
+            <label className="insp-row">
+              Radius (mm)
+              <input
+                type="number"
+                min={1}
+                step={5}
+                value={Math.round(inspectedView.detailRadiusMm ?? 100)}
+                onChange={(e) => {
+                  const r = Math.max(1, Number(e.target.value) || 1);
+                  updateView(inspectedView.id, { detailRadiusMm: r });
+                }}
+                onBlur={() => onReprojectView?.(inspectedView.id)}
+                onKeyDown={(e) => e.key === "Enter" && onReprojectView?.(inspectedView.id)}
+              />
+            </label>
+          </div>
+        )}
+        {onReprojectView && !inspectedView.kind.startsWith("section") && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => onReprojectView(inspectedView.id)}
+          >
+            Re-project View
+          </button>
+        )}
         <label className="insp-row">
           Rotate°
           <input

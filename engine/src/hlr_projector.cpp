@@ -112,6 +112,37 @@ bool bboxesOverlap2D(const double a[4], const double b[4], double eps = 1e-2) {
            a[3] + eps < b[1] || b[3] + eps < a[1]);
 }
 
+bool detailClipOverlapsBBox2D(const DetailClipParams& clip, const double bbox[4]) {
+  if (!clip.enabled || clip.radius_mm <= 1e-6) return true;
+  const double pad = clip.radius_mm * 1.10;
+  const double db[4] = {
+      clip.center_x_mm - pad,
+      clip.center_y_mm - pad,
+      clip.center_x_mm + pad,
+      clip.center_y_mm + pad,
+  };
+  return bboxesOverlap2D(bbox, db, 1e-2);
+}
+
+bool segmentsOverlapDetailBBox(const std::vector<format::Segment2DRecord>& segs,
+                               const DetailClipParams& clip) {
+  if (!clip.enabled || clip.radius_mm <= 1e-6) return !segs.empty();
+  const double min_x = clip.center_x_mm - clip.radius_mm;
+  const double max_x = clip.center_x_mm + clip.radius_mm;
+  const double min_y = clip.center_y_mm - clip.radius_mm;
+  const double max_y = clip.center_y_mm + clip.radius_mm;
+  for (const auto& s : segs) {
+    const double sx0 = std::min(s.x0, s.x1);
+    const double sx1 = std::max(s.x0, s.x1);
+    const double sy0 = std::min(s.y0, s.y1);
+    const double sy1 = std::max(s.y0, s.y1);
+    if (sx1 >= min_x && sx0 <= max_x && sy1 >= min_y && sy0 <= max_y) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void extractCompoundSegments(const TopoDS_Shape& compound,
                              uint32_t rgba,
                              uint32_t layer_id,
@@ -399,6 +430,10 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
   const auto hidden_set =
       detail::buildHiddenNodeSet(*options.live_scene, options.hidden_node_ids);
   const bool large_assembly = options.live_scene->instances.size() > 300;
+  const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                          !options.break_view.intervals.empty());
+  const bool cull_detail =
+      !has_break && options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6;
 
   std::vector<HlrInstanceRec> visible_instances;
   visible_instances.reserve(options.live_scene->instances.size());
@@ -419,6 +454,16 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
     if (proto.shape.IsNull()) continue;
     if (!instanceIntersectsZCut(proto, inst.matrix, options.z_cut)) continue;
 
+    double inst_bbox2d[4]{0.0, 0.0, 0.0, 0.0};
+    bool inst_bbox_valid = false;
+    if (cull_detail) {
+      computeProjectedBBox2D(proto, inst.matrix, options.view_matrix, inst_bbox2d,
+                             inst_bbox_valid);
+      if (inst_bbox_valid && !detailClipOverlapsBBox2D(options.detail_clip, inst_bbox2d)) {
+        continue;
+      }
+    }
+
     TopoDS_Shape placed;
     if (!detail::makeLocatedOrTransformedShape(proto.shape, inst.matrix, placed)) {
       fallback_inst_indices.insert(idx);
@@ -432,6 +477,10 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
     rec.node_id = inst.node_id;
     rec.rgba = inst.rgba;
     rec.layer_id = inst.layer_id;
+    if (inst_bbox_valid) {
+      for (int k = 0; k < 4; ++k) rec.bbox2d[k] = inst_bbox2d[k];
+      rec.bbox_valid = true;
+    }
     visible_instances.push_back(std::move(rec));
     unique_protos.insert(inst.proto_id);
   }
@@ -551,6 +600,11 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
             options.on_progress(pct, "Extracting HLR Poly contours...");
           }
         }
+        if (cull_detail && !segmentsOverlapDetailBBox(segments, options.detail_clip)) {
+          for (const auto& rec : loaded_instances) {
+            fallback_inst_indices.insert(rec.scene_inst_idx);
+          }
+        }
       }
     } catch (const Standard_Failure&) {
       return dispatchSectionOrFallbackFast(scene, options, output_ed2d_path, cancel_flag);
@@ -565,10 +619,10 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
                                  fallback_inst_indices, cancel_flag, shaded_tris, segments);
   }
 
-  detail::clipSegmentsDetailCircle(segments, options.detail_clip);
   detail::applyBreakViewCompression(segments, options.break_view);
-  detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
+  detail::clipSegmentsDetailCircle(segments, options.detail_clip);
   detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
+  detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
 
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_start)
@@ -606,6 +660,10 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
 
   const auto hidden_set =
       detail::buildHiddenNodeSet(*options.live_scene, options.hidden_node_ids);
+  const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                          !options.break_view.intervals.empty());
+  const bool cull_detail =
+      !has_break && options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6;
 
   std::vector<HlrInstanceRec> visible_instances;
   visible_instances.reserve(options.live_scene->instances.size());
@@ -625,6 +683,15 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
     if (proto.shape.IsNull()) continue;
     if (!instanceIntersectsZCut(proto, inst.matrix, options.z_cut)) continue;
 
+    double inst_bbox2d[4]{0.0, 0.0, 0.0, 0.0};
+    bool inst_bbox_valid = false;
+    computeProjectedBBox2D(proto, inst.matrix, options.view_matrix, inst_bbox2d,
+                           inst_bbox_valid);
+    if (cull_detail && inst_bbox_valid &&
+        !detailClipOverlapsBBox2D(options.detail_clip, inst_bbox2d)) {
+      continue;
+    }
+
     TopoDS_Shape placed;
     if (!detail::makeLocatedOrTransformedShape(proto.shape, inst.matrix, placed)) {
       fallback_inst_indices.insert(idx);
@@ -638,8 +705,10 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
     rec.node_id = inst.node_id;
     rec.rgba = inst.rgba;
     rec.layer_id = inst.layer_id;
-    computeProjectedBBox2D(proto, inst.matrix, options.view_matrix, rec.bbox2d,
-                           rec.bbox_valid);
+    if (inst_bbox_valid) {
+      for (int k = 0; k < 4; ++k) rec.bbox2d[k] = inst_bbox2d[k];
+      rec.bbox_valid = true;
+    }
     visible_instances.push_back(std::move(rec));
   }
 
@@ -757,6 +826,11 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
             }
           }
         }
+        if (cull_detail && !segmentsOverlapDetailBBox(segments, options.detail_clip)) {
+          for (const auto& rec : loaded_instances) {
+            fallback_inst_indices.insert(rec.scene_inst_idx);
+          }
+        }
       }
     } catch (const Standard_Failure&) {
       return PolyHlrProjector{}.projectToBuffer(scene, options, output_ed2d_path, cancel_flag);
@@ -771,10 +845,10 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
                                  fallback_inst_indices, cancel_flag, shaded_tris, segments);
   }
 
-  detail::clipSegmentsDetailCircle(segments, options.detail_clip);
   detail::applyBreakViewCompression(segments, options.break_view);
-  detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
+  detail::clipSegmentsDetailCircle(segments, options.detail_clip);
   detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
+  detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
 
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_start)

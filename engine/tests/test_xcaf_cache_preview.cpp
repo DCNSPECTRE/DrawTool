@@ -1416,6 +1416,108 @@ int main() {
     CHECK(co_count >= 40 && co_min_x < 100.0 && co_max_x > 3900.0);
   }
 
+  // 19) Detail-of-Section, Detail-of-Break, and HlrPoly/HlrExact Detail spatial culling
+  {
+    // 19a) Detail-of-Section: project full section first to pick a real midpoint, then clip with detail_clip
+    drawtool::ProjectionOptions sec_ref_opts;
+    sec_ref_opts.view_id = 70;
+    sec_ref_opts.tier = drawtool::ProjectionTier::FastPreview;
+    sec_ref_opts.live_scene = &imported.scene;
+    sec_ref_opts.section.kind = drawtool::SectionKind::Full;
+    sec_ref_opts.section.cutting_polyline = {{0.0, 2950.0}, {10000.0, 2950.0}};
+    const auto ed2d_sec_ref = work_dir / "sec_ref_19.ed2d";
+    auto sec_ref_res = drawtool::projectSceneToEd2d(in_mem_cached, sec_ref_opts, ed2d_sec_ref, cancel);
+    CHECK(sec_ref_res.ok && sec_ref_res.segment_count > 0);
+    const double s_cx = 0.5 * (sec_ref_res.bbox_2d_mm[0] + sec_ref_res.bbox_2d_mm[2]);
+    const double s_cy = 0.5 * (sec_ref_res.bbox_2d_mm[1] + sec_ref_res.bbox_2d_mm[3]);
+    const double s_r = 1200.0;
+
+    drawtool::ProjectionOptions det_sec_opts = sec_ref_opts;
+    det_sec_opts.view_id = 71;
+    det_sec_opts.detail_clip = {true, s_cx, s_cy, s_r};
+    const auto ed2d_det_sec = work_dir / "det_sec_19.ed2d";
+    auto det_sec_res = drawtool::projectSceneToEd2d(in_mem_cached, det_sec_opts, ed2d_det_sec, cancel);
+    CHECK(det_sec_res.ok && det_sec_res.segment_count > 0);
+    for (const auto& s : readEd2dSegments(ed2d_det_sec)) {
+      CHECK(std::hypot(s.x0 - s_cx, s.y0 - s_cy) <= s_r + 1.0);
+      CHECK(std::hypot(s.x1 - s_cx, s.y1 - s_cy) <= s_r + 1.0);
+    }
+    // Check companion .shade triangles stay inside the circumscribed 24-gon around (s_cx, s_cy, s_r)
+    const std::string shade_path = ed2d_det_sec.string() + ".shade";
+    if (std::filesystem::exists(shade_path)) {
+      std::ifstream sfs(shade_path, std::ios::binary);
+      char magic[4]{};
+      uint32_t ver = 0, vid = 0, tri_count = 0;
+      double ox = 0.0, oy = 0.0;
+      sfs.read(magic, 4);
+      sfs.read(reinterpret_cast<char*>(&ver), sizeof(ver));
+      sfs.read(reinterpret_cast<char*>(&vid), sizeof(vid));
+      sfs.read(reinterpret_cast<char*>(&tri_count), sizeof(tri_count));
+      sfs.read(reinterpret_cast<char*>(&ox), sizeof(ox));
+      sfs.read(reinterpret_cast<char*>(&oy), sizeof(oy));
+      const double max_r = s_r / std::cos(3.14159265358979323846 / 24.0) + 1.5;
+      for (uint32_t t = 0; t < tri_count && sfs.good(); ++t) {
+        float coords[9]{};
+        uint32_t meta[3]{};
+        sfs.read(reinterpret_cast<char*>(coords), sizeof(coords));
+        sfs.read(reinterpret_cast<char*>(meta), sizeof(meta));
+        for (int k = 0; k < 3; ++k) {
+          const double vx = ox + coords[k * 3 + 0];
+          const double vy = oy + coords[k * 3 + 1];
+          CHECK(std::hypot(vx - s_cx, vy - s_cy) <= max_r);
+        }
+      }
+    }
+
+    // 19b) Detail-of-Break: break along X removing [2500, 7500] leaving gap 200, then detail circle in compressed coords
+    drawtool::ProjectionOptions brk_det_opts;
+    brk_det_opts.view_id = 72;
+    brk_det_opts.tier = drawtool::ProjectionTier::FastPreview;
+    brk_det_opts.live_scene = &imported.scene;
+    brk_det_opts.break_view.axis = drawtool::BreakAxis::X;
+    brk_det_opts.break_view.gap_mm = 200.0;
+    brk_det_opts.break_view.intervals = {{2500.0, 7500.0}};
+    const auto ed2d_brk_ref = work_dir / "brk_ref_19.ed2d";
+    auto brk_ref_res = drawtool::projectSceneToEd2d(in_mem_cached, brk_det_opts, ed2d_brk_ref, cancel);
+    CHECK(brk_ref_res.ok && brk_ref_res.segment_count > 0);
+    const double b_cx = brk_ref_res.bbox_2d_mm[2] - 400.0;
+    const double b_cy = 0.5 * (brk_ref_res.bbox_2d_mm[1] + brk_ref_res.bbox_2d_mm[3]);
+    const double b_r = 1200.0;
+    brk_det_opts.view_id = 73;
+    brk_det_opts.detail_clip = {true, b_cx, b_cy, b_r};
+    const auto ed2d_det_brk = work_dir / "det_brk_19.ed2d";
+    auto det_brk_res = drawtool::projectSceneToEd2d(in_mem_cached, brk_det_opts, ed2d_det_brk, cancel);
+    CHECK(det_brk_res.ok && det_brk_res.segment_count > 0);
+    for (const auto& s : readEd2dSegments(ed2d_det_brk)) {
+      CHECK(std::hypot(s.x0 - b_cx, s.y0 - b_cy) <= b_r + 1.0);
+      CHECK(std::hypot(s.x1 - b_cx, s.y1 - b_cy) <= b_r + 1.0);
+    }
+
+    // 19c) HlrPoly and HlrExact detail view spatial culling
+    drawtool::ProjectionOptions hlr_det_opts;
+    hlr_det_opts.view_id = 74;
+    hlr_det_opts.tier = drawtool::ProjectionTier::HlrPoly;
+    hlr_det_opts.live_scene = &imported.scene;
+    hlr_det_opts.detail_clip = {true, 650.0, 650.0, 500.0};
+    const auto ed2d_hlr_poly_det = work_dir / "det_hlr_poly_19.ed2d";
+    auto poly_det_res = drawtool::projectSceneToEd2d(in_mem_cached, hlr_det_opts, ed2d_hlr_poly_det, cancel);
+    CHECK(poly_det_res.ok && poly_det_res.segment_count > 0);
+    for (const auto& s : readEd2dSegments(ed2d_hlr_poly_det)) {
+      CHECK(std::hypot(s.x0 - 650.0, s.y0 - 650.0) <= 501.0);
+      CHECK(std::hypot(s.x1 - 650.0, s.y1 - 650.0) <= 501.0);
+    }
+
+    hlr_det_opts.view_id = 75;
+    hlr_det_opts.tier = drawtool::ProjectionTier::HlrExact;
+    const auto ed2d_hlr_exact_det = work_dir / "det_hlr_exact_19.ed2d";
+    auto exact_det_res = drawtool::projectSceneToEd2d(in_mem_cached, hlr_det_opts, ed2d_hlr_exact_det, cancel);
+    CHECK(exact_det_res.ok && exact_det_res.segment_count > 0);
+    for (const auto& s : readEd2dSegments(ed2d_hlr_exact_det)) {
+      CHECK(std::hypot(s.x0 - 650.0, s.y0 - 650.0) <= 501.0);
+      CHECK(std::hypot(s.x1 - 650.0, s.y1 - 650.0) <= 501.0);
+    }
+  }
+
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()
             << " instances=" << reloaded.scene.instances.size()
             << " total_edges=" << written.total_edges

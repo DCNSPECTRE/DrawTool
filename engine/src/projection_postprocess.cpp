@@ -1460,9 +1460,48 @@ bool runSectionProjection(const CachedScene& scene,
   }
 
   // 3) Build shaded section triangles in raw section space and run Z-buffer hidden-line classification
+  const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                          !options.break_view.intervals.empty());
+  const bool preclip_detail =
+      !has_break && options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6;
   if (options.live_scene != nullptr && !cancel_flag.load(std::memory_order_relaxed)) {
     std::vector<RawShadeTri> tris;
     buildShadedTriangles(options, hidden_set, cancel_flag, tris, false, /*apply_post_clips=*/false);
+    if (preclip_detail) {
+      const double dcx = options.detail_clip.center_x_mm;
+      const double dcy = options.detail_clip.center_y_mm;
+      const double pad_r = options.detail_clip.radius_mm * 1.08;
+      const double pad_r2 = pad_r * pad_r;
+      std::vector<SegmentWithZ> clipped_z;
+      clipped_z.reserve(segs_z.size() / 4 + 16);
+      for (const auto& swz : segs_z) {
+        const auto& s = swz.seg;
+        const double dx = s.x1 - s.x0;
+        const double dy = s.y1 - s.y0;
+        const double fx = s.x0 - dcx;
+        const double fy = s.y0 - dcy;
+        const double a = dx * dx + dy * dy;
+        if (a < 1e-12) continue;
+        const double b = 2.0 * (fx * dx + fy * dy);
+        const double c = fx * fx + fy * fy - pad_r2;
+        const double disc = b * b - 4.0 * a * c;
+        if (disc < 0.0) continue;
+        const double sq = std::sqrt(std::max(0.0, disc));
+        const double t0 = std::max(0.0, (-b - sq) / (2.0 * a));
+        const double t1 = std::min(1.0, (-b + sq) / (2.0 * a));
+        if (t1 <= t0 + 1e-9) continue;
+        SegmentWithZ ns = swz;
+        ns.seg.x0 = s.x0 + t0 * dx;
+        ns.seg.y0 = s.y0 + t0 * dy;
+        ns.seg.x1 = s.x0 + t1 * dx;
+        ns.seg.y1 = s.y0 + t1 * dy;
+        ns.z0 = swz.z0 + t0 * (swz.z1 - swz.z0);
+        ns.z1 = swz.z0 + t1 * (swz.z1 - swz.z0);
+        clipped_z.push_back(ns);
+      }
+      segs_z.swap(clipped_z);
+      clipTrianglesDetailCircle(tris, {true, dcx, dcy, pad_r});
+    }
     if (!cancel_flag.load(std::memory_order_relaxed) && !tris.empty()) {
       classifyHiddenSegmentsWithZBuffer(segs_z, tris, out_segments);
     } else {
@@ -1478,6 +1517,28 @@ bool runSectionProjection(const CachedScene& scene,
   }
 
   out_cut_loops = stitchCutLoops(cut_groups);
+  if (preclip_detail && !out_cut_loops.empty()) {
+    const double dcx = options.detail_clip.center_x_mm;
+    const double dcy = options.detail_clip.center_y_mm;
+    const double r = options.detail_clip.radius_mm;
+    std::vector<CutSectionLoop> kept;
+    kept.reserve(out_cut_loops.size());
+    for (auto& loop : out_cut_loops) {
+      if (loop.points.empty()) continue;
+      double lminx = loop.points[0][0], lmaxx = loop.points[0][0];
+      double lminy = loop.points[0][1], lmaxy = loop.points[0][1];
+      for (const auto& p : loop.points) {
+        lminx = std::min(lminx, p[0]);
+        lmaxx = std::max(lmaxx, p[0]);
+        lminy = std::min(lminy, p[1]);
+        lmaxy = std::max(lmaxy, p[1]);
+      }
+      if (lmaxx >= dcx - r && lminx <= dcx + r && lmaxy >= dcy - r && lminy <= dcy + r) {
+        kept.push_back(std::move(loop));
+      }
+    }
+    out_cut_loops.swap(kept);
+  }
   out_cut_loops_json = serializeCutLoopsJson(out_cut_loops);
   return true;
 }

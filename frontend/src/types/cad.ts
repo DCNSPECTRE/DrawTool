@@ -267,6 +267,9 @@ export interface DimensionEntity {
   italic?: boolean;
   textColorRgba?: number;
   textStylePresetId?: string;
+  textOrientation?: "aligned" | "horizontal" | "vertical";
+  textFlipped?: boolean;
+  textRotationOffsetDeg?: number;
 }
 
 export type GdtCharacteristic =
@@ -528,6 +531,7 @@ export interface BomTable {
   title?: string;
   columnWidthsMm?: number[];
   columns?: BomTableColumn[];
+  rowHeightMm?: number;
   isCustom?: boolean;
   originMm: Point2DMm;
   rows: BomRow[];
@@ -576,6 +580,8 @@ export interface RevisionTable {
   sheetId: string;
   originMm: Point2DMm;
   rows: RevisionRow[];
+  colWidthsMm?: number[];
+  rowHeightMm?: number;
   fontFamily?: string;
   fontSizeMm?: number;
   bold?: boolean;
@@ -598,6 +604,8 @@ export interface HoleTable {
   viewId: number;
   originMm: Point2DMm;
   rows: HoleTableRow[];
+  colWidthsMm?: number[];
+  rowHeightMm?: number;
   fontFamily?: string;
   fontSizeMm?: number;
   bold?: boolean;

@@ -19,6 +19,7 @@ import type {
 } from "@/types/cad";
 import { applyRgbaOpacity, resolveEntityTextStyle, type EntityTextStyleOverrides } from "./textStyleResolver";
 import {
+  buildBomTableGrid,
   buildCenterlinePrimitives,
   buildCenterMarkPrimitives,
   buildDatumTagPrimitives,
@@ -34,7 +35,7 @@ import {
 } from "./annotationSymbols";
 import { buildLeaderNoteGeometry, buildRevisionCloudGeometry } from "./annotationGeometry";
 import { buildBreakLinesGeometry, buildDetailCalloutGeometry, buildSectionCalloutGeometry } from "./derivedViewGeometry";
-import { buildDimensionGeometry } from "./dimensionGeometry";
+import { buildDimensionGeometry, resolveDimensionTextAngleDeg } from "./dimensionGeometry";
 import { generateHatchLines } from "./hatchGeometry";
 import { buildCompassGeometry, buildScaleBarGeometry } from "./sheetAnnotationsGeometry";
 import {
@@ -451,22 +452,23 @@ export function buildExportOverlayPayload(
       if (table.sheetId !== activeSheet.id) continue;
       const bomStyle = resolveText("table", table);
       const bomRgba = bomStyle.colorRgba ?? COLOR_DARK;
+      const bomGrid = buildBomTableGrid(table);
       const cols =
         table.columns && table.columns.length > 0
-          ? table.columns
+          ? table.columns.map((c, ci) => ({ ...c, widthMm: bomGrid.colWidths[ci] ?? c.widthMm }))
           : [
-              { key: "itemNumber", header: "ITEM", widthMm: table.columnWidthsMm?.[0] ?? 14 },
-              { key: "partNumber", header: "PART NO.", widthMm: table.columnWidthsMm?.[1] ?? 34 },
-              { key: "description", header: "DESCRIPTION", widthMm: table.columnWidthsMm?.[2] ?? 48 },
-              { key: "material", header: "MATERIAL", widthMm: table.columnWidthsMm?.[3] ?? 30 },
-              { key: "quantity", header: "QTY", widthMm: table.columnWidthsMm?.[4] ?? 14 },
-              { key: "massKg", header: "MASS", widthMm: table.columnWidthsMm?.[5] ?? 18 },
+              { key: "itemNumber", header: "ITEM", widthMm: bomGrid.colWidths[0] ?? 14 },
+              { key: "partNumber", header: "PART NO.", widthMm: bomGrid.colWidths[1] ?? 34 },
+              { key: "description", header: "DESCRIPTION", widthMm: bomGrid.colWidths[2] ?? 48 },
+              { key: "material", header: "MATERIAL", widthMm: bomGrid.colWidths[3] ?? 30 },
+              { key: "quantity", header: "QTY", widthMm: bomGrid.colWidths[4] ?? 14 },
+              { key: "massKg", header: "MASS", widthMm: bomGrid.colWidths[5] ?? 18 },
             ];
-      const totalW = cols.reduce((a, b) => a + b.widthMm, 0);
-      const rowH = 6.5;
+      const totalW = bomGrid.width;
+      const rowH = bomGrid.rowHeight;
       const totalRows = table.rows.length + 1;
-      const x0 = table.originMm.x;
-      const yTop = table.originMm.y + totalRows * rowH;
+      const x0 = bomGrid.x0;
+      const yTop = bomGrid.yBottom + totalRows * rowH;
 
       polylines.push({
         points: rectToPolyline(x0, table.originMm.y, totalW, totalRows * rowH),
@@ -1042,6 +1044,7 @@ export function buildExportOverlayPayload(
     const dTx = txFor(dim.viewId);
     const dTs = tsFor(dim.viewId);
     const prim = buildDimensionGeometry(dim, ownerView);
+    const viewRotDeg = ownerView?.rotationDeg ?? 0;
     const dimStyle = resolveEntityTextStyle(doc.textSettings, "dimension", dim);
     const rgba = layer?.colorOverrideRgba ?? (mode === "sheet" ? COLOR_DARK : COLOR_ACCENT);
     const dimTextRgba = dimStyle.colorRgba ?? rgba;
@@ -1065,8 +1068,8 @@ export function buildExportOverlayPayload(
         cx,
         cy,
         radius: Math.max(0.05, dTs(a.radiusMm)),
-        startDeg: a.startDeg,
-        endDeg: a.endDeg,
+        startDeg: a.startDeg + viewRotDeg,
+        endDeg: a.endDeg + viewRotDeg,
         rgba,
         layerId: dim.layerId,
         lineweightMm: 0.18,
@@ -1090,7 +1093,7 @@ export function buildExportOverlayPayload(
         dim.fontSizeMm !== undefined
           ? dim.fontSizeMm
           : textHFor(dim.viewId, prim.text.heightMm),
-      rotationDeg: prim.text.rotationDeg,
+      rotationDeg: resolveDimensionTextAngleDeg(prim.text.rotationDeg, viewRotDeg, dim),
       align: prim.text.align,
       rgba: dimTextRgba,
       layerId: dim.layerId,

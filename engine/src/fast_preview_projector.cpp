@@ -239,8 +239,11 @@ class FastPreviewProjector final : public IProjector {
         }
 
         // Pre-clip to a padded detail circle before Z-buffer rasterization so the full 2048x2048
-        // depth buffer focuses on the detail region instead of the whole assembly
-        if (options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6) {
+        // depth buffer focuses on the detail region instead of the whole assembly.
+        // Skip when break compression is active because detail_clip coordinates are in compressed space.
+        const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                                !options.break_view.intervals.empty());
+        if (!has_break && options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6) {
           const double dcx = options.detail_clip.center_x_mm;
           const double dcy = options.detail_clip.center_y_mm;
           const double pad_r = options.detail_clip.radius_mm * 1.08;
@@ -292,12 +295,13 @@ class FastPreviewProjector final : public IProjector {
       }
     }
 
-    // Apply detail circular clip and break compression identically to both edges and shaded faces
-    detail::clipSegmentsDetailCircle(all_segments, options.detail_clip);
+    // Apply break compression BEFORE detail circular clip so detail views taken on a break view
+    // clip accurately against the break-compressed coordinates.
     detail::applyBreakViewCompression(all_segments, options.break_view);
+    detail::clipSegmentsDetailCircle(all_segments, options.detail_clip);
     if (built_shade) {
-      detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
       detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
+      detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
     }
 
     const auto t_end = std::chrono::steady_clock::now();
