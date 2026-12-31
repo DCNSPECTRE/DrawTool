@@ -374,6 +374,94 @@ export function createIndustrialA1DrawingTemplate(): TitleBlockTemplate {
     { x0Mm: 795, y0Mm: 0, x1Mm: 795, y1Mm: 14, lineweightMm: 0.3 },
   ];
 
+  const revSigCols: Array<{ key: string; xMm: number }> = [
+    { key: "drn", xMm: 363 },
+    { key: "chk", xMm: 381 },
+    { key: "sup", xMm: 399 },
+    { key: "des", xMm: 417 },
+    { key: "dap", xMm: 435 },
+    { key: "pap", xMm: 453 },
+    { key: "fmg", xMm: 471 },
+  ];
+
+  const refTableFields: TitleBlockField[] = [];
+  const revTableFields: TitleBlockField[] = [];
+  const totalDataRows = revRowYs.length + 1; // 7 rows from y = 7.0 up to y = 52.0
+  for (let row = 1; row <= totalDataRows; row++) {
+    const rowBottom = row === 1 ? 7.0 : revRowYs[row - 2];
+    const rowTop = row <= revRowYs.length ? revRowYs[row - 1] : 52.0;
+    const rowH = Number((rowTop - rowBottom).toFixed(2));
+    const textY = Number((rowBottom + 1.8).toFixed(2));
+
+    refTableFields.push(
+      {
+        key: `ref_${row}_drg`,
+        templateText: "",
+        xMm: 3,
+        yMm: textY,
+        fontSizeMm: 2.2,
+        align: "left",
+        widthMm: 58,
+        heightMm: rowH,
+      },
+      {
+        key: `ref_${row}_title`,
+        templateText: "",
+        xMm: 65,
+        yMm: textY,
+        fontSizeMm: 2.2,
+        align: "left",
+        widthMm: 118,
+        heightMm: rowH,
+      }
+    );
+
+    revTableFields.push(
+      {
+        key: `rev_${row}`,
+        templateText: row === 1 ? "{{revision}}" : "",
+        xMm: 192,
+        yMm: textY,
+        fontSizeMm: 2.2,
+        align: "center",
+        widthMm: 12,
+        heightMm: rowH,
+      },
+      {
+        key: `rev_${row}_date`,
+        templateText: row === 1 ? "{{date}}" : "",
+        xMm: 208,
+        yMm: textY,
+        fontSizeMm: 2.0,
+        align: "center",
+        widthMm: 20,
+        heightMm: rowH,
+      },
+      {
+        key: `rev_${row}_desc`,
+        templateText: row === 1 ? "ISSUED FOR 50% DESIGN REVIEW" : "",
+        xMm: 220,
+        yMm: textY,
+        fontSizeMm: 2.2,
+        align: "left",
+        widthMm: 132,
+        heightMm: rowH,
+      },
+      ...revSigCols.map(
+        (col): TitleBlockField => ({
+          key: `rev_${row}_${col.key}`,
+          templateText: "",
+          xMm: col.xMm,
+          yMm: textY,
+          fontSizeMm: 2.1,
+          align: "center",
+          widthMm: 18,
+          heightMm: rowH,
+        })
+      )
+    );
+  }
+
   return {
     id: "industrial-a1-modular",
     name: "Industrial A1 — Modular Column Layout (12×8)",
@@ -417,6 +505,8 @@ export function createIndustrialA1DrawingTemplate(): TitleBlockTemplate {
       // Reference Drawings Headers
       { key: "ref_drg_hdr", templateText: "REF. DRG No.", xMm: 31, yMm: 2.2, fontSizeMm: 2.3, align: "center", bold: true },
       { key: "ref_title_hdr", templateText: "TITLE", xMm: 124, yMm: 2.2, fontSizeMm: 2.3, align: "center", bold: true },
+      // Reference Drawings Data Rows (Rows 1–7, bottom to top)
+      ...refTableFields,
       // Revision Table Headers
       { key: "rev_hdr", templateText: "REV", xMm: 192, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
       { key: "date_hdr", templateText: "DATE", xMm: 208, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
@@ -428,10 +518,8 @@ export function createIndustrialA1DrawingTemplate(): TitleBlockTemplate {
       { key: "dap_hdr", templateText: "DAP", xMm: 435, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
       { key: "pap_hdr", templateText: "PAP", xMm: 453, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
       { key: "fmg_hdr", templateText: "FMG", xMm: 471, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
-      // Revision Row 1
-      { key: "rev_1", templateText: "{{revision}}", xMm: 192, yMm: 8.8, fontSizeMm: 2.2, align: "center" },
-      { key: "rev_1_date", templateText: "{{date}}", xMm: 208, yMm: 8.8, fontSizeMm: 2.0, align: "center" },
-      { key: "rev_1_desc", templateText: "ISSUED FOR 50% DESIGN REVIEW", xMm: 220, yMm: 8.8, fontSizeMm: 2.2, align: "left" },
+      // Revision & Signature Data Rows (Rows 1–7, bottom to top)
+      ...revTableFields,
       // Logo Slot 1 Placeholder
       { key: "logo_1_placeholder", templateText: "LOGO HERE", xMm: 518, yMm: 24, fontSizeMm: 4.0, align: "center", bold: true },
       // North Box
@@ -450,7 +538,7 @@ export function createIndustrialA1DrawingTemplate(): TitleBlockTemplate {
       },
       // Right Title Block
       { key: "vendor_drg_hdr", templateText: "VENDOR DRG No", xMm: 651, yMm: 67.2, fontSizeMm: 2.2, align: "left" },
-      { key: "vendor_drg_no", templateText: "", xMm: 651, yMm: 57.5, fontSizeMm: 2.8, align: "left" },
+      { key: "vendor_drg_no", templateText: "", xMm: 651, yMm: 57.5, fontSizeMm: 2.8, align: "left", widthMm: 76, heightMm: 10 },
       { key: "logo_2_placeholder", templateText: "LOGO HERE", xMm: 771.5, yMm: 60.0, fontSizeMm: 3.4, align: "center", bold: true },
       { key: "site_banner", templateText: "{{project.name}}", xMm: 730.5, yMm: 45.8, fontSizeMm: 3.1, align: "center", bold: true },
       {

@@ -2528,6 +2528,7 @@ export function VectorOverlayLayer({
               );
             })()}
             {sheetLayout.titleBlockTexts.map((tt, i) => {
+              if (!tt.label && !tt.text.trim()) return null;
               const anchor =
                 tt.align === "center" ? "middle" : tt.align === "right" ? "end" : "start";
               const tbStyle = resolveEntityTextStyle(doc.textSettings, "titleBlock", {
@@ -2553,21 +2554,23 @@ export function VectorOverlayLayer({
                       {tt.label}
                     </text>
                   )}
-                  {lines.map((ln, li) => (
-                    <text
-                      key={`tt-${i}-${li}`}
-                      x={toSx(tt.x)}
-                      y={toSy(tt.y - li * stepMm)}
-                      fill={tt.rgba ? rgbaToCss(tt.rgba) : tbStyle.colorRgba !== undefined ? rgbaToCss(tbStyle.colorRgba) : "#0f172a"}
-                      fontSize={fs}
-                      textAnchor={anchor}
-                      fontFamily={tbStyle.fontFamily}
-                      fontWeight={tt.bold || tbStyle.bold ? 700 : 400}
-                      fontStyle={tbStyle.italic ? "italic" : undefined}
-                    >
-                      {ln}
-                    </text>
-                  ))}
+                  {lines.map((ln, li) =>
+                    !ln ? null : (
+                      <text
+                        key={`tt-${i}-${li}`}
+                        x={toSx(tt.x)}
+                        y={toSy(tt.y - li * stepMm)}
+                        fill={tt.rgba ? rgbaToCss(tt.rgba) : tbStyle.colorRgba !== undefined ? rgbaToCss(tbStyle.colorRgba) : "#0f172a"}
+                        fontSize={fs}
+                        textAnchor={anchor}
+                        fontFamily={tbStyle.fontFamily}
+                        fontWeight={tt.bold || tbStyle.bold ? 700 : 400}
+                        fontStyle={tbStyle.italic ? "italic" : undefined}
+                      >
+                        {ln}
+                      </text>
+                    )
+                  )}
                 </g>
               );
             })}

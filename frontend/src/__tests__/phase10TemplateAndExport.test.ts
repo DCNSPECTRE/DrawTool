@@ -237,4 +237,109 @@ describe("Phase 10: Industrial A1 modular template & export options", () => {
     expect(payload.lines.length).toBeGreaterThan(20);
     expect(payload.polygons.length).toBeGreaterThan(0);
   });
+
+  it("provides editable bounded fields for all 7 rows of Drawing Reference and Revision/Signature tables plus vendor_drg_no", () => {
+    const tpl = createIndustrialA1DrawingTemplate();
+    const byKey = new Map(tpl.fields.map((f) => [f.key, f]));
+    const sigCols = ["drn", "chk", "sup", "des", "dap", "pap", "fmg"];
+
+    let prevRefY = -1;
+    let prevRevY = -1;
+    let totalTableCells = 0;
+
+    for (let r = 1; r <= 7; r++) {
+      const refDrg = byKey.get(`ref_${r}_drg`);
+      const refTitle = byKey.get(`ref_${r}_title`);
+      expect(refDrg).toBeDefined();
+      expect(refTitle).toBeDefined();
+      expect(refDrg!.widthMm).toBeGreaterThan(0);
+      expect(refDrg!.heightMm).toBeGreaterThan(0);
+      expect(refTitle!.widthMm).toBeGreaterThan(0);
+      expect(refTitle!.heightMm).toBeGreaterThan(0);
+      expect(refDrg!.yMm).toBeGreaterThan(prevRefY);
+      prevRefY = refDrg!.yMm;
+      totalTableCells += 2;
+
+      const rev = byKey.get(`rev_${r}`);
+      const revDate = byKey.get(`rev_${r}_date`);
+      const revDesc = byKey.get(`rev_${r}_desc`);
+      expect(rev).toBeDefined();
+      expect(revDate).toBeDefined();
+      expect(revDesc).toBeDefined();
+      expect(rev!.widthMm).toBeGreaterThan(0);
+      expect(rev!.heightMm).toBeGreaterThan(0);
+      expect(revDate!.widthMm).toBeGreaterThan(0);
+      expect(revDesc!.widthMm).toBeGreaterThan(0);
+      expect(rev!.yMm).toBeGreaterThan(prevRevY);
+      prevRevY = rev!.yMm;
+      totalTableCells += 3;
+
+      for (const sig of sigCols) {
+        const cell = byKey.get(`rev_${r}_${sig}`);
+        expect(cell).toBeDefined();
+        expect(cell!.widthMm).toBeGreaterThan(0);
+        expect(cell!.heightMm).toBeGreaterThan(0);
+        totalTableCells += 1;
+      }
+    }
+
+    expect(totalTableCells).toBe(84);
+    expect(byKey.get("ref_7_drg")!.yMm).toBeCloseTo(47.2, 2);
+    expect(byKey.get("rev_7_fmg")!.yMm).toBeCloseTo(47.2, 2);
+    expect(byKey.get("vendor_drg_no")?.widthMm).toBeGreaterThan(0);
+    expect(byKey.get("vendor_drg_no")?.heightMm).toBeGreaterThan(0);
+  });
+
+  it("propagates edited row-7 cells to layout, export, and JSON round-trip while omitting empty cells from export", () => {
+    const ds = useDocumentStore.getState();
+    const sheet = ds.doc.sheets[0];
+    const tpl = createIndustrialA1DrawingTemplate();
+    const setField = (key: string, value: string) => {
+      const f = tpl.fields.find((it) => it.key === key);
+      if (f) f.templateText = value;
+    };
+    setField("ref_7_drg", "DWG-REF-007");
+    setField("ref_7_title", "UPPER REF TITLE");
+    setField("rev_7", "G");
+    setField("rev_7_desc", "TOP ROW ISSUED FOR CONSTRUCTION");
+    setField("rev_7_drn", "JD");
+    setField("rev_7_fmg", "MK");
+
+    const parsed = parseTitleBlockTemplate(serializeTitleBlockTemplate(tpl));
+    expect(parsed.fields.find((f) => f.key === "ref_7_drg")?.templateText).toBe("DWG-REF-007");
+    expect(parsed.fields.find((f) => f.key === "ref_7_drg")?.widthMm).toBe(58);
+    expect(parsed.fields.find((f) => f.key === "rev_7_fmg")?.templateText).toBe("MK");
+    expect(parsed.fields.find((f) => f.key === "rev_7_fmg")?.heightMm).toBeCloseTo(6.6, 2);
+
+    ds.updateSheet(sheet.id, {
+      paperStandard: "ISO_A1",
+      widthMm: PAPER_DIMENSIONS_MM.ISO_A1.widthMm,
+      heightMm: PAPER_DIMENSIONS_MM.ISO_A1.heightMm,
+    });
+    ds.applyTitleBlockTemplate(sheet.id, parsed, true);
+
+    const updatedSheet = useDocumentStore.getState().doc.sheets[0];
+    const layout = computeSheetLayout(updatedSheet, {
+      projectName: "PUMP STATION",
+      author: "QA",
+      revision: "A",
+      documentDateIso: "2026-12-31",
+      sheets: [updatedSheet],
+    });
+    const layoutTexts = layout.titleBlockTexts.map((t) => t.text);
+    for (const val of ["DWG-REF-007", "UPPER REF TITLE", "G", "TOP ROW ISSUED FOR CONSTRUCTION", "JD", "MK"]) {
+      expect(layoutTexts).toContain(val);
+    }
+
+    const payload = buildExportOverlayPayload(useDocumentStore.getState().doc, {
+      mode: "sheet",
+      activeSheetId: sheet.id,
+      activeViewId: 1,
+    });
+    const exportTexts = payload.texts.map((t) => t.text);
+    for (const val of ["DWG-REF-007", "UPPER REF TITLE", "G", "TOP ROW ISSUED FOR CONSTRUCTION", "JD", "MK"]) {
+      expect(exportTexts).toContain(val);
+    }
+    expect(exportTexts.some((t) => t.trim() === "")).toBe(false);
+  });
 });

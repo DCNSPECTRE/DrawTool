@@ -451,7 +451,7 @@ export function computeSheetLayout(
       ? Math.min(borderH * 0.55, Math.max(0, tb.viewportBottomReserveMm * scaleY))
       : tbH;
   const reserveRight = rightColumnRect ? rightColumnRect.width : 0;
-  const bottomPad = tb.viewportBottomReserveMm !== undefined ? 14 : 6;
+  const bottomPad = tb.viewportBottomReserveMm !== undefined ? 18 : 6;
   const viewportRect: SheetRectMm = {
     x: borderX + 6,
     y: borderY + reserveBottom + bottomPad,

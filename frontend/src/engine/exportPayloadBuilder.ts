@@ -538,7 +538,7 @@ export function buildExportOverlayPayload(
       const splitLines = tt.text.replace(/\r\n/g, "\n").split("\n");
       const stepMm = tt.heightMm * 1.55;
       splitLines.forEach((ln, li) => {
-        if (!ln && splitLines.length > 1) return;
+        if (!ln.trim()) return;
         texts.push({
           x: tt.x,
           y: tt.y - li * stepMm,
