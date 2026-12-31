@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { buildSectionViewMatrix } from "@/engine/derivedViewGeometry";
 import { geometryStore } from "@/engine/geometryStore";
 import {
   computeDetailFrameSizeForScale,
@@ -39,6 +40,7 @@ const LINEWEIGHTS: IsoLineweightMm[] = [0.13, 0.18, 0.25, 0.35, 0.5, 0.7, 1.0, 1
 export interface PropertyInspectorProps {
   onChangeOrientation?: (orientation: StandardViewOrientation) => void;
   onChangeTier?: (tier: ProjectionTier) => void;
+  onReprojectView?: (viewId: number) => void;
 }
 
 function rgbaToHex(rgba: number): string {
@@ -59,6 +61,7 @@ function hexToRgba(hex: string): number {
 export function PropertyInspector({
   onChangeOrientation,
   onChangeTier,
+  onReprojectView,
 }: PropertyInspectorProps = {}) {
   const doc = useDocumentStore((s) => s.doc);
   const updateDimension = useDocumentStore((s) => s.updateDimension);
@@ -1523,25 +1526,80 @@ export function PropertyInspector({
             ))}
           </select>
         </label>
-        <label className="insp-row">
-          Orient
-          <select
-            value={inspectedView.orientation ?? "top"}
-            onChange={(e) => {
-              const orientation = e.target.value as StandardViewOrientation;
-              if (onChangeOrientation) {
-                onChangeOrientation(orientation);
-              } else {
-                setViewOrientation(inspectedView.id, orientation, getViewPresetMatrix(orientation));
-              }
-            }}
-          >
-            {(Object.keys(STANDARD_VIEW_PRESETS) as StandardPresetKey[]).map((o) => (
-              <option key={o} value={o}>{STANDARD_VIEW_PRESETS[o].label}</option>
-            ))}
-            {inspectedView.orientation === "custom" && <option value="custom">Custom</option>}
-          </select>
-        </label>
+        {!inspectedView.kind.startsWith("section") ? (
+          <label className="insp-row">
+            Orient
+            <select
+              value={inspectedView.orientation ?? "top"}
+              onChange={(e) => {
+                const orientation = e.target.value as StandardViewOrientation;
+                if (onChangeOrientation) {
+                  onChangeOrientation(orientation);
+                } else {
+                  setViewOrientation(inspectedView.id, orientation, getViewPresetMatrix(orientation));
+                }
+              }}
+            >
+              {(Object.keys(STANDARD_VIEW_PRESETS) as StandardPresetKey[]).map((o) => (
+                <option key={o} value={o}>{STANDARD_VIEW_PRESETS[o].label}</option>
+              ))}
+              {inspectedView.orientation === "custom" && <option value="custom">Custom</option>}
+            </select>
+          </label>
+        ) : (
+          <div className="insp-style-section">
+            <div className="insp-sub-title">Section Options</div>
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={Boolean(inspectedView.sectionFlip)}
+                onChange={(e) => {
+                  const nextFlip = e.target.checked;
+                  const parent =
+                    inspectedView.parentViewId !== undefined
+                      ? doc.views.find((v) => v.id === inspectedView.parentViewId)
+                      : undefined;
+                  const updatedMatrix =
+                    inspectedView.cuttingPlanePolyline && inspectedView.cuttingPlanePolyline.length >= 2
+                      ? buildSectionViewMatrix(
+                          parent?.viewMatrix ?? getViewPresetMatrix(parent?.orientation ?? "top"),
+                          inspectedView.cuttingPlanePolyline,
+                          nextFlip
+                        )
+                      : undefined;
+                  updateView(inspectedView.id, {
+                    sectionFlip: nextFlip,
+                    ...(updatedMatrix ? { viewMatrix: updatedMatrix } : {}),
+                  });
+                  onReprojectView?.(inspectedView.id);
+                }}
+              />
+              Flip Section Direction
+            </label>
+            <label className="insp-row">
+              Depth (mm)
+              <input
+                type="number"
+                placeholder="(unbounded)"
+                value={inspectedView.sectionDepthMm ?? ""}
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  const depth = raw === "" ? undefined : Math.max(0, Number(raw) || 0);
+                  updateView(inspectedView.id, {
+                    sectionDepthMm: depth && depth > 0 ? depth : undefined,
+                  });
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => onReprojectView?.(inspectedView.id)}
+            >
+              Re-project Section
+            </button>
+          </div>
+        )}
         <label className="insp-row">
           Tier
           <select
@@ -1681,6 +1739,33 @@ export function PropertyInspector({
             Border
           </label>
         </div>
+        {((inspectedView.labelOffsetMm &&
+          Math.hypot(inspectedView.labelOffsetMm.x, inspectedView.labelOffsetMm.y) > 0.05) ||
+          (inspectedView.calloutLabelOffsetMm &&
+            Math.hypot(inspectedView.calloutLabelOffsetMm.x, inspectedView.calloutLabelOffsetMm.y) > 0.05)) && (
+          <div className="insp-btn-row">
+            {inspectedView.labelOffsetMm &&
+              Math.hypot(inspectedView.labelOffsetMm.x, inspectedView.labelOffsetMm.y) > 0.05 && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => updateView(inspectedView.id, { labelOffsetMm: undefined })}
+                >
+                  Reset Label Pos
+                </button>
+              )}
+            {inspectedView.calloutLabelOffsetMm &&
+              Math.hypot(inspectedView.calloutLabelOffsetMm.x, inspectedView.calloutLabelOffsetMm.y) > 0.05 && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => updateView(inspectedView.id, { calloutLabelOffsetMm: undefined })}
+                >
+                  Reset Callout Pos
+                </button>
+              )}
+          </div>
+        )}
         <div className="insp-meta">
           <div>Kind: {inspectedView.kind} · Angle: {doc.projectionStandard === "first_angle" ? "1st" : "3rd"}</div>
           <div>Sketches: {doc.sketchEntities.length} · Dims: {doc.dimensions.length}</div>

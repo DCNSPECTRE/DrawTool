@@ -311,4 +311,143 @@ describe("Phase 8 — view rendering, alignment, section, detail & break", () =>
     expect(payload.polygons.length).toBeGreaterThan(0);
     expect(payload.polylines.some((pl) => pl.points.length === 6 && pl.rgba === 0xff0f172a)).toBe(true);
   });
+
+  it("persists labelOffsetMm and calloutLabelOffsetMm across undo/redo, serialization, and vector exports", () => {
+    const store = useDocumentStore.getState();
+    const sheetId = store.doc.activeSheetId;
+    const baseId = store.doc.activeViewId;
+    store.updateView(baseId, {
+      viewportRectMm: { x: 40, y: 120, width: 120, height: 100 },
+    });
+    const detId = store.addView({
+      sheetId,
+      parentViewId: baseId,
+      name: "Detail B",
+      label: "B",
+      kind: "detail",
+      orientation: "top",
+      projectionTier: "FastPreview",
+      scale: 0.02,
+      originMm: { x: 0, y: 0 },
+      viewMatrix: getViewPresetMatrix("top"),
+      zCut: { enabled: false, zMinMm: 0, zMaxMm: 1000, cutFillHatchPattern: "ANSI31", cutFillRgba: 0xff0f172a },
+      viewportRectMm: { x: 220, y: 130, width: 80, height: 80 },
+      detailCenterMm: { x: 5000, y: 2500 },
+      detailRadiusMm: 1000,
+      showLabel: true,
+    });
+
+    const viewBboxes = new Map<number, [number, number, number, number]>([
+      [baseId, [0, 0, 10000, 5000]],
+      [detId, [4000, 1500, 6000, 3500]],
+    ]);
+    const before = buildExportOverlayPayload(useDocumentStore.getState().doc, {
+      mode: "sheet",
+      activeSheetId: sheetId,
+      activeViewId: detId,
+      modelBbox2d: [4000, 1500, 6000, 3500],
+      viewBboxes,
+    });
+    const findDetailCallout = (texts: typeof before.texts) =>
+      texts.find((t) => t.text.startsWith("B / ")) ??
+      texts.find((t) => t.text === "B" && t.align === "left");
+    const baseDetCaption = before.texts.find((t) => t.text === "DETAIL B")!;
+    const baseDetCallout = findDetailCallout(before.texts)!;
+    expect(baseDetCaption).toBeDefined();
+    expect(baseDetCallout).toBeDefined();
+
+    // Update offsets and verify undo/redo
+    store.updateView(detId, {
+      labelOffsetMm: { x: 25, y: -12 },
+      calloutLabelOffsetMm: { x: 18, y: 14 },
+    });
+    const updated = useDocumentStore.getState().doc.views.find((v) => v.id === detId)!;
+    expect(updated.labelOffsetMm).toEqual({ x: 25, y: -12 });
+    expect(updated.calloutLabelOffsetMm).toEqual({ x: 18, y: 14 });
+
+    // Check serialized round-trip
+    const json = useDocumentStore.getState().serializeDocument();
+    useDocumentStore.getState().resetForTests();
+    useDocumentStore.getState().hydrateDocument(json);
+    const rehydrated = useDocumentStore.getState().doc.views.find((v) => v.id === detId)!;
+    expect(rehydrated.labelOffsetMm).toEqual({ x: 25, y: -12 });
+    expect(rehydrated.calloutLabelOffsetMm).toEqual({ x: 18, y: 14 });
+
+    // Check exported coordinates shift by exact mm offset
+    const after = buildExportOverlayPayload(useDocumentStore.getState().doc, {
+      mode: "sheet",
+      activeSheetId: sheetId,
+      activeViewId: detId,
+      modelBbox2d: [4000, 1500, 6000, 3500],
+      viewBboxes,
+    });
+    const afterDetCaption = after.texts.find((t) => t.text === "DETAIL B")!;
+    const afterDetCallout = findDetailCallout(after.texts)!;
+    expect(afterDetCaption.x).toBeCloseTo(baseDetCaption.x + 25, 4);
+    expect(afterDetCaption.y).toBeCloseTo(baseDetCaption.y - 12, 4);
+    expect(afterDetCallout.x).toBeCloseTo(baseDetCallout.x + 18, 4);
+    expect(afterDetCallout.y).toBeCloseTo(baseDetCallout.y + 14, 4);
+
+    // Undo/Redo check on fresh update
+    useDocumentStore.getState().updateView(detId, { labelOffsetMm: undefined });
+    expect(useDocumentStore.getState().doc.views.find((v) => v.id === detId)!.labelOffsetMm).toBeUndefined();
+    useDocumentStore.getState().undo();
+    expect(useDocumentStore.getState().doc.views.find((v) => v.id === detId)!.labelOffsetMm).toEqual({ x: 25, y: -12 });
+  });
+
+  it("materializes viewportRectMm when scaling or resizing a view whose viewportRectMm is undefined", () => {
+    const store = useDocumentStore.getState();
+    const vid = store.doc.activeViewId;
+    expect(store.doc.views.find((v) => v.id === vid)!.viewportRectMm).toBeUndefined();
+
+    store.setViewScaleAndResize(vid, 0.01, [0, 0, 20000, 10000]);
+    const rect1 = useDocumentStore.getState().doc.views.find((v) => v.id === vid)!.viewportRectMm;
+    expect(rect1).toBeDefined();
+    expect(rect1!.width).toBeGreaterThan(rect1!.height);
+
+    store.updateView(vid, { viewportRectMm: undefined });
+    store.resizeViewFrameToGeometry(vid, [0, 0, 10000, 20000]);
+    const rect2 = useDocumentStore.getState().doc.views.find((v) => v.id === vid)!.viewportRectMm;
+    expect(rect2).toBeDefined();
+    expect(rect2!.height).toBeGreaterThan(rect2!.width);
+  });
+
+  it("snaps SectionViewTool using fallback parent rect, ignores <2.5mm drift, and previews arrows", () => {
+    const tool = new SectionViewTool();
+    const created: Array<Omit<DrawingView, "id">> = [];
+    const fallbackRect = { x: 100, y: 120, width: 160, height: 100 }; // center (180, 170)
+    const ctx: ToolContext = {
+      setMeasuredDistanceMm: () => {},
+      selectEntity: () => {},
+      hitTestEntity: () => null,
+      getActiveViewId: () => 1,
+      getActiveSheetId: () => useDocumentStore.getState().doc.activeSheetId,
+      getWorkspaceMode: () => "sheet",
+      getActiveViewRectMm: () => fallbackRect,
+      getModelBbox2d: () => [0, 0, 10000, 6000],
+      createDerivedView: (v) => {
+        created.push(v);
+        return 101;
+      },
+    };
+    const evBase = { screenX: 0, screenY: 0, shiftKey: false, ctrlKey: false, metaKey: false };
+    tool.onActivate(ctx);
+    tool.onPointerDown({ ...evBase, button: 0, worldMm: { x: 0, y: 3000 }, sheetMm: { x: 110, y: 170 } }, ctx);
+    tool.onPointerDown({ ...evBase, button: 0, worldMm: { x: 10000, y: 3000 }, sheetMm: { x: 250, y: 170 } }, ctx);
+    // Micro-drift click within 2.5 mm on sheet should NOT add a 3rd offset vertex
+    tool.onPointerDown({ ...evBase, button: 0, worldMm: { x: 10050, y: 3050 }, sheetMm: { x: 251.2, y: 171.0 } }, ctx);
+    tool.onDoubleClick({ ...evBase, button: 0, worldMm: { x: 10050, y: 3050 }, sheetMm: { x: 251.2, y: 171.0 } }, ctx);
+    tool.onPointerMove({ ...evBase, button: 0, worldMm: { x: 195, y: 310 }, sheetMm: { x: 195, y: 310 } });
+
+    const previews = tool.getPreviewAnnotations();
+    expect(previews.length).toBeGreaterThanOrEqual(7); // cutting line + 2 arrows (line+head) + align guide + ghost box + label
+
+    tool.onPointerDown({ ...evBase, button: 0, worldMm: { x: 195, y: 310 }, sheetMm: { x: 195, y: 310 } }, ctx);
+    expect(created.length).toBe(1);
+    expect(created[0].kind).toBe("section_full");
+    expect(created[0].cuttingPlanePolyline?.length).toBe(2);
+    expect(created[0].alignmentLocked).toBe(true);
+    const vr = created[0].viewportRectMm!;
+    expect(vr.x + vr.width * 0.5).toBeCloseTo(180, 1);
+  });
 });

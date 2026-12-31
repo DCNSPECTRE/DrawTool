@@ -225,6 +225,45 @@ class FastPreviewProjector final : public IProjector {
         detail::buildShadedTriangles(options, hidden_set, cancel_flag, shaded_tris,
                                      false, /*apply_post_clips=*/false);
         built_shade = true;
+
+        // Pre-clip to a padded detail circle before Z-buffer rasterization so the full 2048x2048
+        // depth buffer focuses on the detail region instead of the whole assembly
+        if (options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6) {
+          const double dcx = options.detail_clip.center_x_mm;
+          const double dcy = options.detail_clip.center_y_mm;
+          const double pad_r = options.detail_clip.radius_mm * 1.08;
+          const double pad_r2 = pad_r * pad_r;
+          std::vector<detail::SegmentWithZ> clipped_z;
+          clipped_z.reserve(segs_z.size() / 4 + 16);
+          for (const auto& swz : segs_z) {
+            const auto& s = swz.seg;
+            const double dx = s.x1 - s.x0;
+            const double dy = s.y1 - s.y0;
+            const double fx = s.x0 - dcx;
+            const double fy = s.y0 - dcy;
+            const double a = dx * dx + dy * dy;
+            if (a < 1e-12) continue;
+            const double b = 2.0 * (fx * dx + fy * dy);
+            const double c = fx * fx + fy * fy - pad_r2;
+            const double disc = b * b - 4.0 * a * c;
+            if (disc < 0.0) continue;
+            const double sq = std::sqrt(std::max(0.0, disc));
+            const double t0 = std::max(0.0, (-b - sq) / (2.0 * a));
+            const double t1 = std::min(1.0, (-b + sq) / (2.0 * a));
+            if (t1 <= t0 + 1e-9) continue;
+            detail::SegmentWithZ ns = swz;
+            ns.seg.x0 = s.x0 + t0 * dx;
+            ns.seg.y0 = s.y0 + t0 * dy;
+            ns.seg.x1 = s.x0 + t1 * dx;
+            ns.seg.y1 = s.y0 + t1 * dy;
+            ns.z0 = swz.z0 + t0 * (swz.z1 - swz.z0);
+            ns.z1 = swz.z0 + t1 * (swz.z1 - swz.z0);
+            clipped_z.push_back(ns);
+          }
+          segs_z.swap(clipped_z);
+          detail::clipTrianglesDetailCircle(shaded_tris, {true, dcx, dcy, pad_r});
+        }
+
         if (!cancel_flag.load(std::memory_order_relaxed) && !shaded_tris.empty()) {
           detail::classifyHiddenSegmentsWithZBuffer(segs_z, shaded_tris, all_segments);
         } else {

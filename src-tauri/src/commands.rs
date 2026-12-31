@@ -533,7 +533,7 @@ pub async fn write_text_file(path: String, content: String) -> Result<(), String
     .map_err(|e| e.to_string())?
 }
 
-const MAX_SHADE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SHADE_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[tauri::command]
 pub async fn read_shade_binary(ed2d_path: String) -> Result<Response, String> {
@@ -546,7 +546,7 @@ pub async fn read_shade_binary(ed2d_path: String) -> Result<Response, String> {
             .map_err(|e| format!("Failed to stat '{}': {e}", shade_path.display()))?;
         if meta.len() > MAX_SHADE_FILE_BYTES {
             return Err(format!(
-                "Shade companion '{}' exceeds 64 MB limit ({} bytes)",
+                "Shade companion '{}' exceeds 128 MB limit ({} bytes)",
                 shade_path.display(),
                 meta.len()
             ));

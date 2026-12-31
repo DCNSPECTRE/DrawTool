@@ -49,6 +49,7 @@ export class SectionViewTool implements ICadTool {
   private placeSheetMm: Point2DMm | null = null;
   private pendingLabel = "A";
   private pendingParent: DrawingView | null = null;
+  private pendingParentRect: { x: number; y: number; width: number; height: number } | null = null;
   private pendingFlip = false;
   private lastAutoSide: boolean | null = null;
   private lastShiftKey = false;
@@ -69,6 +70,7 @@ export class SectionViewTool implements ICadTool {
     this.current = null;
     this.placeSheetMm = null;
     this.pendingParent = null;
+    this.pendingParentRect = null;
     this.lastAutoSide = null;
     this.lastShiftKey = false;
   }
@@ -83,6 +85,7 @@ export class SectionViewTool implements ICadTool {
     this.current = null;
     this.placeSheetMm = null;
     this.pendingParent = null;
+    this.pendingParentRect = null;
     this.pendingFlip = false;
     this.lastAutoSide = null;
     this.lastShiftKey = false;
@@ -94,12 +97,13 @@ export class SectionViewTool implements ICadTool {
     alignmentLocked: boolean;
     projectionDirection?: "above" | "below" | "left" | "right";
   } {
-    const pRect = this.pendingParent?.viewportRectMm;
+    const pRect = this.pendingParent?.viewportRectMm ?? this.pendingParentRect;
     if (this.points.length !== 2 || !pRect || this.lastShiftKey) {
       return { center: ptSheet, alignmentLocked: false };
     }
-    const p0 = this.points[0];
-    const p1 = this.points[1];
+    const orientPts = this.cutSheetPoints.length === 2 ? this.cutSheetPoints : this.points;
+    const p0 = orientPts[0];
+    const p1 = orientPts[1];
     const dx = Math.abs(p1.x - p0.x);
     const dy = Math.abs(p1.y - p0.y);
     const pcx = pRect.x + pRect.width * 0.5;
@@ -168,6 +172,7 @@ export class SectionViewTool implements ICadTool {
     this.phase = "place";
     this.pendingLabel = label;
     this.pendingParent = parent ?? null;
+    this.pendingParentRect = parent?.viewportRectMm ?? ctx.getActiveViewRectMm?.() ?? null;
     this.pendingFlip = false;
     this.lastAutoSide = null;
     this.pendingBbox = ctx.getModelBbox2d?.(parent?.id) ?? null;
@@ -257,6 +262,13 @@ export class SectionViewTool implements ICadTool {
       return;
     }
     if (ev.button !== 0) return;
+    // Ignore accidental double-click micro-drift (< 2.5 mm on sheet) so 2-point cuts stay section_full
+    if (this.cutSheetPoints.length >= 2 && ev.sheetMm) {
+      const prevSheet = this.cutSheetPoints[this.cutSheetPoints.length - 1];
+      if (Math.hypot(ev.sheetMm.x - prevSheet.x, ev.sheetMm.y - prevSheet.y) < 2.5) {
+        return;
+      }
+    }
     const last = this.points[this.points.length - 1];
     if (!last || Math.hypot(ev.worldMm.x - last.x, ev.worldMm.y - last.y) > 1e-3) {
       this.points.push({ ...ev.worldMm });
@@ -335,6 +347,7 @@ export class SectionViewTool implements ICadTool {
     if (this.phase !== "place" || !this.placeSheetMm) return [];
     const pending = useViewportStore.getState().pendingViewPlacement;
     const scale = pending?.scale ?? this.pendingParent?.scale ?? 0.01;
+    const flip = pending?.sectionFlip ?? this.pendingFlip;
     const sz = this.pendingBbox
       ? computeViewFrameSizeForScale(this.pendingBbox, scale, 48)
       : { width: 120, height: 84 };
@@ -343,8 +356,61 @@ export class SectionViewTool implements ICadTool {
     const placed = this.getSnappedSectionPlacement(this.placeSheetMm);
     const c = placed.center;
     const annotations: ToolPreviewAnnotation[] = [];
-    if (placed.alignmentLocked && this.pendingParent?.viewportRectMm) {
-      const pRect = this.pendingParent.viewportRectMm;
+
+    // Live cutting-plane line + directional arrows preview on the parent view
+    if (this.cutSheetPoints.length >= 2) {
+      annotations.push({
+        kind: "polyline",
+        space: "sheet",
+        closed: false,
+        dashed: true,
+        rgba: 0xff0f172a,
+        points: this.cutSheetPoints.map((p) => ({ ...p })),
+      });
+      const makeArrow = (pt: Point2DMm, other: Point2DMm, isStart: boolean) => {
+        const dx = isStart ? other.x - pt.x : pt.x - other.x;
+        const dy = isStart ? other.y - pt.y : pt.y - other.y;
+        const len = Math.max(Math.hypot(dx, dy), 1e-6);
+        const ux = dx / len;
+        const uy = dy / len;
+        const nx = -uy * (flip ? -1 : 1);
+        const ny = ux * (flip ? -1 : 1);
+        const tickLen = Math.max(8, Math.min(18, len * 0.14));
+        const arrowLen = tickLen * 0.55;
+        const arrowW = tickLen * 0.25;
+        const tip = { x: pt.x + nx * tickLen, y: pt.y + ny * tickLen };
+        annotations.push(
+          {
+            kind: "polyline",
+            space: "sheet",
+            closed: false,
+            rgba: 0xff0f172a,
+            points: [{ ...pt }, tip],
+          },
+          {
+            kind: "polyline",
+            space: "sheet",
+            closed: true,
+            rgba: 0xff0f172a,
+            fillRgba: 0xff0f172a,
+            points: [
+              tip,
+              { x: tip.x - nx * arrowLen + ux * arrowW, y: tip.y - ny * arrowLen + uy * arrowW },
+              { x: tip.x - nx * arrowLen - ux * arrowW, y: tip.y - ny * arrowLen - uy * arrowW },
+            ],
+          }
+        );
+      };
+      makeArrow(this.cutSheetPoints[0], this.cutSheetPoints[1], true);
+      makeArrow(
+        this.cutSheetPoints[this.cutSheetPoints.length - 1],
+        this.cutSheetPoints[this.cutSheetPoints.length - 2],
+        false
+      );
+    }
+
+    const pRect = this.pendingParent?.viewportRectMm ?? this.pendingParentRect;
+    if (placed.alignmentLocked && pRect) {
       annotations.push({
         kind: "polyline",
         space: "sheet",

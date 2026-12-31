@@ -182,6 +182,7 @@ export function App() {
   }, []);
 
   const projGenRef = useRef<Map<number, number>>(new Map());
+  const inFlightProjRef = useRef<Set<number>>(new Set());
 
   const projectViewById = useCallback(
     async (
@@ -196,6 +197,7 @@ export function App() {
 
       const gen = (projGenRef.current.get(view.id) ?? 0) + 1;
       projGenRef.current.set(view.id, gen);
+      inFlightProjRef.current.add(view.id);
 
       const vp = useViewportStore.getState();
       const jobId = Math.max(1, Date.now() % 1_000_000);
@@ -281,9 +283,15 @@ export function App() {
         if (overrides?.autoFitFrame && snap.segmentCount > 0) {
           useDocumentStore.getState().resizeViewFrameToGeometry(view.id, snap.bbox2d);
         }
-        vp.setStatusMessage(
-          `${view.name} [${view.projectionTier}] -> ${snap.segmentCount.toLocaleString()} segs (${(elapsedMs / 1000).toFixed(2)}s)`
-        );
+        if (snap.segmentCount === 0) {
+          vp.setStatusMessage(
+            `${view.name}: 0 segments projected — verify cutting plane crosses model or toggle Flip Section`
+          );
+        } else {
+          vp.setStatusMessage(
+            `${view.name} [${view.projectionTier}] -> ${snap.segmentCount.toLocaleString()} segs (${(elapsedMs / 1000).toFixed(2)}s)`
+          );
+        }
       } catch (err) {
         if (projGenRef.current.get(view.id) === gen) {
           vp.setStatusMessage(
@@ -292,6 +300,7 @@ export function App() {
         }
       } finally {
         if (projGenRef.current.get(view.id) === gen) {
+          inFlightProjRef.current.delete(view.id);
           useViewportStore.getState().setProjectionJob(null);
         }
       }
@@ -391,10 +400,30 @@ export function App() {
           for (const p of sortedPresets) {
             if (p.value <= targetScale) chosenScale = p.value;
           }
+          const frameSz = computeViewFrameSizeForScale(snap.bbox2d, chosenScale, 28);
+          const mL = activeSheet.titleBlock.marginLeftMm ?? 20;
+          const mR = activeSheet.titleBlock.marginRightMm ?? 10;
+          const mT = activeSheet.titleBlock.marginTopMm ?? 10;
+          const mB = activeSheet.titleBlock.marginBottomMm ?? 10;
+          const maxW = Math.max(20, activeSheet.widthMm - mL - mR - 8);
+          const maxH = Math.max(20, activeSheet.heightMm - mT - mB - 12);
+          const clampedW = Math.min(frameSz.width, maxW);
+          const clampedH = Math.min(frameSz.height, maxH);
+          const cx = layout.viewportRect.x + layout.viewportRect.width * 0.5;
+          const cy = layout.viewportRect.y + layout.viewportRect.height * 0.5;
+          const minX = mL + 4;
+          const minY = mB + 4;
+          const viewportRectMm = {
+            x: Number(Math.max(minX, Math.min(minX + maxW - clampedW, cx - clampedW * 0.5)).toFixed(2)),
+            y: Number(Math.max(minY, Math.min(minY + maxH - clampedH, cy - clampedH * 0.5)).toFixed(2)),
+            width: Number(clampedW.toFixed(2)),
+            height: Number(clampedH.toFixed(2)),
+          };
           useDocumentStore.getState().updateView(activeViewId, {
             displayStyle: "wireframe_no_hidden_bw",
+            scale: chosenScale,
+            viewportRectMm,
           });
-          useDocumentStore.getState().setViewScaleAndResize(activeViewId, chosenScale, snap.bbox2d);
           setViewDialog({ mode: "edit", viewId: activeViewId });
         }
       } catch (err) {
@@ -619,6 +648,9 @@ export function App() {
         } catch {
           // Fall through to re-project if cached ED2D is missing or unreadable
         }
+      }
+      if (inFlightProjRef.current.has(viewId)) {
+        return;
       }
       if (docStore.doc.cachePath) {
         setIsBusy(true);
@@ -1218,6 +1250,7 @@ export function App() {
           <PropertyInspector
             onChangeOrientation={(o) => void handleChangeOrientation(o)}
             onChangeTier={(t) => void handleChangeTier(t)}
+            onReprojectView={(id) => void handleReprojectView(id)}
           />
         )}
       </main>

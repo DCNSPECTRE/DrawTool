@@ -56,6 +56,8 @@ export interface VectorOverlayLayerProps {
 
 type DragTarget =
   | { kind: "view"; viewId: number; baseRect: SheetRectMm }
+  | { kind: "view_label"; viewId: number; baseOffset: Point2DMm }
+  | { kind: "callout_label"; viewId: number; baseOffset: Point2DMm }
   | { kind: "view_resize"; viewId: number; handle: "nw" | "ne" | "sw" | "se"; baseRect: SheetRectMm }
   | { kind: "projection_symbol"; id: string; basePos: Point2DMm }
   | { kind: "scale_bar"; id: string; basePos: Point2DMm }
@@ -479,6 +481,18 @@ export function VectorOverlayLayer({
           dy = snapGrid(t.baseRect.y + dy) - t.baseRect.y;
         }
         moveViewWithAlignment(t.viewId, { x: dx, y: dy });
+        return;
+      }
+      if (t.kind === "view_label") {
+        const nextX = Number(snapGrid(t.baseOffset.x + d.dxSheetMm).toFixed(2));
+        const nextY = Number(snapGrid(t.baseOffset.y + d.dySheetMm).toFixed(2));
+        updateView(t.viewId, { labelOffsetMm: { x: nextX, y: nextY } });
+        return;
+      }
+      if (t.kind === "callout_label") {
+        const nextX = Number(snapGrid(t.baseOffset.x + d.dxSheetMm).toFixed(2));
+        const nextY = Number(snapGrid(t.baseOffset.y + d.dySheetMm).toFixed(2));
+        updateView(t.viewId, { calloutLabelOffsetMm: { x: nextX, y: nextY } });
         return;
       }
       if (t.kind === "view_resize") {
@@ -1539,6 +1553,21 @@ export function VectorOverlayLayer({
                   );
                 }
               }
+              const baseCalloutOff = cv.calloutLabelOffsetMm ?? { x: 0, y: 0 };
+              const isDraggingCallout =
+                dragState?.target.kind === "callout_label" && dragState.target.viewId === cv.id;
+              const calloutOffX = baseCalloutOff.x + (isDraggingCallout ? dragState.dxSheetMm : 0);
+              const calloutOffY = baseCalloutOff.y + (isDraggingCallout ? dragState.dySheetMm : 0);
+              const calloutDxPx = calloutOffX * pxPerMm;
+              const calloutDyPx = -calloutOffY * pxPerMm;
+              const startCalloutLabelDrag = (e: React.PointerEvent) => {
+                if (!canSelectSvg || e.button !== 0) return;
+                e.stopPropagation();
+                setActiveView(cv.id);
+                setSelection({ kind: "view", id: cv.id });
+                startDrag(e, { kind: "callout_label", viewId: cv.id, baseOffset: baseCalloutOff });
+              };
+
               if (cv.cuttingPlanePolyline && cv.cuttingPlanePolyline.length >= 2) {
                 const g = buildSectionCalloutGeometry(
                   cv.cuttingPlanePolyline,
@@ -1571,8 +1600,9 @@ export function VectorOverlayLayer({
                       return (
                         <text
                           key={i}
-                          x={lp.x}
-                          y={lp.y}
+                          className="callout-label-handle"
+                          x={lp.x + calloutDxPx}
+                          y={lp.y + calloutDyPx}
                           fill={calloutCol}
                           stroke={isSheet ? "#ffffff" : undefined}
                           strokeWidth={isSheet ? 2.5 : undefined}
@@ -1581,6 +1611,9 @@ export function VectorOverlayLayer({
                           fontWeight={700}
                           textAnchor="middle"
                           fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                          pointerEvents={canSelectSvg ? "auto" : "none"}
+                          style={{ cursor: isDraggingCallout ? "grabbing" : canSelectSvg ? "move" : "default" }}
+                          onPointerDown={startCalloutLabelDrag}
                         >
                           {childZone ? `${lb.text} / ${childZone}` : lb.text}
                         </text>
@@ -1622,8 +1655,9 @@ export function VectorOverlayLayer({
                       strokeWidth={1.2}
                     />
                     <text
-                      x={dlb.x}
-                      y={dlb.y}
+                      className="callout-label-handle"
+                      x={dlb.x + calloutDxPx}
+                      y={dlb.y + calloutDyPx}
                       fill={detailCol}
                       stroke={isSheet ? "#ffffff" : undefined}
                       strokeWidth={isSheet ? 2.5 : undefined}
@@ -1631,6 +1665,9 @@ export function VectorOverlayLayer({
                       fontSize={10.5}
                       fontWeight={700}
                       fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                      pointerEvents={canSelectSvg ? "auto" : "none"}
+                      style={{ cursor: isDraggingCallout ? "grabbing" : canSelectSvg ? "move" : "default" }}
+                      onPointerDown={startCalloutLabelDrag}
                     >
                       {detLabel}
                     </text>
@@ -2214,14 +2251,37 @@ export function VectorOverlayLayer({
             }
           }
           const captionLine2 = `SCALE ${formatScaleRatio(sv.scale).replace(":", "/")}${zoneSuffix}`;
-          const capX = toSx(cxSheet);
-          const capY = isCircularDetail ? toSy(cySheet - rSheet - 5.0) : toSy(vr.y - 5.0);
+          const baseLabelOff = sv.labelOffsetMm ?? { x: 0, y: 0 };
+          const isDraggingLabel =
+            dragState?.target.kind === "view_label" && dragState.target.viewId === sv.id;
+          const labelOffX = baseLabelOff.x + (isDraggingLabel ? dragState.dxSheetMm : 0);
+          const labelOffY = baseLabelOff.y + (isDraggingLabel ? dragState.dySheetMm : 0);
+          const capXMm = cxSheet + labelOffX;
+          const capYMm = (isCircularDetail ? cySheet - rSheet - 5.0 : vr.y - 5.0) + labelOffY;
+          const capX = toSx(capXMm);
+          const capY = toSy(capYMm);
+          const line1Fs = Math.max(9, Math.min(13, 3.2 * pxPerMm));
+          const line2Fs = Math.max(7.5, Math.min(11, 2.4 * pxPerMm));
+          const line2Dy = Math.max(8, 3.8 * pxPerMm);
+          const hitW = Math.max(
+            44,
+            Math.max(captionLine1.length * line1Fs * 0.62, captionLine2.length * line2Fs * 0.56) + 12
+          );
+          const hitTop = capY - line1Fs - 2;
+          const hitH = line1Fs + line2Dy + line2Fs * 0.35 + 8;
 
           const startViewDrag = (e: React.PointerEvent) => {
             if (!canSelectSvg || e.button !== 0) return;
             setActiveView(sv.id);
             setSelection({ kind: "view", id: sv.id });
             startDrag(e, { kind: "view", viewId: sv.id, baseRect: vr });
+          };
+          const startViewLabelDrag = (e: React.PointerEvent) => {
+            if (!canSelectSvg || e.button !== 0) return;
+            e.stopPropagation();
+            setActiveView(sv.id);
+            setSelection({ kind: "view", id: sv.id });
+            startDrag(e, { kind: "view_label", viewId: sv.id, baseOffset: baseLabelOff });
           };
 
           const handles: Array<{ key: "nw" | "ne" | "sw" | "se"; cx: number; cy: number; cursor: string }> = [
@@ -2283,22 +2343,35 @@ export function VectorOverlayLayer({
                   }}
                 />
               )}
-              {/* 2-Line Centered Inventor View Caption */}
+              {/* 2-Line Independently Movable Inventor View Caption */}
               {showLabel && (
                 <g
+                  className="view-label-group"
                   pointerEvents={canSelectSvg ? "auto" : "none"}
-                  style={{ cursor: isDraggingThis ? "grabbing" : canSelectSvg ? "grab" : "default" }}
-                  onPointerDown={startViewDrag}
+                  style={{ cursor: isDraggingLabel ? "grabbing" : canSelectSvg ? "move" : "default" }}
+                  onPointerDown={startViewLabelDrag}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
                     onEditView?.(sv.id);
                   }}
                 >
+                  <rect
+                    x={capX - hitW * 0.5}
+                    y={hitTop}
+                    width={hitW}
+                    height={hitH}
+                    rx={3}
+                    fill="transparent"
+                    stroke={isDraggingLabel || isAct || isSel ? "#0284c7" : "none"}
+                    strokeOpacity={isDraggingLabel ? 0.9 : 0.45}
+                    strokeWidth={0.9}
+                    strokeDasharray="3,2"
+                  />
                   <text
                     x={capX}
                     y={capY}
                     fill="#0f172a"
-                    fontSize={Math.max(9, Math.min(13, 3.2 * pxPerMm))}
+                    fontSize={line1Fs}
                     fontWeight={700}
                     textAnchor="middle"
                     fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
@@ -2307,9 +2380,9 @@ export function VectorOverlayLayer({
                   </text>
                   <text
                     x={capX}
-                    y={capY + Math.max(8, 3.8 * pxPerMm)}
+                    y={capY + line2Dy}
                     fill="#334155"
-                    fontSize={Math.max(7.5, Math.min(11, 2.4 * pxPerMm))}
+                    fontSize={line2Fs}
                     fontWeight={500}
                     textAnchor="middle"
                     fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"

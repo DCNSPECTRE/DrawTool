@@ -202,6 +202,10 @@ export interface DrawingView {
   rotationDeg?: number;
   showLabel?: boolean;
   showBorder?: boolean;
+  /** Optional sheet-space offset (mm) for the view's 2-line caption relative to its default anchor */
+  labelOffsetMm?: Point2DMm;
+  /** Optional sheet-space offset (mm) for the derived view's callout label on its parent view */
+  calloutLabelOffsetMm?: Point2DMm;
   cropRectMm?: { x: number; y: number; width: number; height: number };
   suppressed?: boolean;
   detailRadiusMm?: number;

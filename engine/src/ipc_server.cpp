@@ -7,6 +7,8 @@
 #include "cad_engine/vector_exporter.hpp"
 #include "ipc_generated.h"
 
+#include <Standard_Failure.hxx>
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -603,9 +605,27 @@ int runIpcServer(const std::string& endpoint) {
           }
         };
 
-        auto proj = projectSceneToEd2d(it->second, popts,
-                                       std::filesystem::path(out_ed2d),
-                                       state.cancel_flag);
+        ProjectionResult proj;
+        try {
+          proj = projectSceneToEd2d(it->second, popts,
+                                    std::filesystem::path(out_ed2d),
+                                    state.cancel_flag);
+        } catch (const Standard_Failure& ex) {
+          state.active_job_id.store(0, std::memory_order_relaxed);
+          sendError(transport, req_id, -6,
+                    std::string("OCCT projection exception: ") +
+                        (ex.GetMessageString() ? ex.GetMessageString() : "unknown"));
+          break;
+        } catch (const std::exception& ex) {
+          state.active_job_id.store(0, std::memory_order_relaxed);
+          sendError(transport, req_id, -6,
+                    std::string("Projection exception: ") + ex.what());
+          break;
+        } catch (...) {
+          state.active_job_id.store(0, std::memory_order_relaxed);
+          sendError(transport, req_id, -6, "Unknown projection exception");
+          break;
+        }
         state.active_job_id.store(0, std::memory_order_relaxed);
 
         if (!proj.ok) {

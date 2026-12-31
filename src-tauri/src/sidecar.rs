@@ -275,12 +275,12 @@ impl SidecarManager {
     pub fn project_view_ext<F>(
         &self,
         params: &ProjectViewRequestParams<'_>,
-        on_progress: F,
+        mut on_progress: F,
     ) -> Result<EngineProjectionInfo, SidecarError>
     where
         F: FnMut(ProjectionProgressDto),
     {
-        self.with_client_once(|c| c.project_view_ext(params, on_progress))
+        self.with_client(|c| c.project_view_ext(params, &mut on_progress))
     }
 
     /// Sends CancelJobRequest over the dedicated <endpoint>-ctl channel without

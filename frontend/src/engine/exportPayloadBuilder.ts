@@ -688,7 +688,10 @@ export function buildExportOverlayPayload(
         });
       }
       if (sv.showLabel !== false) {
-        const capY = isCircularDetail ? cy - r - 4.2 : vr.y - 4.2;
+        const labelOffX = sv.labelOffsetMm?.x ?? 0;
+        const labelOffY = sv.labelOffsetMm?.y ?? 0;
+        const capX = cx + labelOffX;
+        const capY = (isCircularDetail ? cy - r - 4.2 : vr.y - 4.2) + labelOffY;
         const line1 = buildViewCaptionLine1(sv.kind, sv.name, sv.label);
         let zoneSuffix = "";
         if (sv.showZoneRef !== false && sv.parentViewId !== undefined) {
@@ -730,7 +733,7 @@ export function buildExportOverlayPayload(
           }
         }
         texts.push({
-          x: cx,
+          x: capX,
           y: capY,
           text: line1,
           heightMm: 3.2,
@@ -740,7 +743,7 @@ export function buildExportOverlayPayload(
           layerId: sheetLayerId,
         });
         texts.push({
-          x: cx,
+          x: capX,
           y: capY - 3.6,
           text: `SCALE ${formatScaleRatio(sv.scale).replace(":", "/")}${zoneSuffix}`,
           heightMm: 2.4,
@@ -1263,6 +1266,13 @@ export function buildExportOverlayPayload(
       }
     }
 
+    const calloutOffX = mode === "sheet"
+      ? (cv.calloutLabelOffsetMm?.x ?? 0)
+      : (cv.calloutLabelOffsetMm?.x ?? 0) / Math.max(pTs(1), 1e-6);
+    const calloutOffY = mode === "sheet"
+      ? (cv.calloutLabelOffsetMm?.y ?? 0)
+      : (cv.calloutLabelOffsetMm?.y ?? 0) / Math.max(pTs(1), 1e-6);
+
     if (cv.cuttingPlanePolyline && cv.cuttingPlanePolyline.length >= 2) {
       const g = buildSectionCalloutGeometry(cv.cuttingPlanePolyline, cv.label ?? "A", cv.sectionFlip);
       for (const l of g.lines) {
@@ -1290,8 +1300,8 @@ export function buildExportOverlayPayload(
       for (const lb of g.labels) {
         const [lx, ly] = pTx({ x: lb.x, y: lb.y });
         texts.push({
-          x: lx,
-          y: ly,
+          x: lx + calloutOffX,
+          y: ly + calloutOffY,
           text: childZoneRef ? `${lb.text} / ${childZoneRef}` : lb.text,
           heightMm: mode === "sheet" ? 3.5 : 120,
           rotationDeg: 0,
@@ -1330,8 +1340,8 @@ export function buildExportOverlayPayload(
         ? (childZoneRef ? `${cv.label ?? "B"} / ${childZoneRef}` : (cv.label ?? "B"))
         : d.label.text;
       texts.push({
-        x: lx,
-        y: ly,
+        x: lx + calloutOffX,
+        y: ly + calloutOffY,
         text: detText,
         heightMm: mode === "sheet" ? 3.4 : 100,
         rotationDeg: 0,

@@ -32,6 +32,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 
 #define CHECK(cond)                                                          \
@@ -828,6 +829,335 @@ int main() {
     auto proj_empty = drawtool::projectSceneToEd2d(in_mem_cached, empty_opts, ed2d_empty, cancel);
     CHECK(proj_empty.ok);
     CHECK(!std::filesystem::exists(stale_shade));
+  }
+
+  // 17) PR #10 follow-up regression tests: mirrored section instances, fair per-body shading,
+  //     detail-circle high-res Z-buffer occlusion, and offset section dominant-segment selection
+  {
+    auto readShadeEntityIds = [](const std::filesystem::path& ed2d_file) {
+      std::unordered_set<uint32_t> ids;
+      const std::filesystem::path sp = ed2d_file.string() + ".shade";
+      std::ifstream ifs(sp, std::ios::binary | std::ios::ate);
+      CHECK(ifs.is_open());
+      const auto fsize = static_cast<size_t>(ifs.tellg());
+      CHECK(fsize >= 32);
+      ifs.seekg(0, std::ios::beg);
+      std::vector<uint8_t> buf(fsize);
+      ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(fsize));
+      uint32_t tri_count = 0;
+      std::memcpy(&tri_count, buf.data() + 12, 4);
+      CHECK(fsize == 32 + static_cast<size_t>(tri_count) * 48);
+      for (uint32_t i = 0; i < tri_count; ++i) {
+        const size_t base = 32 + static_cast<size_t>(i) * 48;
+        uint32_t eid = 0;
+        std::memcpy(&eid, buf.data() + base + 40, 4);
+        ids.insert(eid);
+      }
+      return ids;
+    };
+
+    auto makeBoxEdges = [](double dx, double dy, double dz) {
+      const double v[8][3] = {
+          {0.0, 0.0, 0.0}, {dx, 0.0, 0.0}, {dx, dy, 0.0}, {0.0, dy, 0.0},
+          {0.0, 0.0, dz},  {dx, 0.0, dz},  {dx, dy, dz},  {0.0, dy, dz},
+      };
+      const int e[12][2] = {
+          {0, 1}, {1, 2}, {2, 3}, {3, 0},
+          {4, 5}, {5, 6}, {6, 7}, {7, 4},
+          {0, 4}, {1, 5}, {2, 6}, {3, 7},
+      };
+      std::vector<drawtool::format::Edge3DRecord> out;
+      out.reserve(12);
+      for (const auto& pair : e) {
+        drawtool::format::Edge3DRecord rec{};
+        std::memcpy(rec.p0, v[pair[0]], sizeof(rec.p0));
+        std::memcpy(rec.p1, v[pair[1]], sizeof(rec.p1));
+        out.push_back(rec);
+      }
+      return out;
+    };
+
+    // Test A: Mirrored (det < 0) STEP instance in section view
+    {
+      drawtool::XcafScene mirror_scene = imported.scene;
+      drawtool::CachedScene mirror_cached = in_mem_cached;
+      const auto& girder_inst = imported.scene.instances.back();
+      const uint32_t mirror_node_id = 999001u;
+
+      drawtool::XcafNodeData mnode;
+      mnode.node_id = mirror_node_id;
+      mnode.name = "Girder_Mirrored";
+      mnode.rgba = 0xFFE05020u;
+      mirror_scene.nodes.push_back(mnode);
+
+      drawtool::format::XcafNodeRecord mnode_rec{};
+      mnode_rec.node_id = mirror_node_id;
+      mnode_rec.parent_id = drawtool::format::kInvalidNodeId;
+      mnode_rec.rgba = 0xFFE05020u;
+      mirror_cached.nodes.push_back(mnode_rec);
+
+      // Reflect X across 0 and translate +12000 so girder [0..8700] maps to [3300..12000]
+      drawtool::SceneInstanceData minst;
+      minst.proto_id = girder_inst.proto_id;
+      minst.node_id = mirror_node_id;
+      minst.rgba = 0xFFE05020u;
+      minst.layer_id = 0;
+      minst.matrix = {
+          -1.0, 0.0, 0.0, 12000.0,
+          0.0,  1.0, 0.0, 2850.0,
+          0.0,  0.0, 1.0, 1400.0,
+          0.0,  0.0, 0.0, 1.0,
+      };
+      mirror_scene.instances.push_back(minst);
+      mirror_scene.bbox.expand(12000.0, 3150.0, 1600.0);
+
+      drawtool::format::InstanceRecord minst_rec{};
+      minst_rec.proto_id = girder_inst.proto_id;
+      minst_rec.node_id = mirror_node_id;
+      minst_rec.rgba = 0xFFE05020u;
+      minst_rec.layer_id = 0;
+      std::memcpy(minst_rec.matrix, minst.matrix.data(), sizeof(minst_rec.matrix));
+      mirror_cached.instances.push_back(minst_rec);
+
+      drawtool::ProjectionOptions mirror_sec_opts = sec_opts;
+      mirror_sec_opts.view_id = 50;
+      mirror_sec_opts.live_scene = &mirror_scene;
+      mirror_sec_opts.section.cutting_polyline = {{0.0, 2950.0}, {12500.0, 2950.0}};
+      const auto ed2d_msec = work_dir / "section_mirrored.ed2d";
+      auto proj_msec =
+          drawtool::projectSceneToEd2d(mirror_cached, mirror_sec_opts, ed2d_msec, cancel);
+      CHECK(proj_msec.ok);
+      CHECK(proj_msec.segment_count > 0);
+      bool saw_mirror_cut = false;
+      bool saw_mirror_far_x = false;
+      for (const auto& s : readEd2dSegments(ed2d_msec)) {
+        if (s.entity_id == mirror_node_id) {
+          if ((s.style_flags & drawtool::format::kStyleFlagSectionCut) != 0) {
+            saw_mirror_cut = true;
+          }
+          if (s.x0 > 11900.0 || s.x1 > 11900.0) {
+            saw_mirror_far_x = true;
+          }
+        }
+      }
+      CHECK(saw_mirror_cut);
+      CHECK(saw_mirror_far_x);
+      bool saw_mirror_loop = false;
+      for (const auto& loop : proj_msec.cut_loops) {
+        if (loop.node_id == mirror_node_id && loop.points.size() >= 3) {
+          saw_mirror_loop = true;
+          break;
+        }
+      }
+      CHECK(saw_mirror_loop);
+      CHECK(verifyShadeV2(ed2d_msec) > 0);
+      const auto msec_shade_ids = readShadeEntityIds(ed2d_msec);
+      CHECK(msec_shade_ids.count(mirror_node_id) == 1);
+    }
+
+    // Test B: Fair per-body shading keeps all bodies (large slab + 40 slender beams)
+    {
+      drawtool::XcafScene fair_scene;
+      drawtool::CachedScene fair_cached;
+
+      drawtool::ShapeProtoData slab_p;
+      slab_p.proto_id = 0;
+      slab_p.shape_key = "slab";
+      slab_p.shape = BRepPrimAPI_MakeBox(10000.0, 6000.0, 200.0).Shape();
+      slab_p.edges = makeBoxEdges(10000.0, 6000.0, 200.0);
+      slab_p.local_bbox.expand(0.0, 0.0, 0.0);
+      slab_p.local_bbox.expand(10000.0, 6000.0, 200.0);
+      fair_scene.protos.push_back(slab_p);
+
+      drawtool::ShapeProtoData beam_p;
+      beam_p.proto_id = 1;
+      beam_p.shape_key = "beam";
+      beam_p.shape = BRepPrimAPI_MakeBox(2000.0, 30.0, 30.0).Shape();
+      beam_p.edges = makeBoxEdges(2000.0, 30.0, 30.0);
+      beam_p.local_bbox.expand(0.0, 0.0, 0.0);
+      beam_p.local_bbox.expand(2000.0, 30.0, 30.0);
+      fair_scene.protos.push_back(beam_p);
+
+      drawtool::format::ShapeProtoRecord slab_pr{};
+      slab_pr.proto_id = 0;
+      slab_pr.edge_start = 0;
+      slab_pr.edge_count = static_cast<uint32_t>(slab_p.edges.size());
+      fair_cached.protos.push_back(slab_pr);
+      fair_cached.edges.insert(fair_cached.edges.end(), slab_p.edges.begin(), slab_p.edges.end());
+
+      drawtool::format::ShapeProtoRecord beam_pr{};
+      beam_pr.proto_id = 1;
+      beam_pr.edge_start = static_cast<uint32_t>(fair_cached.edges.size());
+      beam_pr.edge_count = static_cast<uint32_t>(beam_p.edges.size());
+      fair_cached.protos.push_back(beam_pr);
+      fair_cached.edges.insert(fair_cached.edges.end(), beam_p.edges.begin(), beam_p.edges.end());
+
+      auto addInst = [&](uint32_t nid, uint32_t pid, double tx, double ty, double tz, uint32_t rgba) {
+        drawtool::XcafNodeData n;
+        n.node_id = nid;
+        n.rgba = rgba;
+        fair_scene.nodes.push_back(n);
+
+        drawtool::format::XcafNodeRecord nr{};
+        nr.node_id = nid;
+        nr.parent_id = drawtool::format::kInvalidNodeId;
+        nr.rgba = rgba;
+        fair_cached.nodes.push_back(nr);
+
+        drawtool::SceneInstanceData inst;
+        inst.proto_id = pid;
+        inst.node_id = nid;
+        inst.rgba = rgba;
+        inst.matrix = {
+            1.0, 0.0, 0.0, tx,
+            0.0, 1.0, 0.0, ty,
+            0.0, 0.0, 1.0, tz,
+            0.0, 0.0, 0.0, 1.0,
+        };
+        fair_scene.instances.push_back(inst);
+
+        drawtool::format::InstanceRecord ir{};
+        ir.proto_id = pid;
+        ir.node_id = nid;
+        ir.rgba = rgba;
+        std::memcpy(ir.matrix, inst.matrix.data(), sizeof(ir.matrix));
+        fair_cached.instances.push_back(ir);
+      };
+
+      addInst(1u, 0u, 0.0, 0.0, 0.0, 0xFF999999u);
+      fair_scene.bbox.expand(0.0, 0.0, 0.0);
+      fair_scene.bbox.expand(10000.0, 6000.0, 200.0);
+      for (uint32_t i = 0; i < 40u; ++i) {
+        const double ty = 150.0 + static_cast<double>(i) * 140.0;
+        addInst(100u + i, 1u, 500.0 + static_cast<double>(i % 5) * 1500.0, ty, 220.0, 0xFF3377CCu);
+        fair_scene.bbox.expand(9500.0, ty + 30.0, 250.0);
+      }
+
+      drawtool::ProjectionOptions fair_opts;
+      fair_opts.view_id = 51;
+      fair_opts.tier = drawtool::ProjectionTier::FastPreview;
+      fair_opts.live_scene = &fair_scene;
+      const auto ed2d_fair = work_dir / "fair_shading.ed2d";
+      auto proj_fair = drawtool::projectSceneToEd2d(fair_cached, fair_opts, ed2d_fair, cancel);
+      CHECK(proj_fair.ok);
+      CHECK(verifyShadeV2(ed2d_fair) > 0);
+      const auto fair_ids = readShadeEntityIds(ed2d_fair);
+      CHECK(fair_ids.count(1u) == 1);
+      for (uint32_t i = 0; i < 40u; ++i) {
+        CHECK(fair_ids.count(100u + i) == 1);
+      }
+    }
+
+    // Test C: Detail view high-res Z-buffer occlusion in a large 12 m assembly
+    {
+      drawtool::XcafScene occ_scene;
+      drawtool::CachedScene occ_cached;
+
+      drawtool::ShapeProtoData wall_p;
+      wall_p.proto_id = 0;
+      wall_p.shape_key = "front_wall";
+      wall_p.shape = BRepPrimAPI_MakeBox(12000.0, 6000.0, 20.0).Shape();
+      wall_p.edges = makeBoxEdges(12000.0, 6000.0, 20.0);
+      wall_p.local_bbox.expand(0.0, 0.0, 0.0);
+      wall_p.local_bbox.expand(12000.0, 6000.0, 20.0);
+      occ_scene.protos.push_back(wall_p);
+
+      drawtool::ShapeProtoData pipe_p;
+      pipe_p.proto_id = 1;
+      pipe_p.shape_key = "behind_pipe";
+      pipe_p.shape = BRepPrimAPI_MakeBox(200.0, 200.0, 20.0).Shape();
+      pipe_p.edges = makeBoxEdges(200.0, 200.0, 20.0);
+      pipe_p.local_bbox.expand(0.0, 0.0, 0.0);
+      pipe_p.local_bbox.expand(200.0, 200.0, 20.0);
+      occ_scene.protos.push_back(pipe_p);
+
+      drawtool::format::ShapeProtoRecord wall_pr{};
+      wall_pr.proto_id = 0;
+      wall_pr.edge_start = 0;
+      wall_pr.edge_count = static_cast<uint32_t>(wall_p.edges.size());
+      occ_cached.protos.push_back(wall_pr);
+      occ_cached.edges.insert(occ_cached.edges.end(), wall_p.edges.begin(), wall_p.edges.end());
+
+      drawtool::format::ShapeProtoRecord pipe_pr{};
+      pipe_pr.proto_id = 1;
+      pipe_pr.edge_start = static_cast<uint32_t>(occ_cached.edges.size());
+      pipe_pr.edge_count = static_cast<uint32_t>(pipe_p.edges.size());
+      occ_cached.protos.push_back(pipe_pr);
+      occ_cached.edges.insert(occ_cached.edges.end(), pipe_p.edges.begin(), pipe_p.edges.end());
+
+      auto addOccInst = [&](uint32_t nid, uint32_t pid, double tx, double ty, double tz) {
+        drawtool::XcafNodeData n;
+        n.node_id = nid;
+        occ_scene.nodes.push_back(n);
+        drawtool::format::XcafNodeRecord nr{};
+        nr.node_id = nid;
+        nr.parent_id = drawtool::format::kInvalidNodeId;
+        nr.rgba = 0xFFD0D5DDu;
+        occ_cached.nodes.push_back(nr);
+        drawtool::SceneInstanceData inst;
+        inst.proto_id = pid;
+        inst.node_id = nid;
+        inst.matrix = {
+            1.0, 0.0, 0.0, tx,
+            0.0, 1.0, 0.0, ty,
+            0.0, 0.0, 1.0, tz,
+            0.0, 0.0, 0.0, 1.0,
+        };
+        occ_scene.instances.push_back(inst);
+        drawtool::format::InstanceRecord ir{};
+        ir.proto_id = pid;
+        ir.node_id = nid;
+        ir.rgba = 0xFFD0D5DDu;
+        std::memcpy(ir.matrix, inst.matrix.data(), sizeof(ir.matrix));
+        occ_cached.instances.push_back(ir);
+      };
+
+      // Front wall at z=[100,120], small pipe completely behind it at z=[40,60]
+      addOccInst(1001u, 0u, 0.0, 0.0, 100.0);
+      addOccInst(1002u, 1u, 5900.0, 2900.0, 40.0);
+      occ_scene.bbox.expand(0.0, 0.0, 40.0);
+      occ_scene.bbox.expand(12000.0, 6000.0, 120.0);
+
+      drawtool::ProjectionOptions det_occ_opts;
+      det_occ_opts.view_id = 52;
+      det_occ_opts.tier = drawtool::ProjectionTier::FastPreview;
+      det_occ_opts.live_scene = &occ_scene;
+      det_occ_opts.detail_clip = {true, 6000.0, 3000.0, 300.0};
+      const auto ed2d_det_occ = work_dir / "detail_occ.ed2d";
+      auto proj_det_occ =
+          drawtool::projectSceneToEd2d(occ_cached, det_occ_opts, ed2d_det_occ, cancel);
+      CHECK(proj_det_occ.ok);
+      CHECK(proj_det_occ.segment_count > 0);
+      size_t pipe_segs = 0;
+      for (const auto& s : readEd2dSegments(ed2d_det_occ)) {
+        if (s.entity_id == 1002u) {
+          ++pipe_segs;
+          CHECK((s.style_flags & drawtool::format::kStyleFlagHidden) != 0);
+        }
+      }
+      CHECK(pipe_segs > 0);
+    }
+
+    // Test D: Offset section with short leading jog picks dominant segment & emits valid rounded JSON
+    {
+      drawtool::ProjectionOptions off_opts = sec_opts;
+      off_opts.view_id = 53;
+      off_opts.section.kind = drawtool::SectionKind::Offset;
+      off_opts.section.cutting_polyline = {{0.0, 2900.0}, {0.0, 2950.0}, {10000.0, 2950.0}};
+      const auto ed2d_off = work_dir / "section_offset_jog.ed2d";
+      auto proj_off = drawtool::projectSceneToEd2d(in_mem_cached, off_opts, ed2d_off, cancel);
+      CHECK(proj_off.ok);
+      CHECK(proj_off.segment_count > 0);
+      CHECK(!proj_off.cut_loops.empty());
+      const double off_w = proj_off.bbox_2d_mm[2] - proj_off.bbox_2d_mm[0];
+      const double off_h = proj_off.bbox_2d_mm[3] - proj_off.bbox_2d_mm[1];
+      CHECK(off_w >= 9900.0);
+      CHECK(off_h >= 4100.0 && off_h <= 4300.0);
+      const auto loops_json = nlohmann::json::parse(proj_off.cut_loops_json);
+      CHECK(loops_json.is_array());
+      CHECK(!loops_json.empty());
+      CHECK(loops_json[0].contains("points"));
+    }
   }
 
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()

@@ -35,7 +35,8 @@ std::unordered_set<uint32_t> buildHiddenNodeSet(
 
 void ensurePrototypeMeshed(const TopoDS_Shape& shape,
                            double lin_def = 0.0,
-                           double ang_def = 0.35);
+                           double ang_def = 0.35,
+                           bool large_assembly = false);
 
 struct SegmentWithZ {
   format::Segment2DRecord seg{};
@@ -54,6 +55,7 @@ struct RawShadeTri {
   uint32_t rgba = 0xFFD0D5DDu;
   uint32_t entity_id = 0;
   uint32_t layer_id = 0;
+  bool face_primary = false;
 };
 
 void clipSegmentsDetailCircle(std::vector<format::Segment2DRecord>& segs,
