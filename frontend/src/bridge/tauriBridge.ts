@@ -390,6 +390,44 @@ export async function saveTitleBlockTemplateDialog(defaultName?: string): Promis
   return typeof selected === "string" ? selected : null;
 }
 
+export interface ProjectTemplateEntry {
+  path: string;
+  fileName: string;
+  content: string;
+}
+
+export async function openFolderDialog(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: title ?? "Select Project Folder",
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function saveTemplateToProjectFolder(
+  projectPath: string,
+  fileName: string,
+  content: string
+): Promise<string> {
+  return tauriInvoke<string>("save_template_to_project_folder", {
+    projectPath,
+    fileName,
+    content,
+  });
+}
+
+export async function listProjectFolderTemplates(
+  projectPath: string
+): Promise<ProjectTemplateEntry[]> {
+  if (!isTauriRuntime() || !projectPath.trim()) return [];
+  return tauriInvoke<ProjectTemplateEntry[]>("list_project_folder_templates", {
+    projectPath,
+  });
+}
+
 export async function readTextFile(path: string): Promise<string> {
   return tauriInvoke<string>("read_text_file", { path });
 }

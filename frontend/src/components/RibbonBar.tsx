@@ -948,9 +948,32 @@ export function RibbonBar({
           <>
             <div className="rib-panel">
               <div className="rib-controls">
-                <button type="button" className="rib-btn accent" onClick={() => onOpenTitleBlockDesigner("design")}>
+                <button
+                  type="button"
+                  className="rib-btn accent"
+                  onClick={() => {
+                    setWorkspaceMode("sheet", activeSheet.id);
+                    const canvas = document.querySelector<HTMLCanvasElement>(".cad-canvas");
+                    if (canvas && canvas.clientWidth > 0 && canvas.clientHeight > 0) {
+                      useViewportStore
+                        .getState()
+                        .fitBounds(
+                          [0, 0, activeSheet.widthMm, activeSheet.heightMm],
+                          canvas.clientWidth,
+                          canvas.clientHeight
+                        );
+                    }
+                    useViewportStore.getState().enterTitleBlockEditMode();
+                    setStatus("Editing Title Block — click any field to edit or drag the handle to move");
+                  }}
+                  title="Edit title block fields directly on the sheet (greys out rest of drawing)"
+                >
                   <span className="rib-icon"><IconSheet /></span>
-                  <span className="rib-label">Title Block Designer</span>
+                  <span className="rib-label">Edit Title Block</span>
+                </button>
+                <button type="button" className="rib-btn accent" onClick={() => onOpenTitleBlockDesigner("design")} title="Open separate full-workspace Title Block Studio">
+                  <span className="rib-icon"><IconSheet /></span>
+                  <span className="rib-label">Title Block Studio</span>
                 </button>
                 <button
                   type="button"

@@ -292,6 +292,15 @@ export function CadViewport({
   const activeToolHint = useViewportStore((s) => s.activeToolHint);
   const balloonDraft = useViewportStore((s) => s.balloonDraft);
   const pendingViewPlacement = useViewportStore((s) => s.pendingViewPlacement);
+  const titleBlockEditMode = useViewportStore((s) => s.titleBlockEditMode);
+  const exitTitleBlockEditMode = useViewportStore((s) => s.exitTitleBlockEditMode);
+  const setEditingTitleBlockFieldIndex = useViewportStore((s) => s.setEditingTitleBlockFieldIndex);
+  const workspaceMode = useViewportStore((s) => s.workspaceMode);
+  const activeSheet = useDocumentStore((s) => {
+    const sh = s.doc.sheets.find((x) => x.id === s.doc.activeSheetId) ?? s.doc.sheets[0];
+    return sh;
+  });
+  const updateTitleBlock = useDocumentStore((s) => s.updateTitleBlock);
   const [isPanning, setIsPanning] = useState(false);
 
   const snapRafRef = useRef<number>(0);
@@ -1075,6 +1084,13 @@ export function CadViewport({
       return;
     }
 
+    if (vp.titleBlockEditMode) {
+      if (e.button === 0) {
+        setEditingTitleBlockFieldIndex(null);
+      }
+      return;
+    }
+
     const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
     let clickViewId: number | undefined;
     if (e.button === 0 && vp.workspaceMode === "sheet" && !vp.pendingViewPlacement) {
@@ -1142,6 +1158,7 @@ export function CadViewport({
     if (!ev || !canvasRef.current || panDragRef.current.active) return;
 
     const vp = useViewportStore.getState();
+    if (vp.titleBlockEditMode) return;
     const resolved = resolvePointerTarget(ev.clientX, ev.clientY, ev.shiftKey);
 
     if (vp.workspaceMode === "sheet") {
@@ -1238,6 +1255,7 @@ export function CadViewport({
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const vp = useViewportStore.getState();
+    if (vp.titleBlockEditMode) return;
     const resolved = resolvePointerTarget(e.clientX, e.clientY, e.shiftKey);
     if (vp.workspaceMode === "sheet" && vp.activeTool === "select") {
       if (resolved.hitView) {
@@ -1277,6 +1295,7 @@ export function CadViewport({
   const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     const vp = useViewportStore.getState();
+    if (vp.titleBlockEditMode) return;
     const tool = toolRegistry.get(vp.activeTool);
     const midStroke =
       vp.pendingViewPlacement !== null ||
@@ -1389,6 +1408,44 @@ export function CadViewport({
         />
       )}
       {hud}
+      {workspaceMode === "sheet" && titleBlockEditMode && activeSheet && (
+        <div className="tb-edit-banner" role="region" aria-label="Editing Title Block">
+          <span className="tb-edit-banner-badge">Editing Title Block</span>
+          <span className="tb-edit-banner-hint">
+            Click any field to edit · Drag handle to move
+          </span>
+          <button
+            type="button"
+            className="btn btn-mini"
+            disabled={
+              Math.abs(activeSheet.titleBlock.offsetXMm ?? 0) < 0.01 &&
+              Math.abs(activeSheet.titleBlock.offsetYMm ?? 0) < 0.01
+            }
+            onClick={() => updateTitleBlock(activeSheet.id, { offsetXMm: 0, offsetYMm: 0 })}
+          >
+            Reset Position
+          </button>
+          {onOpenTitleBlockModal && (
+            <button
+              type="button"
+              className="btn btn-mini"
+              onClick={() => {
+                exitTitleBlockEditMode();
+                onOpenTitleBlockModal();
+              }}
+            >
+              Title Block Studio…
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn primary btn-mini"
+            onClick={() => exitTitleBlockEditMode()}
+          >
+            Finish Title Block
+          </button>
+        </div>
+      )}
       {activeTool === "balloon" && (
         <div className="tool-mini-bar">
           <span className="mini-bar-title">Balloon</span>

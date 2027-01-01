@@ -1179,6 +1179,14 @@ export function App() {
           }
           if (target?.tagName !== "TEXTAREA" && !target?.isContentEditable) {
             const vp = useViewportStore.getState();
+            if (vp.titleBlockEditMode) {
+              if (vp.editingTitleBlockFieldIndex !== null) {
+                vp.setEditingTitleBlockFieldIndex(null);
+              } else {
+                vp.exitTitleBlockEditMode();
+              }
+              return;
+            }
             vp.setActiveTool("select");
             vp.clearSelection();
           }

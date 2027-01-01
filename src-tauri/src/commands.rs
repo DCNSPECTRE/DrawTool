@@ -702,9 +702,154 @@ pub async fn read_shade_binary(ed2d_path: String) -> Result<Response, String> {
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTemplateEntry {
+    pub path: String,
+    pub file_name: String,
+    pub content: String,
+}
+
+fn resolve_project_templates_dir(project_path: &str) -> Result<PathBuf, String> {
+    let trimmed = project_path.trim();
+    if trimmed.is_empty() {
+        return Err("Project path is empty".to_string());
+    }
+    let p = PathBuf::from(trimmed);
+    let base_dir = if p.is_dir() {
+        p
+    } else if let Some(parent) = p.parent() {
+        if parent.as_os_str().is_empty() {
+            return Err(format!("Cannot resolve parent folder for '{trimmed}'"));
+        }
+        parent.to_path_buf()
+    } else {
+        return Err(format!("Cannot resolve project folder for '{trimmed}'"));
+    };
+    Ok(base_dir.join("templates"))
+}
+
+fn sanitize_template_filename(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        return "custom-template.edtb.json".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".edtb.json") {
+        trimmed.to_string()
+    } else if lower.ends_with(".json") {
+        let stem = &trimmed[..trimmed.len() - 5];
+        format!("{}.edtb.json", stem.trim_end_matches('.'))
+    } else {
+        format!("{trimmed}.edtb.json")
+    }
+}
+
+#[tauri::command]
+pub async fn save_template_to_project_folder(
+    project_path: String,
+    file_name: String,
+    content: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_template_to_project_folder_sync(&project_path, &file_name, &content)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn save_template_to_project_folder_sync(
+    project_path: &str,
+    file_name: &str,
+    content: &str,
+) -> Result<String, String> {
+    let templates_dir = resolve_project_templates_dir(project_path)?;
+    std::fs::create_dir_all(&templates_dir)
+        .map_err(|e| format!("Failed to create '{}': {e}", templates_dir.display()))?;
+    let safe_name = sanitize_template_filename(file_name);
+    let target = templates_dir.join(&safe_name);
+    let tmp_name = format!(".{safe_name}.{}.tmp", uuid::Uuid::new_v4().simple());
+    let tmp_path = templates_dir.join(tmp_name);
+    std::fs::write(&tmp_path, content.as_bytes()).map_err(|e| e.to_string())?;
+    if let Err(err) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("Failed to save '{}': {err}", target.display()));
+    }
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn list_project_folder_templates(
+    project_path: String,
+) -> Result<Vec<ProjectTemplateEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        list_project_folder_templates_sync(&project_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn list_project_folder_templates_sync(project_path: &str) -> Result<Vec<ProjectTemplateEntry>, String> {
+    let templates_dir = resolve_project_templates_dir(project_path)?;
+    let mut scan_dirs = vec![templates_dir.clone()];
+    if let Some(proj_dir) = templates_dir.parent() {
+        scan_dirs.push(proj_dir.to_path_buf());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for dir in scan_dirs {
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+        for item in rd.flatten() {
+            let path = item.path();
+            if !path.is_file() {
+                continue;
+            }
+            let file_name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            if !file_name.to_ascii_lowercase().ends_with(".edtb.json") {
+                continue;
+            }
+            let canonical = path.to_string_lossy().to_string();
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.len() > MAX_TEXT_FILE_BYTES {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                entries.push(ProjectTemplateEntry {
+                    path: canonical,
+                    file_name,
+                    content,
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.file_name.to_ascii_lowercase().cmp(&b.file_name.to_ascii_lowercase()));
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::normalize_dwg_version;
+    use super::{
+        list_project_folder_templates_sync, normalize_dwg_version,
+        resolve_project_templates_dir, sanitize_template_filename,
+        save_template_to_project_folder_sync,
+    };
 
     #[test]
     fn test_normalize_dwg_version() {
@@ -715,5 +860,43 @@ mod tests {
         assert_eq!(normalize_dwg_version(Some("2007")), ("ACAD2007", "r2007"));
         assert_eq!(normalize_dwg_version(Some("2004")), ("ACAD2004", "r2004"));
         assert_eq!(normalize_dwg_version(Some("unknown")), ("ACAD2018", "r2018"));
+    }
+
+    #[test]
+    fn test_sanitize_and_roundtrip_project_templates() {
+        assert_eq!(
+            sanitize_template_filename("../weird/name:A1?.json"),
+            "weirdnameA1.edtb.json"
+        );
+        assert_eq!(sanitize_template_filename("   "), "custom-template.edtb.json");
+        assert_eq!(
+            sanitize_template_filename("CompanyA1.edtb.json"),
+            "CompanyA1.edtb.json"
+        );
+
+        let base = std::env::temp_dir().join(format!("drawtool-tpl-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&base).unwrap();
+        let proj_file = base.join("sample.edraw");
+        std::fs::write(&proj_file, "{}").unwrap();
+
+        let dir_from_file = resolve_project_templates_dir(&proj_file.to_string_lossy()).unwrap();
+        let dir_from_dir = resolve_project_templates_dir(&base.to_string_lossy()).unwrap();
+        assert_eq!(dir_from_file, dir_from_dir);
+        assert!(dir_from_file.ends_with("templates"));
+
+        let saved_path = save_template_to_project_folder_sync(
+            &proj_file.to_string_lossy(),
+            "My Custom A1",
+            r#"{"format":"drawtool-title-block","schemaVersion":1,"template":{"id":"t1","name":"My Custom A1","fields":[]}}"#,
+        )
+        .unwrap();
+        assert!(saved_path.ends_with("My Custom A1.edtb.json"));
+
+        let listed = list_project_folder_templates_sync(&base.to_string_lossy()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].file_name, "My Custom A1.edtb.json");
+        assert!(listed[0].content.contains("My Custom A1"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

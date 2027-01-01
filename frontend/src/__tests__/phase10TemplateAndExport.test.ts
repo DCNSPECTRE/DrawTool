@@ -5,10 +5,12 @@ import {
   ALL_BUILTIN_TITLE_BLOCK_PRESETS,
   BUILTIN_TITLE_BLOCK_PRESETS,
   createIndustrialA1DrawingTemplate,
+  deriveTemplateFileName,
   parseTitleBlockTemplate,
   serializeTitleBlockTemplate,
 } from "@/engine/titleBlockEngine";
 import { useDocumentStore } from "@/store/documentStore";
+import { useViewportStore } from "@/store/viewportStore";
 import { PAPER_DIMENSIONS_MM, resolveTitleBlockTokens, type DrawingSheet } from "@/types/cad";
 
 function makeA1Sheet(template = createIndustrialA1DrawingTemplate()): DrawingSheet {
@@ -341,5 +343,122 @@ describe("Phase 10: Industrial A1 modular template & export options", () => {
       expect(exportTexts).toContain(val);
     }
     expect(exportTexts.some((t) => t.trim() === "")).toBe(false);
+  });
+
+  it("shifts title block geometry, fields, and export coordinates by offsetXMm/offsetYMm and preserves offsets in round-trip", () => {
+    const baseTpl = createIndustrialA1DrawingTemplate();
+    const movedTpl = createIndustrialA1DrawingTemplate();
+    movedTpl.offsetXMm = 25;
+    movedTpl.offsetYMm = 40;
+    movedTpl.sheetWidthMm = 841;
+    movedTpl.sheetHeightMm = 594;
+
+    const docMeta = {
+      projectName: "OFFSET CHECK",
+      author: "QA",
+      revision: "A",
+      documentDateIso: "2026-12-31",
+    };
+    const baseSheet = makeA1Sheet(baseTpl);
+    const movedSheet = makeA1Sheet(movedTpl);
+    const baseLayout = computeSheetLayout(baseSheet, { ...docMeta, sheets: [baseSheet] });
+    const movedLayout = computeSheetLayout(movedSheet, { ...docMeta, sheets: [movedSheet] });
+
+    expect(movedLayout.titleBlockAnchorBaseMm).toEqual(baseLayout.titleBlockAnchorBaseMm);
+    expect(movedLayout.titleBlockRect.x).toBeCloseTo(baseLayout.titleBlockRect.x + 25, 3);
+    expect(movedLayout.titleBlockRect.y).toBeCloseTo(baseLayout.titleBlockRect.y + 40, 3);
+    expect(movedLayout.titleBlockLines[0].p0.x).toBeCloseTo(baseLayout.titleBlockLines[0].p0.x + 25, 3);
+    expect(movedLayout.titleBlockLines[0].p0.y).toBeCloseTo(baseLayout.titleBlockLines[0].p0.y + 40, 3);
+    expect(movedLayout.titleBlockTexts[0].x).toBeCloseTo(baseLayout.titleBlockTexts[0].x + 25, 3);
+    expect(movedLayout.titleBlockTexts[0].y).toBeCloseTo(baseLayout.titleBlockTexts[0].y + 40, 3);
+
+    const ds = useDocumentStore.getState();
+    const sh = ds.doc.sheets[0];
+    ds.updateSheet(sh.id, { paperStandard: "ISO_A1", widthMm: 841, heightMm: 594 });
+    ds.applyTitleBlockTemplate(sh.id, baseTpl, true);
+    const baseExport = buildExportOverlayPayload(useDocumentStore.getState().doc, {
+      mode: "sheet",
+      activeSheetId: sh.id,
+      activeViewId: 1,
+    });
+    ds.applyTitleBlockTemplate(sh.id, movedTpl, true);
+    const movedExport = buildExportOverlayPayload(useDocumentStore.getState().doc, {
+      mode: "sheet",
+      activeSheetId: sh.id,
+      activeViewId: 1,
+    });
+    const baseHdr = baseExport.texts.find((t) => t.text === "REF. DRG No.");
+    const movedHdr = movedExport.texts.find((t) => t.text === "REF. DRG No.");
+    expect(baseHdr && movedHdr).toBeTruthy();
+    expect(movedHdr!.x).toBeCloseTo(baseHdr!.x + 25, 3);
+    expect(movedHdr!.y).toBeCloseTo(baseHdr!.y + 40, 3);
+
+    expect(deriveTemplateFileName("Company A1 — Custom!")).toBe("company-a1-custom.edtb.json");
+    expect(deriveTemplateFileName("   ")).toBe("custom-title-block.edtb.json");
+
+    const parsed = parseTitleBlockTemplate(
+      serializeTitleBlockTemplate(movedTpl, { author: "QA Lead" })
+    );
+    expect(parsed.offsetXMm).toBe(25);
+    expect(parsed.offsetYMm).toBe(40);
+    expect(parsed.sheetWidthMm).toBe(841);
+    expect(parsed.sheetHeightMm).toBe(594);
+    expect(parsed.paperStandard).toBe("ISO_A1");
+    expect(parsed.projectionStandard).toBe("third_angle");
+    expect(parsed.displayUnits).toBe("mm");
+    expect(parsed.rightColumn?.sections).toHaveLength(3);
+  });
+
+  it("maps computeSheetLayout().titleBlockFields to exact original field indices with positive clickable boxes", () => {
+    const tpl = createIndustrialA1DrawingTemplate();
+    const sheet = makeA1Sheet(tpl);
+    const layout = computeSheetLayout(sheet, {
+      projectName: "INDEX TEST",
+      author: "QA",
+      revision: "B",
+      documentDateIso: "2026-12-31",
+      sheets: [sheet],
+    });
+    const ref7Idx = tpl.fields.findIndex((f) => f.key === "ref_7_drg");
+    const rev7FmgIdx = tpl.fields.findIndex((f) => f.key === "rev_7_fmg");
+    const ref7Field = layout.titleBlockFields.find((f) => f.key === "ref_7_drg");
+    const rev7FmgField = layout.titleBlockFields.find((f) => f.key === "rev_7_fmg");
+    expect(ref7Field?.index).toBe(ref7Idx);
+    expect(rev7FmgField?.index).toBe(rev7FmgIdx);
+    for (const f of layout.titleBlockFields) {
+      expect(f.box.width).toBeGreaterThan(0);
+      expect(f.box.height).toBeGreaterThan(0);
+      expect(tpl.fields[f.index]?.key).toBe(f.key);
+    }
+  });
+
+  it("manages viewportStore titleBlockEditMode transitions and auto-exits when switching to model mode", () => {
+    const vp = useViewportStore.getState();
+    vp.resetForTests();
+    expect(useViewportStore.getState().workspaceMode).toBe("model");
+    expect(useViewportStore.getState().uiTheme).toBe("light");
+    expect(useViewportStore.getState().titleBlockEditMode).toBe(false);
+    expect(useViewportStore.getState().editingTitleBlockFieldIndex).toBeNull();
+
+    useViewportStore.getState().setWorkspaceMode("sheet", "sheet-1");
+    useViewportStore.getState().enterTitleBlockEditMode();
+    expect(useViewportStore.getState().titleBlockEditMode).toBe(true);
+    expect(useViewportStore.getState().selection?.kind).toBe("title_block");
+
+    useViewportStore.getState().setEditingTitleBlockFieldIndex(12);
+    expect(useViewportStore.getState().editingTitleBlockFieldIndex).toBe(12);
+
+    // Switching to model space auto-exits title block edit mode
+    useViewportStore.getState().setWorkspaceMode("model");
+    expect(useViewportStore.getState().titleBlockEditMode).toBe(false);
+    expect(useViewportStore.getState().editingTitleBlockFieldIndex).toBeNull();
+
+    // Explicit exit clears state as well
+    useViewportStore.getState().setWorkspaceMode("sheet", "sheet-1");
+    useViewportStore.getState().enterTitleBlockEditMode();
+    useViewportStore.getState().setEditingTitleBlockFieldIndex(3);
+    useViewportStore.getState().exitTitleBlockEditMode();
+    expect(useViewportStore.getState().titleBlockEditMode).toBe(false);
+    expect(useViewportStore.getState().editingTitleBlockFieldIndex).toBeNull();
   });
 });

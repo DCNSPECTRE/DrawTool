@@ -832,6 +832,8 @@ export interface TitleBlockTemplate {
   defaultFontFamily?: string;
   widthMm?: number;
   heightMm?: number;
+  offsetXMm?: number;
+  offsetYMm?: number;
   marginLeftMm?: number;
   marginRightMm?: number;
   marginTopMm?: number;
@@ -848,6 +850,8 @@ export interface TitleBlockTemplate {
   secondaryLogoImage?: TitleBlockImageLogo;
   rightColumn?: TitleBlockRightColumnConfig;
   paperStandard?: PaperStandard;
+  sheetWidthMm?: number;
+  sheetHeightMm?: number;
   projectionStandard?: ProjectionAngleStandard;
   displayUnits?: DisplayUnits;
   sourceFormat?: "builtin" | "custom" | "dxf" | "svg" | "edtb";

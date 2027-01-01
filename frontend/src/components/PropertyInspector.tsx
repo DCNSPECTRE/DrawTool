@@ -21,7 +21,9 @@ import {
   scaleColumnWidthsToTotal,
 } from "@/engine/tableResize";
 import {
+  downloadTemplateFile,
   DRAWING_COLUMN_SECTION_PRESETS,
+  saveCustomTitleBlockToLibrary,
   type DrawingColumnSectionPresetId,
 } from "@/engine/titleBlockEngine";
 import {
@@ -147,6 +149,7 @@ export function PropertyInspector({
   const setSelection = useViewportStore((s) => s.setSelection);
   const clearSelection = useViewportStore((s) => s.clearSelection);
   const setStatus = useViewportStore((s) => s.setStatusMessage);
+  const titleBlockEditMode = useViewportStore((s) => s.titleBlockEditMode);
 
   const layers = Object.values(doc.layers).sort((a, b) => a.id - b.id);
   const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
@@ -1757,6 +1760,105 @@ export function PropertyInspector({
         </div>
       );
     }
+  } else if (selection?.kind === "title_block" && activeSheet) {
+    const tb = activeSheet.titleBlock;
+    const isEditingTb = titleBlockEditMode;
+    const offX = tb.offsetXMm ?? 0;
+    const offY = tb.offsetYMm ?? 0;
+    body = (
+      <div className="insp-body">
+        <div className="insp-title">Title Block</div>
+        <div className="insp-meta">
+          <div>{tb.name}</div>
+          <div>
+            {activeSheet.paperStandard} · {tb.fields.length} fields
+            {tb.anchorMode === "full_width" ? " · Full-width strip" : ""}
+          </div>
+        </div>
+        <label className="insp-row">
+          Offset X (mm)
+          <input
+            type="number"
+            step={1}
+            value={offX}
+            onChange={(e) =>
+              updateTitleBlock(activeSheet.id, { offsetXMm: Number(e.target.value) || 0 })
+            }
+          />
+        </label>
+        <label className="insp-row">
+          Offset Y (mm)
+          <input
+            type="number"
+            step={1}
+            value={offY}
+            onChange={(e) =>
+              updateTitleBlock(activeSheet.id, { offsetYMm: Number(e.target.value) || 0 })
+            }
+          />
+        </label>
+        <button
+          type="button"
+          className="btn"
+          disabled={Math.abs(offX) < 0.01 && Math.abs(offY) < 0.01}
+          onClick={() => updateTitleBlock(activeSheet.id, { offsetXMm: 0, offsetYMm: 0 })}
+        >
+          Reset Position (0, 0)
+        </button>
+        <div className="insp-subsection">
+          <div className="insp-subtitle">Actions</div>
+          <button
+            type="button"
+            className={`btn ${isEditingTb ? "primary" : ""}`}
+            onClick={() => {
+              const vp = useViewportStore.getState();
+              if (vp.titleBlockEditMode) vp.exitTitleBlockEditMode();
+              else vp.enterTitleBlockEditMode();
+            }}
+          >
+            {isEditingTb ? "Finish Editing Title Block" : "Edit Fields In-Place"}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              saveCustomTitleBlockToLibrary({
+                ...tb,
+                paperStandard: activeSheet.paperStandard,
+                sheetWidthMm: activeSheet.widthMm,
+                sheetHeightMm: activeSheet.heightMm,
+                sourceFormat: tb.sourceFormat === "builtin" ? "custom" : tb.sourceFormat,
+              });
+              useViewportStore
+                .getState()
+                .setStatusMessage(`Saved "${tb.name}" to Local Template Library`);
+            }}
+          >
+            Save to Local Library
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              const fname = downloadTemplateFile(
+                {
+                  ...tb,
+                  paperStandard: activeSheet.paperStandard,
+                  sheetWidthMm: activeSheet.widthMm,
+                  sheetHeightMm: activeSheet.heightMm,
+                },
+                { author: doc.author }
+              );
+              useViewportStore
+                .getState()
+                .setStatusMessage(`Exported shareable template: ${fname}`);
+            }}
+          >
+            Export Shareable (.edtb.json)
+          </button>
+        </div>
+      </div>
+    );
   } else if (selection?.kind === "title_block_section" && activeSheet) {
     const rc = activeSheet.titleBlock.rightColumn;
     const focusedSecId = String(selection.id);

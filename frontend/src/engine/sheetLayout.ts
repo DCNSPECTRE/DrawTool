@@ -63,12 +63,29 @@ export interface SheetColumnSectionGeometry {
   bodyLines: SheetTextMm[];
 }
 
+export interface SheetTitleBlockFieldGeometry {
+  index: number; // exact index in sheet.titleBlock.fields
+  key: string;
+  label?: string;
+  templateText: string;
+  resolvedText: string;
+  x: number;
+  y: number;
+  heightMm: number;
+  align: "left" | "center" | "right";
+  bold?: boolean;
+  italic?: boolean;
+  fontFamily?: string;
+  box: SheetRectMm; // clickable bounding box in sheet mm
+}
+
 export interface SheetLayoutGeometry {
   outerRect: SheetRectMm;
   borderRect: SheetRectMm;
   outerBorderLineweightMm: number;
   viewportRect: SheetRectMm;
   titleBlockRect: SheetRectMm;
+  titleBlockAnchorBaseMm: Point2DMm;
   omitTitleBlockOuterRect?: boolean;
   zoneOuterFrameRect?: SheetRectMm;
   zoneLines: SheetLineMm[];
@@ -78,6 +95,7 @@ export interface SheetLayoutGeometry {
   titleBlockRects: SheetStyledRectMm[];
   titleBlockLines: SheetLineMm[];
   titleBlockTexts: SheetTextMm[];
+  titleBlockFields: SheetTitleBlockFieldGeometry[];
   titleBlockLogo?: SheetLogoGeometry;
   titleBlockLogoImage?: SheetImageLogoGeometry;
   titleBlockLogoImage2?: SheetImageLogoGeometry;
@@ -118,8 +136,10 @@ export function computeSheetLayout(
   const isFullWidth = tb.anchorMode === "full_width";
   const tbW = isFullWidth ? borderW : Math.min(rawTbW, borderW);
   const tbH = Math.min(rawTbH, borderH * 0.55);
-  const tbX = isFullWidth ? borderX : borderX + borderW - tbW;
-  const tbY = borderY;
+  const baseTbX = isFullWidth ? borderX : borderX + borderW - tbW;
+  const baseTbY = borderY;
+  const tbX = baseTbX + (tb.offsetXMm ?? 0);
+  const tbY = baseTbY + (tb.offsetYMm ?? 0);
   const scaleX = rawTbW > 0 ? tbW / rawTbW : 1;
   const scaleY = rawTbH > 0 ? tbH / rawTbH : 1;
 
@@ -256,17 +276,22 @@ export function computeSheetLayout(
 
   const hasPrimaryLogo = Boolean(tb.logoImage?.dataUrl) || tb.vectorLogoPaths.length > 0;
   const hasSecondaryLogo = Boolean(tb.secondaryLogoImage?.dataUrl);
-  const visibleFields = tb.fields.filter((f) => {
-    if (f.key === "logo_1_placeholder" && hasPrimaryLogo) return false;
-    if (f.key === "logo_2_placeholder" && hasSecondaryLogo) return false;
-    return true;
-  });
+  const indexedVisibleFields = tb.fields
+    .map((field, index) => ({ field, index }))
+    .filter(({ field }) => {
+      if (field.key === "logo_1_placeholder" && hasPrimaryLogo) return false;
+      if (field.key === "logo_2_placeholder" && hasSecondaryLogo) return false;
+      return true;
+    });
+  const visibleFields = indexedVisibleFields.map((x) => x.field);
 
   let titleBlockRects: SheetStyledRectMm[] = [];
   let titleBlockLines: SheetLineMm[] = [];
   let titleBlockTexts: SheetTextMm[] = [];
+  let titleBlockFields: SheetTitleBlockFieldGeometry[] = [];
   let titleBlockLogo: SheetLogoGeometry | undefined;
 
+  const minScale = Math.min(scaleX, scaleY);
   const hasCustomGeometry = (tb.lines && tb.lines.length > 0) || (tb.rects && tb.rects.length > 0);
   if (hasCustomGeometry) {
     titleBlockRects = (tb.rects ?? []).map((r) => ({
@@ -285,18 +310,65 @@ export function computeSheetLayout(
       rgba: l.rgba,
       dashed: l.dashed,
     }));
-    titleBlockTexts = visibleFields.map((f) => ({
+    titleBlockTexts = indexedVisibleFields.map(({ field: f }) => ({
       x: tbX + f.xMm * scaleX,
       y: tbY + f.yMm * scaleY,
       text: resolveTitleBlockTokens(f.templateText, tokenCtx),
       label: f.label,
-      heightMm: Math.max(1.5, (f.fontSizeMm || 3.2) * Math.min(scaleX, scaleY)),
+      heightMm: Math.max(1.5, (f.fontSizeMm || 3.2) * minScale),
       align: f.align ?? "left",
       bold: f.bold,
       italic: f.italic,
       fontFamily: f.fontFamily,
       rgba: f.rgba,
     }));
+    titleBlockFields = indexedVisibleFields.map(({ field: f, index }) => {
+      const fx = tbX + f.xMm * scaleX;
+      const fy = tbY + f.yMm * scaleY;
+      const resolvedText = resolveTitleBlockTokens(f.templateText, tokenCtx);
+      const effH = Math.max(1.5, (f.fontSizeMm || 3.2) * minScale);
+      let box: SheetRectMm;
+      if (f.widthMm && f.heightMm) {
+        const w = f.widthMm * scaleX;
+        const h = f.heightMm * scaleY;
+        const bx =
+          f.align === "center"
+            ? fx - w * 0.5
+            : f.align === "right"
+            ? fx - w
+            : Math.max(tbX, fx - 2 * scaleX);
+        const by = Math.max(tbY, fy - 1.8 * scaleY);
+        box = { x: bx, y: by, width: w, height: h };
+      } else {
+        const lines = (resolvedText || f.templateText || " ").replace(/\r\n/g, "\n").split("\n");
+        const maxChars = Math.max(6, ...lines.map((l) => l.length));
+        const w = Math.max(14 * scaleX, Math.min(tbW * 0.85, maxChars * effH * 0.68 + 6));
+        const h = Math.max(5.5 * scaleY, lines.length * effH * 1.55 + (f.label ? 2.5 : 1.0));
+        const bx =
+          f.align === "center"
+            ? fx - w * 0.5
+            : f.align === "right"
+            ? fx - w
+            : Math.max(tbX, fx - 1.5);
+        const by = Math.max(tbY, fy - (lines.length - 1) * effH * 1.55 - 1.8);
+        box = { x: bx, y: by, width: w, height: h };
+      }
+      return {
+        index,
+        key: f.key,
+        label: f.label,
+        templateText: f.templateText,
+        resolvedText,
+        x: fx,
+        y: fy,
+        heightMm: effH,
+        align: f.align ?? "left",
+        bold: f.bold,
+        italic: f.italic,
+        fontFamily: f.fontFamily,
+        box,
+      };
+    });
   } else {
     // Backward-compatible default layout when custom lines/rects are absent
     titleBlockLines = [
@@ -318,6 +390,33 @@ export function computeSheetLayout(
         italic: f.italic,
         fontFamily: f.fontFamily,
         rgba: f.rgba,
+      };
+    });
+    titleBlockFields = indexedVisibleFields.map(({ field: f, index }, idx) => {
+      const resolvedText = resolveTitleBlockTokens(f.templateText, tokenCtx);
+      const relY = idx === 0 ? tbH * 0.76 : idx === 1 ? tbH * 0.43 : tbH * 0.12;
+      const effH = Math.min(f.fontSizeMm || 4, tbH * 0.2);
+      const fx = tbX + 5;
+      const fy = tbY + relY;
+      return {
+        index,
+        key: f.key,
+        label: f.label,
+        templateText: f.templateText,
+        resolvedText,
+        x: fx,
+        y: fy,
+        heightMm: effH,
+        align: f.align ?? "left",
+        bold: f.bold ?? idx === 0,
+        italic: f.italic,
+        fontFamily: f.fontFamily,
+        box: {
+          x: tbX + 2,
+          y: Math.max(tbY, fy - 2),
+          width: Math.max(40, tbW - 4),
+          height: Math.max(8, tbH * 0.28),
+        },
       };
     });
   }
@@ -465,6 +564,7 @@ export function computeSheetLayout(
     outerBorderLineweightMm,
     viewportRect,
     titleBlockRect: { x: tbX, y: tbY, width: tbW, height: tbH },
+    titleBlockAnchorBaseMm: { x: baseTbX, y: baseTbY },
     omitTitleBlockOuterRect: Boolean(tb.omitOuterRect),
     zoneOuterFrameRect,
     zoneLines,
@@ -474,6 +574,7 @@ export function computeSheetLayout(
     titleBlockRects,
     titleBlockLines,
     titleBlockTexts,
+    titleBlockFields,
     titleBlockLogo,
     titleBlockLogoImage,
     titleBlockLogoImage2,

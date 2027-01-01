@@ -80,7 +80,8 @@ export type SelectionKind =
   | "leader_note"
   | "revision_cloud"
   | "general_table"
-  | "title_block_section";
+  | "title_block_section"
+  | "title_block";
 
 export interface TypedSelection {
   kind: SelectionKind;
@@ -143,6 +144,8 @@ function createInitialViewportState() {
     selectedEntityId: null as number | null,
     selection: null as TypedSelection | null,
     hoveredViewId: null as number | null,
+    titleBlockEditMode: false,
+    editingTitleBlockFieldIndex: null as number | null,
     balloonDraft: { ...DEFAULT_BALLOON_DRAFT } as BalloonDraftState,
     pendingViewPlacement: null as PendingViewPlacementState | null,
     highlightedNodeIds: [] as number[],
@@ -183,6 +186,8 @@ export interface ViewportState {
   selectedEntityId: number | null;
   selection: TypedSelection | null;
   hoveredViewId: number | null;
+  titleBlockEditMode: boolean;
+  editingTitleBlockFieldIndex: number | null;
   balloonDraft: BalloonDraftState;
   pendingViewPlacement: PendingViewPlacementState | null;
   highlightedNodeIds: number[];
@@ -217,6 +222,9 @@ export interface ViewportState {
   setSelectedEntityId: (entityId: number | null) => void;
   setSelection: (selection: TypedSelection | null) => void;
   setHoveredViewId: (viewId: number | null) => void;
+  enterTitleBlockEditMode: () => void;
+  exitTitleBlockEditMode: () => void;
+  setEditingTitleBlockFieldIndex: (idx: number | null) => void;
   setBalloonDraft: (patch: Partial<BalloonDraftState>) => void;
   advanceBalloonDraftLabel: () => void;
   setPendingViewPlacement: (pending: PendingViewPlacementState | null) => void;
@@ -352,6 +360,8 @@ export const useViewportStore = create<ViewportState>((set) => ({
         activeSheetKey: targetSheet,
         activeSnap: null,
         activeSnapViewId: null,
+        titleBlockEditMode: false,
+        editingTitleBlockFieldIndex: null,
         modelCamera: nextModelCamera,
         hasVisitedModel: nextHasVisitedModel,
         sheetCameras: nextSheetCameras,
@@ -410,6 +420,8 @@ export const useViewportStore = create<ViewportState>((set) => ({
         activeSheetKey: targetSheet,
         activeSnap: null,
         activeSnapViewId: null,
+        titleBlockEditMode: false,
+        editingTitleBlockFieldIndex: null,
         modelCamera: nextModelCamera,
         hasVisitedModel: nextHasVisitedModel,
         sheetCameras: nextSheetCameras,
@@ -438,6 +450,8 @@ export const useViewportStore = create<ViewportState>((set) => ({
       hadSaved = Boolean(nextHasVisitedSheet[sheetId] && saved);
       return {
         activeSheetKey: sheetId,
+        titleBlockEditMode: false,
+        editingTitleBlockFieldIndex: null,
         sheetCameras: nextSheetCameras,
         hasVisitedSheet: nextHasVisitedSheet,
         ...(s.workspaceMode === "sheet" && saved
@@ -501,6 +515,24 @@ export const useViewportStore = create<ViewportState>((set) => ({
         !selection || selection.kind !== "xcaf" ? [] : s.highlightedNodeIds,
     })),
   setHoveredViewId: (hoveredViewId) => set({ hoveredViewId }),
+  enterTitleBlockEditMode: () =>
+    set((s) => ({
+      titleBlockEditMode: true,
+      editingTitleBlockFieldIndex: null,
+      activeTool: "select",
+      activeSnap: null,
+      activeSnapViewId: null,
+      selection: { kind: "title_block", id: s.activeSheetKey },
+      selectedEntityId: null,
+      highlightedNodeIds: [],
+    })),
+  exitTitleBlockEditMode: () =>
+    set({
+      titleBlockEditMode: false,
+      editingTitleBlockFieldIndex: null,
+    }),
+  setEditingTitleBlockFieldIndex: (editingTitleBlockFieldIndex) =>
+    set({ editingTitleBlockFieldIndex }),
   setBalloonDraft: (patch) =>
     set((s) => ({
       balloonDraft: { ...s.balloonDraft, ...patch },

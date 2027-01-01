@@ -109,7 +109,8 @@ type DragTarget =
   | { kind: "datum"; id: string; viewId: number; basePos: Point2DMm }
   | { kind: "surface_finish"; id: string; viewId: number; basePos: Point2DMm }
   | { kind: "weld"; id: string; viewId: number; basePos: Point2DMm }
-  | { kind: "center_mark"; id: string; viewId: number; basePos: Point2DMm };
+  | { kind: "center_mark"; id: string; viewId: number; basePos: Point2DMm }
+  | { kind: "title_block"; sheetId: string; baseOffset: Point2DMm };
 
 interface ActiveDragState {
   target: DragTarget;
@@ -266,6 +267,7 @@ export function VectorOverlayLayer({
   const updateSurfaceFinish = useDocumentStore((s) => s.updateSurfaceFinish);
   const updateWeldSymbol = useDocumentStore((s) => s.updateWeldSymbol);
   const updateCenterMark = useDocumentStore((s) => s.updateCenterMark);
+  const updateTitleBlock = useDocumentStore((s) => s.updateTitleBlock);
 
   const cameraCenterXMm = useViewportStore((s) => s.cameraCenterXMm);
   const cameraCenterYMm = useViewportStore((s) => s.cameraCenterYMm);
@@ -275,9 +277,19 @@ export function VectorOverlayLayer({
   const selection = useViewportStore((s) => s.selection);
   const setSelection = useViewportStore((s) => s.setSelection);
   const hoveredViewId = useViewportStore((s) => s.hoveredViewId);
+  const uiTheme = useViewportStore((s) => s.uiTheme);
+  const titleBlockEditMode = useViewportStore((s) => s.titleBlockEditMode);
+  const editingTitleBlockFieldIndex = useViewportStore((s) => s.editingTitleBlockFieldIndex);
+  const enterTitleBlockEditMode = useViewportStore((s) => s.enterTitleBlockEditMode);
+  const setEditingTitleBlockFieldIndex = useViewportStore((s) => s.setEditingTitleBlockFieldIndex);
 
   const [geoRev, setGeoRev] = useState(0);
   useEffect(() => geometryStore.subscribe(() => setGeoRev((r) => r + 1)), []);
+
+  const [inlineTbValue, setInlineTbValue] = useState("");
+  const [hoveredTbFieldIdx, setHoveredTbFieldIdx] = useState<number | null>(null);
+  const inlineInputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
+  const skipBlurCommitRef = useRef(false);
 
   const [dragState, setDragState] = useState<ActiveDragState | null>(null);
   const dragRef = useRef<ActiveDragState | null>(null);
@@ -531,6 +543,19 @@ export function VectorOverlayLayer({
         const nextX = Number(snapGrid(t.baseOffset.x + d.dxSheetMm).toFixed(2));
         const nextY = Number(snapGrid(t.baseOffset.y + d.dySheetMm).toFixed(2));
         updateView(t.viewId, { calloutLabelOffsetMm: { x: nextX, y: nextY } });
+        return;
+      }
+      if (t.kind === "title_block") {
+        const sh = ds.doc.sheets.find((s) => s.id === t.sheetId);
+        if (sh) {
+          const nextX = Number(
+            Math.max(-sh.widthMm * 0.85, Math.min(sh.widthMm * 0.85, snapGrid(t.baseOffset.x + d.dxSheetMm))).toFixed(2)
+          );
+          const nextY = Number(
+            Math.max(-sh.heightMm * 0.25, Math.min(sh.heightMm * 0.9, snapGrid(t.baseOffset.y + d.dySheetMm))).toFixed(2)
+          );
+          updateTitleBlock(t.sheetId, { offsetXMm: nextX, offsetYMm: nextY });
+        }
         return;
       }
       if (t.kind === "view_resize") {
@@ -909,12 +934,28 @@ export function VectorOverlayLayer({
     updateSurfaceFinish,
     updateWeldSymbol,
     updateCenterMark,
+    updateTitleBlock,
   ]);
 
-  const canSelectSvg = activeTool === "select";
+  useEffect(() => {
+    if (editingTitleBlockFieldIndex === null || !activeSheet) return;
+    const f = activeSheet.titleBlock.fields[editingTitleBlockFieldIndex];
+    if (!f) {
+      setEditingTitleBlockFieldIndex(null);
+      return;
+    }
+    skipBlurCommitRef.current = false;
+    setInlineTbValue(f.templateText);
+    requestAnimationFrame(() => {
+      inlineInputRef.current?.focus();
+      inlineInputRef.current?.select?.();
+    });
+  }, [editingTitleBlockFieldIndex, activeSheet, setEditingTitleBlockFieldIndex]);
+
+  const canSelectSvg = activeTool === "select" && !titleBlockEditMode;
 
   const startDrag = (e: React.PointerEvent, target: DragTarget) => {
-    if (!canSelectSvg || e.button !== 0) return;
+    if ((!canSelectSvg && target.kind !== "title_block") || e.button !== 0) return;
     e.stopPropagation();
     const state: ActiveDragState = {
       target,
@@ -2231,7 +2272,325 @@ export function VectorOverlayLayer({
     );
   };
 
+  const tbDragDelta: Point2DMm =
+    dragState?.target.kind === "title_block" && dragState.target.sheetId === activeSheet?.id
+      ? { x: dragState.dxSheetMm, y: dragState.dySheetMm }
+      : { x: 0, y: 0 };
+  const tbDragDxPx = tbDragDelta.x * pxPerMm;
+  const tbDragDyPx = -tbDragDelta.y * pxPerMm;
+  const isTbSelected =
+    Boolean(activeSheet) &&
+    ((selection?.kind === "title_block" && selection.id === activeSheet!.id) ||
+      titleBlockEditMode);
+
+  const commitInlineTbField = (fieldIdx: number, nextText: string) => {
+    if (!activeSheet) return;
+    const prevFields = activeSheet.titleBlock.fields;
+    if (!prevFields[fieldIdx] || prevFields[fieldIdx].templateText === nextText) return;
+    const nextFields = prevFields.map((f, i) =>
+      i === fieldIdx ? { ...f, templateText: nextText } : f
+    );
+    updateTitleBlock(activeSheet.id, { fields: nextFields });
+  };
+
+  const renderTitleBlockGroup = () => {
+    if (!isSheet || !sheetLayout || !activeSheet) return null;
+    const tb = activeSheet.titleBlock;
+    const trRect = sheetLayout.titleBlockRect;
+    const tbSX = toSx(trRect.x);
+    const tbSY = toSy(trRect.y + trRect.height);
+    const tbSW = Math.max(1, trRect.width * pxPerMm);
+    const tbSH = Math.max(1, trRect.height * pxPerMm);
+    const gripW = Math.max(92, Math.min(138, tbSW * 0.42));
+    const gripH = 20;
+    const gripX = tbSX + Math.max(4, Math.min(tbSW - gripW - 4, tbSW * 0.5 - gripW * 0.5));
+    const gripY = tbSY - gripH - 3;
+
+    return (
+      <g
+        className="title-block-interactive-group"
+        transform={
+          tbDragDxPx !== 0 || tbDragDyPx !== 0
+            ? `translate(${tbDragDxPx}, ${tbDragDyPx})`
+            : undefined
+        }
+        pointerEvents={canSelectSvg || titleBlockEditMode ? "auto" : "none"}
+        style={{
+          cursor:
+            dragState?.target.kind === "title_block"
+              ? "grabbing"
+              : titleBlockEditMode
+              ? "grab"
+              : canSelectSvg
+              ? "pointer"
+              : "default",
+        }}
+        onPointerDown={(e) => {
+          if (!canSelectSvg && !titleBlockEditMode) return;
+          if (e.button !== 0) return;
+          setSelection({ kind: "title_block", id: activeSheet.id });
+          if (titleBlockEditMode) {
+            startDrag(e, {
+              kind: "title_block",
+              sheetId: activeSheet.id,
+              baseOffset: { x: tb.offsetXMm ?? 0, y: tb.offsetYMm ?? 0 },
+            });
+          } else {
+            e.stopPropagation();
+          }
+        }}
+        onDoubleClick={(e) => {
+          if (!canSelectSvg) return;
+          e.stopPropagation();
+          enterTitleBlockEditMode();
+        }}
+      >
+        {!sheetLayout.omitTitleBlockOuterRect && (
+          <rect
+            x={tbSX}
+            y={tbSY}
+            width={tbSW}
+            height={tbSH}
+            fill="#ffffff"
+            stroke="#0f172a"
+            strokeWidth={1.6}
+          />
+        )}
+        {sheetLayout.titleBlockRects.map((tr, i) => (
+          <rect
+            key={`tr-${i}`}
+            x={toSx(tr.x)}
+            y={toSy(tr.y + tr.height)}
+            width={tr.width * pxPerMm}
+            height={tr.height * pxPerMm}
+            fill={tr.fillRgba ? rgbaToCss(tr.fillRgba) : "#ffffff"}
+            stroke={tr.strokeRgba ? rgbaToCss(tr.strokeRgba) : "#0f172a"}
+            strokeWidth={lwPx(tr.lineweightMm, 1.0)}
+          />
+        ))}
+        {sheetLayout.titleBlockLines.map((tl, i) => (
+          <line
+            key={`tl-${i}`}
+            x1={toSx(tl.p0.x)}
+            y1={toSy(tl.p0.y)}
+            x2={toSx(tl.p1.x)}
+            y2={toSy(tl.p1.y)}
+            stroke={tl.rgba ? rgbaToCss(tl.rgba) : "#0f172a"}
+            strokeWidth={lwPx(tl.lineweightMm, 0.9)}
+            strokeDasharray={tl.dashed ? "5,3" : undefined}
+          />
+        ))}
+        {sheetLayout.titleBlockLogo && (() => {
+          const { box, viewBox, paths } = sheetLayout.titleBlockLogo;
+          const [vbX, vbY, vbW, vbH] = viewBox;
+          return (
+            <svg
+              x={toSx(box.x)}
+              y={toSy(box.y + box.height)}
+              width={Math.max(1, box.width * pxPerMm)}
+              height={Math.max(1, box.height * pxPerMm)}
+              viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
+              preserveAspectRatio="xMidYMid meet"
+              pointerEvents="none"
+            >
+              {paths.map((d, pi) => (
+                <path
+                  key={`logo-${pi}`}
+                  d={d}
+                  fill="#0f172a"
+                  fillOpacity={0.9}
+                  stroke="#0f172a"
+                  strokeWidth={0.5}
+                />
+              ))}
+            </svg>
+          );
+        })()}
+        {sheetLayout.titleBlockLogoImage && (() => {
+          const { box, dataUrl, opacity, preserveAspect } = sheetLayout.titleBlockLogoImage;
+          return (
+            <image
+              href={dataUrl}
+              x={toSx(box.x)}
+              y={toSy(box.y + box.height)}
+              width={Math.max(1, box.width * pxPerMm)}
+              height={Math.max(1, box.height * pxPerMm)}
+              opacity={opacity}
+              preserveAspectRatio={preserveAspect ? "xMidYMid meet" : "none"}
+              pointerEvents="none"
+            />
+          );
+        })()}
+        {sheetLayout.titleBlockLogoImage2 && (() => {
+          const { box, dataUrl, opacity, preserveAspect } = sheetLayout.titleBlockLogoImage2;
+          return (
+            <image
+              href={dataUrl}
+              x={toSx(box.x)}
+              y={toSy(box.y + box.height)}
+              width={Math.max(1, box.width * pxPerMm)}
+              height={Math.max(1, box.height * pxPerMm)}
+              opacity={opacity}
+              preserveAspectRatio={preserveAspect ? "xMidYMid meet" : "none"}
+              pointerEvents="none"
+            />
+          );
+        })()}
+        <g pointerEvents="none">
+          {sheetLayout.titleBlockTexts.map((tt, i) => {
+            if (!tt.label && !tt.text.trim()) return null;
+            const anchor =
+              tt.align === "center" ? "middle" : tt.align === "right" ? "end" : "start";
+            const tbStyle = resolveEntityTextStyle(doc.textSettings, "titleBlock", {
+              fontFamily: tt.fontFamily ?? tb.defaultFontFamily,
+              italic: tt.italic,
+            });
+            const fs = Math.max(1.2, tt.heightMm * pxPerMm);
+            const labelFs = Math.max(0.8, 1.5 * pxPerMm);
+            const lines = tt.text.replace(/\r\n/g, "\n").split("\n");
+            const stepMm = tt.heightMm * 1.55;
+            return (
+              <g key={`tt-${i}`}>
+                {tt.label && (
+                  <text
+                    x={toSx(tt.x)}
+                    y={toSy(tt.y + tt.heightMm + 0.9)}
+                    fill="#64748b"
+                    fontSize={labelFs}
+                    textAnchor={anchor}
+                    fontWeight={600}
+                    fontFamily={tbStyle.fontFamily}
+                  >
+                    {tt.label}
+                  </text>
+                )}
+                {lines.map((ln, li) =>
+                  !ln ? null : (
+                    <text
+                      key={`tt-${i}-${li}`}
+                      x={toSx(tt.x)}
+                      y={toSy(tt.y - li * stepMm)}
+                      fill={
+                        tt.rgba
+                          ? rgbaToCss(tt.rgba)
+                          : tbStyle.colorRgba !== undefined
+                          ? rgbaToCss(tbStyle.colorRgba)
+                          : "#0f172a"
+                      }
+                      fontSize={fs}
+                      textAnchor={anchor}
+                      fontFamily={tbStyle.fontFamily}
+                      fontWeight={tt.bold || tbStyle.bold ? 700 : 400}
+                      fontStyle={tbStyle.italic ? "italic" : undefined}
+                    >
+                      {ln}
+                    </text>
+                  )
+                )}
+              </g>
+            );
+          })}
+        </g>
+
+        {/* Interactive per-field hitboxes while in Fusion-style edit mode */}
+        {titleBlockEditMode &&
+          sheetLayout.titleBlockFields.map((fld) => {
+            const isEditing = editingTitleBlockFieldIndex === fld.index;
+            const isHov = hoveredTbFieldIdx === fld.index;
+            return (
+              <rect
+                key={`tbf-${fld.index}-${fld.key}`}
+                data-tb-field-key={fld.key}
+                className={`tb-sheet-field-hit${isEditing ? " active" : isHov ? " hover" : ""}`}
+                x={toSx(fld.box.x)}
+                y={toSy(fld.box.y + fld.box.height)}
+                width={Math.max(4, fld.box.width * pxPerMm)}
+                height={Math.max(4, fld.box.height * pxPerMm)}
+                onPointerEnter={() => setHoveredTbFieldIdx(fld.index)}
+                onPointerLeave={() =>
+                  setHoveredTbFieldIdx((prev) => (prev === fld.index ? null : prev))
+                }
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditingTitleBlockFieldIndex(fld.index);
+                }}
+              >
+                <title>
+                  {fld.key}
+                  {fld.resolvedText ? `: ${fld.resolvedText}` : " — click to edit"}
+                </title>
+              </rect>
+            );
+          })}
+
+        {/* Selection / Edit outline & draggable Move Title Block grip */}
+        {isTbSelected && (
+          <g className="tb-selection-chrome">
+            <rect
+              x={tbSX - 1}
+              y={tbSY - 1}
+              width={tbSW + 2}
+              height={tbSH + 2}
+              fill="none"
+              stroke="#0284c7"
+              strokeWidth={titleBlockEditMode ? 2.2 : 1.6}
+              strokeDasharray={titleBlockEditMode ? undefined : "6,3"}
+              pointerEvents="none"
+            />
+            <g
+              className="tb-move-handle"
+              data-testid="tb-move-handle"
+              style={{
+                cursor: dragState?.target.kind === "title_block" ? "grabbing" : "grab",
+              }}
+              onPointerDown={(e) => {
+                startDrag(e, {
+                  kind: "title_block",
+                  sheetId: activeSheet.id,
+                  baseOffset: { x: tb.offsetXMm ?? 0, y: tb.offsetYMm ?? 0 },
+                });
+              }}
+            >
+              <rect
+                x={gripX}
+                y={gripY}
+                width={gripW}
+                height={gripH}
+                rx={4}
+                fill="#0284c7"
+                stroke="#ffffff"
+                strokeWidth={1.2}
+              />
+              <text
+                x={gripX + gripW * 0.5}
+                y={gripY + gripH * 0.5}
+                fill="#ffffff"
+                fontSize={10.5}
+                fontWeight={600}
+                textAnchor="middle"
+                dominantBaseline="central"
+                fontFamily="system-ui, -apple-system, sans-serif"
+                pointerEvents="none"
+              >
+                ✥ Move Title Block
+              </text>
+            </g>
+          </g>
+        )}
+      </g>
+    );
+  };
+
+  const editingTbField =
+    isSheet && titleBlockEditMode && editingTitleBlockFieldIndex !== null && sheetLayout
+      ? sheetLayout.titleBlockFields.find((f) => f.index === editingTitleBlockFieldIndex) ?? null
+      : null;
+
   return (
+    <>
     <svg
       className="vector-overlay-svg"
       width={widthPx}
@@ -2430,151 +2789,8 @@ export function VectorOverlayLayer({
             </g>
           )}
 
-          {/* Custom Title Block container + double-click to edit */}
-          <g
-            pointerEvents={canSelectSvg ? "auto" : "none"}
-            style={{ cursor: canSelectSvg ? "pointer" : "default" }}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-              onDoubleClickTitleBlock?.();
-            }}
-          >
-            {!sheetLayout.omitTitleBlockOuterRect && (
-              <rect
-                x={toSx(sheetLayout.titleBlockRect.x)}
-                y={toSy(sheetLayout.titleBlockRect.y + sheetLayout.titleBlockRect.height)}
-                width={sheetLayout.titleBlockRect.width * pxPerMm}
-                height={sheetLayout.titleBlockRect.height * pxPerMm}
-                fill="#ffffff"
-                stroke="#0f172a"
-                strokeWidth={1.6}
-              />
-            )}
-            {sheetLayout.titleBlockRects.map((tr, i) => (
-              <rect
-                key={`tr-${i}`}
-                x={toSx(tr.x)}
-                y={toSy(tr.y + tr.height)}
-                width={tr.width * pxPerMm}
-                height={tr.height * pxPerMm}
-                fill={tr.fillRgba ? rgbaToCss(tr.fillRgba) : "none"}
-                stroke={tr.strokeRgba ? rgbaToCss(tr.strokeRgba) : "#0f172a"}
-                strokeWidth={lwPx(tr.lineweightMm, 1.0)}
-              />
-            ))}
-            {sheetLayout.titleBlockLines.map((tl, i) => (
-              <line
-                key={`tl-${i}`}
-                x1={toSx(tl.p0.x)}
-                y1={toSy(tl.p0.y)}
-                x2={toSx(tl.p1.x)}
-                y2={toSy(tl.p1.y)}
-                stroke={tl.rgba ? rgbaToCss(tl.rgba) : "#0f172a"}
-                strokeWidth={lwPx(tl.lineweightMm, 0.9)}
-                strokeDasharray={tl.dashed ? "5,3" : undefined}
-              />
-            ))}
-            {sheetLayout.titleBlockLogo && (() => {
-              const { box, viewBox, paths } = sheetLayout.titleBlockLogo;
-              const [vbX, vbY, vbW, vbH] = viewBox;
-              return (
-                <svg
-                  x={toSx(box.x)}
-                  y={toSy(box.y + box.height)}
-                  width={Math.max(1, box.width * pxPerMm)}
-                  height={Math.max(1, box.height * pxPerMm)}
-                  viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
-                  preserveAspectRatio="xMidYMid meet"
-                >
-                  {paths.map((d, pi) => (
-                    <path
-                      key={`logo-${pi}`}
-                      d={d}
-                      fill="#0f172a"
-                      fillOpacity={0.9}
-                      stroke="#0f172a"
-                      strokeWidth={0.5}
-                    />
-                  ))}
-                </svg>
-              );
-            })()}
-            {sheetLayout.titleBlockLogoImage && (() => {
-              const { box, dataUrl, opacity, preserveAspect } = sheetLayout.titleBlockLogoImage;
-              return (
-                <image
-                  href={dataUrl}
-                  x={toSx(box.x)}
-                  y={toSy(box.y + box.height)}
-                  width={Math.max(1, box.width * pxPerMm)}
-                  height={Math.max(1, box.height * pxPerMm)}
-                  opacity={opacity}
-                  preserveAspectRatio={preserveAspect ? "xMidYMid meet" : "none"}
-                />
-              );
-            })()}
-            {sheetLayout.titleBlockLogoImage2 && (() => {
-              const { box, dataUrl, opacity, preserveAspect } = sheetLayout.titleBlockLogoImage2;
-              return (
-                <image
-                  href={dataUrl}
-                  x={toSx(box.x)}
-                  y={toSy(box.y + box.height)}
-                  width={Math.max(1, box.width * pxPerMm)}
-                  height={Math.max(1, box.height * pxPerMm)}
-                  opacity={opacity}
-                  preserveAspectRatio={preserveAspect ? "xMidYMid meet" : "none"}
-                />
-              );
-            })()}
-            {sheetLayout.titleBlockTexts.map((tt, i) => {
-              if (!tt.label && !tt.text.trim()) return null;
-              const anchor =
-                tt.align === "center" ? "middle" : tt.align === "right" ? "end" : "start";
-              const tbStyle = resolveEntityTextStyle(doc.textSettings, "titleBlock", {
-                fontFamily: tt.fontFamily ?? activeSheet?.titleBlock.defaultFontFamily,
-                italic: tt.italic,
-              });
-              const fs = Math.max(1.2, tt.heightMm * pxPerMm);
-              const labelFs = Math.max(0.8, 1.5 * pxPerMm);
-              const lines = tt.text.replace(/\r\n/g, "\n").split("\n");
-              const stepMm = tt.heightMm * 1.55;
-              return (
-                <g key={`tt-${i}`}>
-                  {tt.label && (
-                    <text
-                      x={toSx(tt.x)}
-                      y={toSy(tt.y + tt.heightMm + 0.9)}
-                      fill="#64748b"
-                      fontSize={labelFs}
-                      textAnchor={anchor}
-                      fontWeight={600}
-                      fontFamily={tbStyle.fontFamily}
-                    >
-                      {tt.label}
-                    </text>
-                  )}
-                  {lines.map((ln, li) =>
-                    !ln ? null : (
-                      <text
-                        key={`tt-${i}-${li}`}
-                        x={toSx(tt.x)}
-                        y={toSy(tt.y - li * stepMm)}
-                        fill={tt.rgba ? rgbaToCss(tt.rgba) : tbStyle.colorRgba !== undefined ? rgbaToCss(tbStyle.colorRgba) : "#0f172a"}
-                        fontSize={fs}
-                        textAnchor={anchor}
-                        fontFamily={tbStyle.fontFamily}
-                        fontWeight={tt.bold || tbStyle.bold ? 700 : 400}
-                        fontStyle={tbStyle.italic ? "italic" : undefined}
-                      >
-                        {ln}
-                      </text>
-                    )
-                  )}
-                </g>
-              );
-            })}
-          </g>
+          {/* Custom Title Block container (elevated above dimming veil when editing in-place) */}
+          {!titleBlockEditMode && renderTitleBlockGroup()}
         </g>
       )}
 
@@ -3916,6 +4132,164 @@ export function VectorOverlayLayer({
               })
             );
           })}
+      {/* Fusion-style dimming veil & elevated crisp Title Block while editing in-place */}
+      {isSheet && titleBlockEditMode && (
+        <g className="tb-edit-overlay-group">
+          <rect
+            className="tb-edit-dim-veil"
+            x={0}
+            y={0}
+            width={widthPx}
+            height={heightPx}
+            fill={uiTheme === "dark" ? "rgba(15, 23, 42, 0.72)" : "rgba(226, 232, 240, 0.72)"}
+            pointerEvents="none"
+          />
+          {renderTitleBlockGroup()}
+        </g>
+      )}
     </svg>
+
+    {isSheet && titleBlockEditMode && editingTbField && (() => {
+      const boxW = Math.max(240, Math.min(380, editingTbField.box.width * pxPerMm));
+      const rawIsMulti =
+        inlineTbValue.includes("\n") ||
+        editingTbField.key === "drawing_title" ||
+        editingTbField.key === "disclaimer";
+      const boxH = rawIsMulti ? 104 : 62;
+      const rawLeft = toSx(editingTbField.box.x) + tbDragDxPx;
+      const rawTop = toSy(editingTbField.box.y + editingTbField.box.height) + tbDragDyPx;
+      const bottomSafeMargin = 64;
+      const topSafeMargin = 58;
+      const left = Math.max(8, Math.min(Math.max(8, widthPx - boxW - 8), rawLeft));
+      const preferredTop =
+        rawTop + boxH > heightPx - bottomSafeMargin
+          ? rawTop - boxH - 8
+          : rawTop;
+      const top = Math.max(
+        topSafeMargin,
+        Math.min(Math.max(topSafeMargin, heightPx - boxH - bottomSafeMargin), preferredTop)
+      );
+
+      const advanceField = (dir: -1 | 1) => {
+        if (!sheetLayout) return;
+        const fields = sheetLayout.titleBlockFields;
+        const curPos = fields.findIndex((f) => f.index === editingTbField.index);
+        if (curPos < 0) return;
+        const nextPos = (curPos + dir + fields.length) % fields.length;
+        setEditingTitleBlockFieldIndex(fields[nextPos].index);
+      };
+
+      const inlineTokens = [
+        "{{project.name}}",
+        "{{project.number}}",
+        "{{sheet.number}}",
+        "{{sheet.name}}",
+        "{{sheet.total}}",
+        "{{drawing.number}}",
+        "{{paper.short}}",
+        "{{scale}}",
+        "{{date}}",
+        "{{author}}",
+        "{{revision}}",
+        "{{company}}",
+      ];
+
+      return (
+        <div className="tb-inline-editor-layer">
+          <div
+            className="tb-inline-editor-box"
+            style={{ left, top, width: boxW }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onBlur={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+              if (!skipBlurCommitRef.current) {
+                commitInlineTbField(editingTbField.index, inlineTbValue);
+              }
+              skipBlurCommitRef.current = false;
+              setEditingTitleBlockFieldIndex(null);
+            }}
+          >
+            <div className="tb-inline-editor-hdr">
+              <span className="tb-inline-editor-key" title={editingTbField.key}>
+                {editingTbField.label || editingTbField.key}
+              </span>
+              <select
+                className="cad-select-mini"
+                aria-label="Insert token"
+                value=""
+                onChange={(e) => {
+                  const tok = e.target.value;
+                  if (!tok) return;
+                  setInlineTbValue((prev) => `${prev}${prev ? " " : ""}${tok}`);
+                  e.target.value = "";
+                  requestAnimationFrame(() => inlineInputRef.current?.focus());
+                }}
+              >
+                <option value="">+ Token…</option>
+                {inlineTokens.map((t) => (
+                  <option key={t} value={t}>{t}</option>
+                ))}
+              </select>
+            </div>
+            {rawIsMulti ? (
+              <textarea
+                ref={(el) => { inlineInputRef.current = el; }}
+                className="tb-inline-editor-input"
+                rows={3}
+                value={inlineTbValue}
+                aria-label={`Edit ${editingTbField.key}`}
+                onChange={(e) => setInlineTbValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    skipBlurCommitRef.current = true;
+                    setEditingTitleBlockFieldIndex(null);
+                  } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    skipBlurCommitRef.current = true;
+                    commitInlineTbField(editingTbField.index, inlineTbValue);
+                    setEditingTitleBlockFieldIndex(null);
+                  } else if (e.key === "Tab") {
+                    e.preventDefault();
+                    skipBlurCommitRef.current = true;
+                    commitInlineTbField(editingTbField.index, inlineTbValue);
+                    advanceField(e.shiftKey ? -1 : 1);
+                  }
+                }}
+              />
+            ) : (
+              <input
+                ref={(el) => { inlineInputRef.current = el; }}
+                type="text"
+                className="tb-inline-editor-input"
+                value={inlineTbValue}
+                aria-label={`Edit ${editingTbField.key}`}
+                onChange={(e) => setInlineTbValue(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    skipBlurCommitRef.current = true;
+                    setEditingTitleBlockFieldIndex(null);
+                  } else if (e.key === "Enter") {
+                    e.preventDefault();
+                    skipBlurCommitRef.current = true;
+                    commitInlineTbField(editingTbField.index, inlineTbValue);
+                    setEditingTitleBlockFieldIndex(null);
+                  } else if (e.key === "Tab") {
+                    e.preventDefault();
+                    skipBlurCommitRef.current = true;
+                    commitInlineTbField(editingTbField.index, inlineTbValue);
+                    advanceField(e.shiftKey ? -1 : 1);
+                  }
+                }}
+              />
+            )}
+          </div>
+        </div>
+      );
+    })()}
+    </>
   );
 }

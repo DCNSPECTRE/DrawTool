@@ -1,17 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 import {
   isTauriRuntime,
+  listProjectFolderTemplates,
+  openFolderDialog,
   openSvgLogoDialog,
   openTitleBlockImportDialog,
   readTextFile,
+  saveTemplateToProjectFolder,
   saveTitleBlockTemplateDialog,
   writeTextFile,
+  type ProjectTemplateEntry,
 } from "@/bridge/tauriBridge";
 import {
   ALL_BUILTIN_TITLE_BLOCK_PRESETS,
   BUILTIN_TITLE_BLOCK_PRESETS,
   createGridTitleBlockTemplate,
   deleteCustomTitleBlockFromLibrary,
+  deriveTemplateFileName,
+  downloadTemplateFile,
   DRAWING_COLUMN_SECTION_PRESETS,
   extractSvgLogoPaths,
   importTitleBlockFromDxf,
@@ -165,6 +171,10 @@ export function TitleBlockDesignerModal({
   const [undoStack, setUndoStack] = useState<TitleBlockTemplate[]>([]);
   const [redoStack, setRedoStack] = useState<TitleBlockTemplate[]>([]);
   const [library, setLibrary] = useState<TitleBlockTemplate[]>([]);
+  const [projectFolderPath, setProjectFolderPath] = useState<string>("");
+  const [projectTemplates, setProjectTemplates] = useState<
+    Array<{ entry: ProjectTemplateEntry; template: TitleBlockTemplate }>
+  >([]);
   const [selection, setSelection] = useState<StudioSelection>({ kind: "field", index: 0 });
   const [showRawTokens, setShowRawTokens] = useState(false);
   const [snapMm, setSnapMm] = useState<number>(1);
@@ -202,6 +212,26 @@ export function TitleBlockDesignerModal({
   const imgLogoInputRef = useRef<HTMLInputElement | null>(null);
   const imgLogo2InputRef = useRef<HTMLInputElement | null>(null);
 
+  const refreshProjectTemplates = (pathOrDir: string) => {
+    if (!isTauriRuntime() || !pathOrDir.trim()) {
+      setProjectTemplates([]);
+      return;
+    }
+    void listProjectFolderTemplates(pathOrDir)
+      .then((entries) => {
+        const parsedList: Array<{ entry: ProjectTemplateEntry; template: TitleBlockTemplate }> = [];
+        for (const entry of entries) {
+          try {
+            parsedList.push({ entry, template: parseTitleBlockTemplate(entry.content) });
+          } catch {
+            // Skip malformed JSON files
+          }
+        }
+        setProjectTemplates(parsedList);
+      })
+      .catch(() => setProjectTemplates([]));
+  };
+
   useEffect(() => {
     if (!open || !activeSheet) return;
     setTab(initialTab);
@@ -209,6 +239,9 @@ export function TitleBlockDesignerModal({
     setUndoStack([]);
     setRedoStack([]);
     setLibrary(loadCustomTitleBlockLibrary());
+    const projPath = doc.edrawProjectPath ?? "";
+    setProjectFolderPath(projPath);
+    refreshProjectTemplates(projPath);
     setProjectName(doc.projectName);
     setAuthor(doc.author);
     setRevision(doc.revision);
@@ -440,55 +473,94 @@ export function TitleBlockDesignerModal({
     reader.readAsDataURL(file);
   };
 
-  const handleExportTemplate = async () => {
-    const payload: TitleBlockTemplate = {
-      ...draft,
-      paperStandard,
-      projectionStandard,
-      displayUnits,
-    };
-    const json = serializeTitleBlockTemplate(payload);
-    const defaultName = `${draft.name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "title-block"}.edtb.json`;
+  const buildShareablePayload = (tpl: TitleBlockTemplate): TitleBlockTemplate => ({
+    ...tpl,
+    paperStandard,
+    sheetWidthMm: Math.max(50, Number(sheetW) || 841),
+    sheetHeightMm: Math.max(50, Number(sheetH) || 594),
+    projectionStandard,
+    displayUnits,
+  });
+
+  const handleExportTemplateFor = async (tpl: TitleBlockTemplate) => {
+    const payload = buildShareablePayload(tpl);
+    const json = serializeTitleBlockTemplate(payload, { author });
+    const defaultName = deriveTemplateFileName(payload.name);
     try {
       if (isTauriRuntime()) {
         const out = await saveTitleBlockTemplateDialog(defaultName);
         if (!out) return;
         await writeTextFile(out, json);
-        setNotice(`Exported template to ${out}`);
+        setNotice(`Exported shareable template to ${out}`);
       } else {
-        const blob = new Blob([json], { type: "application/json" });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = defaultName;
-        a.click();
-        URL.revokeObjectURL(url);
-        setNotice(`Downloaded ${defaultName}`);
+        downloadTemplateFile(payload, { author });
+        setNotice(`Downloaded shareable template ${defaultName}`);
       }
     } catch (err) {
       setNotice(`Export error: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
-  const handleSaveToLibrary = () => {
+  const handleExportTemplate = async () => handleExportTemplateFor(draft);
+
+  const handleSaveToProjectFolder = async (tpl: TitleBlockTemplate = draft) => {
+    const payload = buildShareablePayload(tpl);
+    const fileName = deriveTemplateFileName(payload.name);
+    const json = serializeTitleBlockTemplate(payload, { author });
+    try {
+      if (isTauriRuntime()) {
+        let target = projectFolderPath.trim() || (doc.edrawProjectPath ?? "");
+        if (!target) {
+          const picked = await openFolderDialog("Select Project Folder to Save Template");
+          if (!picked) return;
+          target = picked;
+          setProjectFolderPath(picked);
+        }
+        const savedPath = await saveTemplateToProjectFolder(target, fileName, json);
+        refreshProjectTemplates(target);
+        setNotice(`Saved template to project folder: ${savedPath}`);
+      } else {
+        const saved = saveCustomTitleBlockToLibrary({
+          ...payload,
+          id:
+            payload.id.startsWith("iso-") ||
+            payload.id.startsWith("ansi-") ||
+            payload.id.startsWith("arch-") ||
+            payload.id.startsWith("minimal-") ||
+            payload.id.startsWith("industrial-") ||
+            payload.id.startsWith("inventor-")
+              ? `custom-${Date.now().toString(36)}`
+              : payload.id,
+          sourceFormat: payload.sourceFormat === "builtin" ? "custom" : payload.sourceFormat,
+        });
+        setLibrary(saved);
+        downloadTemplateFile(payload, { author });
+        setNotice(
+          `Downloaded ${fileName} for your project folder & saved "${payload.name}" to Local Library`
+        );
+      }
+    } catch (err) {
+      setNotice(`Project folder save failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleSaveToLibrary = (tpl: TitleBlockTemplate = draft) => {
+    const payload = buildShareablePayload(tpl);
     const saved = saveCustomTitleBlockToLibrary({
-      ...draft,
-      paperStandard,
-      projectionStandard,
-      displayUnits,
+      ...payload,
       id:
-        draft.id.startsWith("iso-") ||
-        draft.id.startsWith("ansi-") ||
-        draft.id.startsWith("arch-") ||
-        draft.id.startsWith("minimal-") ||
-        draft.id.startsWith("industrial-") ||
-        draft.id.startsWith("inventor-")
+        payload.id.startsWith("iso-") ||
+        payload.id.startsWith("ansi-") ||
+        payload.id.startsWith("arch-") ||
+        payload.id.startsWith("minimal-") ||
+        payload.id.startsWith("industrial-") ||
+        payload.id.startsWith("inventor-")
           ? `custom-${Date.now().toString(36)}`
-          : draft.id,
-      sourceFormat: draft.sourceFormat === "builtin" ? "custom" : draft.sourceFormat,
+          : payload.id,
+      sourceFormat: payload.sourceFormat === "builtin" ? "custom" : payload.sourceFormat,
     });
     setLibrary(saved);
-    setNotice(`Saved "${draft.name}" (${paperStandard}) to your Template Library`);
+    setNotice(`Saved "${payload.name}" (${paperStandard}) to Local Template Library`);
   };
 
   const handleApply = (applyToAll: boolean) => {
@@ -796,14 +868,20 @@ export function TitleBlockDesignerModal({
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
-        className="modal-card modal-xl"
+        className="modal-card modal-xl tb-studio-shell"
         role="dialog"
         aria-modal="true"
-        aria-label="Custom Template & Title Block Studio"
+        aria-label="Title Block Studio — Separate Template Editor"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <span>Custom Template &amp; Title Block Studio</span>
+          <div className="tb-studio-title-wrap">
+            <button type="button" className="btn-mini" onClick={onClose} title="Return to drawing">
+              ← Back to Drawing
+            </button>
+            <span>Title Block Studio</span>
+            <span className="tb-studio-subtitle">Separate Template Editor</span>
+          </div>
           <div className="modal-tabs">
             <button className={tab === "design" ? "active" : ""} onClick={() => setTab("design")}>
               Visual Designer
@@ -2083,7 +2161,7 @@ export function TitleBlockDesignerModal({
                         <thead>
                           <tr>
                             <th style={{ width: 34 }}>Row</th>
-                            <th style={{ width: 52 }}>REV</th>
+                            <th style={{ width: 76 }}>REV</th>
                             <th style={{ width: 88 }}>DATE</th>
                             <th style={{ minWidth: 190 }}>DESCRIPTION</th>
                             {REV_SIG_KEYS.map((sig) => (
@@ -2097,7 +2175,7 @@ export function TitleBlockDesignerModal({
                           {revRows.map((r) => (
                             <tr key={`rev-row-${r}`}>
                               <td className="tb-row-num">{r}</td>
-                              {renderCellInput(`rev_${r}`, "", 40)}
+                              {renderCellInput(`rev_${r}`, "", 64)}
                               {renderCellInput(`rev_${r}_date`, "", 76)}
                               {renderCellInput(`rev_${r}_desc`, "", 180)}
                               {REV_SIG_KEYS.map((sig) =>
@@ -2311,11 +2389,14 @@ export function TitleBlockDesignerModal({
                 <button className="btn" onClick={() => void handleImportSvgLogo()}>
                   Embed Vector SVG Logo…
                 </button>
-                <button className="btn" onClick={handleSaveToLibrary}>
-                  Save Template to Library
+                <button className="btn" onClick={() => handleSaveToLibrary()}>
+                  Save to Local Library
+                </button>
+                <button className="btn" onClick={() => void handleSaveToProjectFolder()}>
+                  Save to Project Folder…
                 </button>
                 <button className="btn" onClick={() => void handleExportTemplate()}>
-                  Export .edtb.json…
+                  Export Shareable (.edtb.json)…
                 </button>
               </div>
               <div className="tb-subhdr">Built-In CAD Title Block Standards</div>
@@ -2346,10 +2427,85 @@ export function TitleBlockDesignerModal({
                   </button>
                 ))}
               </div>
-              <div className="tb-subhdr">Saved Custom Templates ({library.length})</div>
+
+              <div className="tb-subhdr" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>Project Folder Templates ({projectTemplates.length})</span>
+                <div style={{ display: "flex", gap: 4 }}>
+                  {isTauriRuntime() && (
+                    <button
+                      type="button"
+                      className="btn-mini"
+                      onClick={async () => {
+                        const picked = await openFolderDialog("Browse Project Folder for Templates");
+                        if (!picked) return;
+                        setProjectFolderPath(picked);
+                        refreshProjectTemplates(picked);
+                      }}
+                    >
+                      Choose Folder…
+                    </button>
+                  )}
+                  {isTauriRuntime() && projectFolderPath && (
+                    <button
+                      type="button"
+                      className="btn-mini"
+                      onClick={() => refreshProjectTemplates(projectFolderPath)}
+                    >
+                      Refresh
+                    </button>
+                  )}
+                </div>
+              </div>
+              {projectTemplates.length === 0 ? (
+                <div className="empty-hint">
+                  {isTauriRuntime()
+                    ? projectFolderPath
+                      ? `No .edtb.json templates found in "${projectFolderPath}" or its templates/ subfolder yet. Click "Save to Project Folder…" to share one with your project.`
+                      : "Save your .edraw project or click \"Choose Folder…\" to load/store shared .edtb.json templates inside a project's templates/ folder."
+                    : "In the desktop app, templates save directly into <project_folder>/templates/*.edtb.json. In browser preview, \"Save to Project Folder…\" downloads a portable .edtb.json file and saves to Local Library."}
+                </div>
+              ) : (
+                <div className="tb-preset-grid">
+                  {projectTemplates.map(({ entry, template: item }) => (
+                    <div key={entry.path} className="tb-preset-card">
+                      <button
+                        className="tb-preset-load"
+                        onClick={() => {
+                          commitDraft(() => cloneTb(item));
+                          if (item.paperStandard) {
+                            setPaperStandard(item.paperStandard);
+                            const d = PAPER_DIMENSIONS_MM[item.paperStandard];
+                            setSheetW(item.sheetWidthMm ?? d.widthMm);
+                            setSheetH(item.sheetHeightMm ?? d.heightMm);
+                          }
+                          if (item.projectionStandard) setProjectionStandard(item.projectionStandard);
+                          if (item.displayUnits) setDisplayUnits(item.displayUnits);
+                          setSelection(item.fields.length > 0 ? { kind: "field", index: 0 } : null);
+                          setNotice(`Loaded project template: ${entry.fileName}`);
+                        }}
+                      >
+                        <strong>{item.name}</strong>
+                        <span>{entry.fileName} · {item.fields.length} fields</span>
+                      </button>
+                      <div className="tb-preset-actions">
+                        <button
+                          type="button"
+                          className="btn-mini"
+                          title="Copy into Local Library"
+                          onClick={() => handleSaveToLibrary(item)}
+                        >
+                          + Library
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="tb-subhdr">Saved Local Library ({library.length})</div>
               {library.length === 0 ? (
                 <div className="empty-hint">
-                  No custom templates saved yet. Import a logo or DXF/SVG, customize your title block, and click Save Template to Library. Saved templates also appear on the Start Screen.
+                  No custom templates saved yet. Import a logo or DXF/SVG, customize your title block, and click Save to Local Library. Saved templates also appear on the Start Screen.
                 </div>
               ) : (
                 <div className="tb-preset-grid">
@@ -2362,8 +2518,8 @@ export function TitleBlockDesignerModal({
                           if (item.paperStandard) {
                             setPaperStandard(item.paperStandard);
                             const d = PAPER_DIMENSIONS_MM[item.paperStandard];
-                            setSheetW(d.widthMm);
-                            setSheetH(d.heightMm);
+                            setSheetW(item.sheetWidthMm ?? d.widthMm);
+                            setSheetH(item.sheetHeightMm ?? d.heightMm);
                           }
                           if (item.projectionStandard) setProjectionStandard(item.projectionStandard);
                           if (item.displayUnits) setDisplayUnits(item.displayUnits);
@@ -2377,13 +2533,31 @@ export function TitleBlockDesignerModal({
                           {item.logoImage?.dataUrl || item.vectorLogoPaths.length > 0 ? " · Logo" : ""}
                         </span>
                       </button>
-                      <button
-                        className="btn-icon-sm"
-                        title="Delete from library"
-                        onClick={() => setLibrary(deleteCustomTitleBlockFromLibrary(item.id))}
-                      >
-                        ×
-                      </button>
+                      <div className="tb-preset-actions">
+                        <button
+                          type="button"
+                          className="btn-mini"
+                          title="Save this template to project folder"
+                          onClick={() => void handleSaveToProjectFolder(item)}
+                        >
+                          Project
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-mini"
+                          title="Export shareable .edtb.json file"
+                          onClick={() => void handleExportTemplateFor(item)}
+                        >
+                          Export
+                        </button>
+                        <button
+                          className="btn-icon-sm"
+                          title="Delete from library"
+                          onClick={() => setLibrary(deleteCustomTitleBlockFromLibrary(item.id))}
+                        >
+                          ×
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -2491,6 +2665,34 @@ export function TitleBlockDesignerModal({
                 <input type="number" value={tbH} onChange={(e) => setDraft((p) => ({ ...p, heightMm: Math.max(20, Number(e.target.value) || 52) }))} />
               </label>
               <label>
+                Title Block Offset X (mm)
+                <input
+                  type="number"
+                  step={1}
+                  value={draft.offsetXMm ?? 0}
+                  onChange={(e) => setDraft((p) => ({ ...p, offsetXMm: Number(e.target.value) || 0 }))}
+                />
+              </label>
+              <label>
+                Title Block Offset Y (mm)
+                <input
+                  type="number"
+                  step={1}
+                  value={draft.offsetYMm ?? 0}
+                  onChange={(e) => setDraft((p) => ({ ...p, offsetYMm: Number(e.target.value) || 0 }))}
+                />
+              </label>
+              <div style={{ display: "flex", alignItems: "end" }}>
+                <button
+                  type="button"
+                  className="btn-mini"
+                  disabled={Math.abs(draft.offsetXMm ?? 0) < 0.01 && Math.abs(draft.offsetYMm ?? 0) < 0.01}
+                  onClick={() => setDraft((p) => ({ ...p, offsetXMm: 0, offsetYMm: 0 }))}
+                >
+                  Reset Position (0, 0)
+                </button>
+              </div>
+              <label>
                 Zone Columns
                 <input type="number" min={2} max={16} value={draft.zoneColumns} onChange={(e) => setDraft((p) => ({ ...p, zoneColumns: Number(e.target.value) || 8 }))} />
               </label>
@@ -2531,7 +2733,15 @@ export function TitleBlockDesignerModal({
         </div>
 
         <div className="modal-footer">
-          <button className="btn" onClick={handleSaveToLibrary}>Save to Library</button>
+          <button type="button" className="btn" onClick={() => handleSaveToLibrary()}>
+            Save to Local Library
+          </button>
+          <button type="button" className="btn" onClick={() => void handleSaveToProjectFolder()}>
+            Save to Project Folder
+          </button>
+          <button type="button" className="btn" onClick={() => void handleExportTemplate()}>
+            Export Shareable (.edtb.json)
+          </button>
           <span style={{ flex: 1 }} />
           <button className="btn" onClick={onClose}>Cancel</button>
           <button className="btn" onClick={() => handleApply(true)}>Apply to All Sheets</button>

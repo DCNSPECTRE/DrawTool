@@ -1227,16 +1227,48 @@ export function svgPathToPolylines(
   return polylines;
 }
 
-export function serializeTitleBlockTemplate(template: TitleBlockTemplate): string {
+export function deriveTemplateFileName(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `${slug || "custom-title-block"}.edtb.json`;
+}
+
+export function serializeTitleBlockTemplate(
+  template: TitleBlockTemplate,
+  meta?: { author?: string }
+): string {
   return JSON.stringify(
     {
       format: "drawtool-title-block",
       schemaVersion: 1,
+      savedAtIso: new Date().toISOString(),
+      ...(meta?.author ? { author: meta.author } : {}),
       template: cloneTemplate(template),
     },
     null,
     2
   );
+}
+
+export function downloadTemplateFile(
+  template: TitleBlockTemplate,
+  meta?: { author?: string }
+): string {
+  const fileName = deriveTemplateFileName(template.name);
+  const json = serializeTitleBlockTemplate(template, meta);
+  if (typeof document !== "undefined" && typeof URL !== "undefined") {
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+  return fileName;
 }
 
 export function parseTitleBlockTemplate(jsonText: string): TitleBlockTemplate {
@@ -1289,6 +1321,8 @@ export function parseTitleBlockTemplate(jsonText: string): TitleBlockTemplate {
     })),
     widthMm: typeof raw.widthMm === "number" ? raw.widthMm : undefined,
     heightMm: typeof raw.heightMm === "number" ? raw.heightMm : undefined,
+    offsetXMm: typeof raw.offsetXMm === "number" && Number.isFinite(raw.offsetXMm) ? raw.offsetXMm : undefined,
+    offsetYMm: typeof raw.offsetYMm === "number" && Number.isFinite(raw.offsetYMm) ? raw.offsetYMm : undefined,
     marginLeftMm: typeof raw.marginLeftMm === "number" ? raw.marginLeftMm : undefined,
     marginRightMm: typeof raw.marginRightMm === "number" ? raw.marginRightMm : undefined,
     marginTopMm: typeof raw.marginTopMm === "number" ? raw.marginTopMm : undefined,
@@ -1332,6 +1366,8 @@ export function parseTitleBlockTemplate(jsonText: string): TitleBlockTemplate {
           } satisfies TitleBlockRightColumnConfig)
         : undefined,
     paperStandard: raw.paperStandard,
+    sheetWidthMm: typeof raw.sheetWidthMm === "number" && Number.isFinite(raw.sheetWidthMm) ? raw.sheetWidthMm : undefined,
+    sheetHeightMm: typeof raw.sheetHeightMm === "number" && Number.isFinite(raw.sheetHeightMm) ? raw.sheetHeightMm : undefined,
     projectionStandard: raw.projectionStandard,
     displayUnits: raw.displayUnits,
     sourceFormat: "edtb",

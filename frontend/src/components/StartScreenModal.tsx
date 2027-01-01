@@ -1,4 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import {
+  isTauriRuntime,
+  openTitleBlockImportDialog,
+  readTextFile,
+} from "@/bridge/tauriBridge";
 import { BrandLogo, IconImport, IconOpen, IconSheet } from "@/components/CadIcons";
 import {
   clearRecentProjects,
@@ -11,7 +16,11 @@ import {
 import {
   ALL_BUILTIN_TITLE_BLOCK_PRESETS,
   BUILTIN_TITLE_BLOCK_PRESETS,
+  importTitleBlockFromDxf,
+  importTitleBlockFromSvg,
   loadCustomTitleBlockLibrary,
+  parseTitleBlockTemplate,
+  saveCustomTitleBlockToLibrary,
 } from "@/engine/titleBlockEngine";
 import {
   PAPER_DIMENSIONS_MM,
@@ -240,11 +249,50 @@ export function StartScreenModal({
     useState<ProjectionAngleStandard>("third_angle");
   const [displayUnits, setDisplayUnits] = useState<DisplayUnits>("mm");
   const [showOnStartup, setShowOnStartup] = useState<boolean>(() => shouldShowSplashOnStartup());
+  const [importNotice, setImportNotice] = useState<string>("");
+  const importFileRef = useRef<HTMLInputElement | null>(null);
+
+  const ingestSharedTemplate = (fileName: string, text: string) => {
+    try {
+      const lower = fileName.toLowerCase();
+      const stem = fileName.replace(/^.*[\\/]/, "").replace(/\.[^.]+$/, "");
+      const parsed = lower.endsWith(".dxf")
+        ? importTitleBlockFromDxf(text, stem)
+        : lower.endsWith(".svg")
+        ? importTitleBlockFromSvg(text, stem)
+        : parseTitleBlockTemplate(text);
+      const nextLib = saveCustomTitleBlockToLibrary(parsed);
+      setCustomTemplates(nextLib);
+      setSelectedTplId(parsed.id);
+      if (parsed.paperStandard) setPaperStandard(parsed.paperStandard);
+      if (parsed.projectionStandard) setProjectionStandard(parsed.projectionStandard);
+      if (parsed.displayUnits) setDisplayUnits(parsed.displayUnits);
+      setImportNotice(`Imported "${parsed.name}" into Local Library`);
+    } catch (err) {
+      setImportNotice(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleImportSharedTemplate = async () => {
+    if (isTauriRuntime()) {
+      try {
+        const path = await openTitleBlockImportDialog();
+        if (!path) return;
+        const text = await readTextFile(path);
+        ingestSharedTemplate(path, text);
+      } catch (err) {
+        setImportNotice(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      importFileRef.current?.click();
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
     setRecent(loadRecentProjects());
     setCustomTemplates(loadCustomTitleBlockLibrary());
+    setImportNotice("");
   }, [open]);
 
   useEffect(() => {
@@ -423,17 +471,40 @@ export function StartScreenModal({
 
             <div className="splash-section-hdr">
               <span>Templates ({allTemplates.length})</span>
-              <button
-                type="button"
-                className="btn-mini"
-                onClick={() => {
-                  onClose();
-                  onOpenTemplateEditor();
-                }}
-              >
-                + New Custom Template
-              </button>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <input
+                  ref={importFileRef}
+                  type="file"
+                  accept=".json,.dxf,.svg"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    void file.text().then((txt) => ingestSharedTemplate(file.name, txt));
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn-mini"
+                  onClick={() => void handleImportSharedTemplate()}
+                  title="Import a shared .edtb.json, DXF, or SVG template into your Local Library"
+                >
+                  Import Shared Template (.edtb.json)…
+                </button>
+                <button
+                  type="button"
+                  className="btn-mini"
+                  onClick={() => {
+                    onClose();
+                    onOpenTemplateEditor();
+                  }}
+                >
+                  + New Custom Template
+                </button>
+              </div>
             </div>
+            {importNotice && <div className="tb-notice" style={{ marginBottom: 6 }}>{importNotice}</div>}
             <div className="splash-tpl-grid">
               {allTemplates.map(({ tpl, isCustom }) => {
                 const active = tpl.id === selectedEntry?.tpl.id;

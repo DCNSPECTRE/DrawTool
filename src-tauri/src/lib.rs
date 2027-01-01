@@ -68,6 +68,8 @@ pub fn run() {
             commands::take_pending_launch_target,
             commands::read_text_file,
             commands::write_text_file,
+            commands::save_template_to_project_folder,
+            commands::list_project_folder_templates,
             commands::read_shade_binary,
         ])
         .run(tauri::generate_context!())
