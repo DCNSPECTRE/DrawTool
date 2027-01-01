@@ -1,4 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import {
+  isTauriRuntime,
+  openTitleBlockImportDialog,
+  readTextFile,
+} from "@/bridge/tauriBridge";
 import { BrandLogo, IconImport, IconOpen, IconSheet } from "@/components/CadIcons";
 import {
   clearRecentProjects,
@@ -9,8 +14,13 @@ import {
   type RecentProjectEntry,
 } from "@/engine/recentProjects";
 import {
+  ALL_BUILTIN_TITLE_BLOCK_PRESETS,
   BUILTIN_TITLE_BLOCK_PRESETS,
+  importTitleBlockFromDxf,
+  importTitleBlockFromSvg,
   loadCustomTitleBlockLibrary,
+  parseTitleBlockTemplate,
+  saveCustomTitleBlockToLibrary,
 } from "@/engine/titleBlockEngine";
 import {
   PAPER_DIMENSIONS_MM,
@@ -74,12 +84,30 @@ function TemplateThumbnail({
   const mR = template.marginRightMm ?? 10;
   const mT = template.marginTopMm ?? 10;
   const mB = template.marginBottomMm ?? 10;
-  const tbW = Math.min(template.widthMm ?? 180, Math.max(40, W - mL - mR));
-  const tbH = Math.min(template.heightMm ?? 52, Math.max(20, H - mT - mB));
-  const tbX = W - mR - tbW;
+  const borderW = Math.max(40, W - mL - mR);
+  const borderH = Math.max(20, H - mT - mB);
+  const isFullWidth = template.anchorMode === "full_width";
+  const tbW = isFullWidth ? borderW : Math.min(template.widthMm ?? 180, borderW);
+  const tbH = Math.min(template.heightMm ?? 52, borderH);
+  const tbX = isFullWidth ? mL : W - mR - tbW;
   const tbY = H - mB - tbH;
   const hasLogo =
     template.vectorLogoPaths.length > 0 || Boolean(template.logoImage?.dataUrl);
+  const rawTbW = template.widthMm ?? 180;
+  const rawTbH = template.heightMm ?? 52;
+  const scaleX = rawTbW > 0 ? tbW / rawTbW : 1;
+  const scaleY = rawTbH > 0 ? tbH / rawTbH : 1;
+  const visRightSecs = template.rightColumn?.enabled
+    ? template.rightColumn.sections.filter((s) => s.visible !== false)
+    : [];
+  const rightColW =
+    visRightSecs.length > 0 && template.rightColumn
+      ? Math.min(borderW * 0.45, template.rightColumn.widthMm * scaleX)
+      : 0;
+  const rightColBottomOff = template.rightColumn
+    ? template.rightColumn.bottomOffsetMm * scaleY
+    : 0;
+  const rightColH = Math.max(0, borderH - rightColBottomOff);
 
   return (
     <svg
@@ -89,11 +117,22 @@ function TemplateThumbnail({
       aria-hidden="true"
     >
       <rect x={0} y={0} width={W} height={H} fill="#ffffff" stroke="#94a3b8" strokeWidth={Math.max(2, W * 0.005)} />
+      {template.zoneGridOuterFrame && (
+        <rect
+          x={mL * 0.45}
+          y={mT * 0.45}
+          width={Math.max(10, W - (mL + mR) * 0.45)}
+          height={Math.max(10, H - (mT + mB) * 0.45)}
+          fill="none"
+          stroke="#475569"
+          strokeWidth={Math.max(1.2, W * 0.0028)}
+        />
+      )}
       <rect
         x={mL}
         y={mT}
-        width={Math.max(10, W - mL - mR)}
-        height={Math.max(10, H - mT - mB)}
+        width={borderW}
+        height={borderH}
         fill="#f8fafc"
         stroke="#0f172a"
         strokeWidth={Math.max(2, W * 0.005)}
@@ -101,57 +140,86 @@ function TemplateThumbnail({
       {template.borderZoneGrid && (
         <g stroke="#cbd5e1" strokeWidth={Math.max(1, W * 0.002)}>
           {Array.from({ length: Math.max(0, template.zoneColumns - 1) }).map((_, i) => {
-            const x = mL + ((W - mL - mR) * (i + 1)) / template.zoneColumns;
+            const x = mL + (borderW * (i + 1)) / template.zoneColumns;
             return (
               <g key={`c-${i}`}>
-                <line x1={x} y1={0} x2={x} y2={mT} />
-                <line x1={x} y1={H - mB} x2={x} y2={H} />
+                <line x1={x} y1={template.zoneGridOuterFrame ? mT * 0.45 : 0} x2={x} y2={mT} />
+                <line x1={x} y1={H - mB} x2={x} y2={template.zoneGridOuterFrame ? H - mB * 0.45 : H} />
               </g>
             );
           })}
           {Array.from({ length: Math.max(0, template.zoneRows - 1) }).map((_, i) => {
-            const y = mT + ((H - mT - mB) * (i + 1)) / template.zoneRows;
+            const y = mT + (borderH * (i + 1)) / template.zoneRows;
             return (
               <g key={`r-${i}`}>
-                <line x1={0} y1={y} x2={mL} y2={y} />
-                <line x1={W - mR} y1={y} x2={W} y2={y} />
+                <line x1={template.zoneGridOuterFrame ? mL * 0.45 : 0} y1={y} x2={mL} y2={y} />
+                <line x1={W - mR} y1={y} x2={template.zoneGridOuterFrame ? W - mR * 0.45 : W} y2={y} />
               </g>
             );
           })}
         </g>
       )}
-      <rect
-        x={tbX}
-        y={tbY}
-        width={tbW}
-        height={tbH}
-        fill="#e0f2fe"
-        fillOpacity={0.55}
-        stroke="#0f172a"
-        strokeWidth={Math.max(1.8, W * 0.004)}
-      />
-      {(template.lines ?? []).slice(0, 12).map((ln, idx) => (
+      {visRightSecs.length > 0 && rightColW > 0 && rightColH > 0 && (
+        <rect
+          x={W - mR - rightColW}
+          y={mT}
+          width={rightColW}
+          height={rightColH}
+          fill="#fef3c7"
+          fillOpacity={0.5}
+          stroke="#0f172a"
+          strokeWidth={Math.max(1.5, W * 0.003)}
+        />
+      )}
+      {template.omitOuterRect && template.rects && template.rects.length > 0 ? (
+        template.rects.map((r, ri) => (
+          <rect
+            key={`tr-${ri}`}
+            x={tbX + r.xMm * scaleX}
+            y={tbY + (tbH - (r.yMm + r.heightMm) * scaleY)}
+            width={r.widthMm * scaleX}
+            height={r.heightMm * scaleY}
+            fill="#e0f2fe"
+            fillOpacity={0.55}
+            stroke="#0f172a"
+            strokeWidth={Math.max(1.6, W * 0.0035)}
+          />
+        ))
+      ) : (
+        <rect
+          x={tbX}
+          y={tbY}
+          width={tbW}
+          height={tbH}
+          fill="#e0f2fe"
+          fillOpacity={0.55}
+          stroke="#0f172a"
+          strokeWidth={Math.max(1.8, W * 0.004)}
+        />
+      )}
+      {(template.lines ?? []).slice(0, 24).map((ln, idx) => (
         <line
           key={`l-${idx}`}
-          x1={tbX + ln.x0Mm}
-          y1={tbY + (tbH - ln.y0Mm)}
-          x2={tbX + ln.x1Mm}
-          y2={tbY + (tbH - ln.y1Mm)}
+          x1={tbX + ln.x0Mm * scaleX}
+          y1={tbY + (tbH - ln.y0Mm * scaleY)}
+          x2={tbX + ln.x1Mm * scaleX}
+          y2={tbY + (tbH - ln.y1Mm * scaleY)}
           stroke="#334155"
           strokeWidth={Math.max(1, W * 0.002)}
         />
       ))}
       {hasLogo && (
         <rect
-          x={tbX + (template.logoImage?.xMm ?? template.logoBox?.xMm ?? 3)}
+          x={tbX + (template.logoImage?.xMm ?? template.logoBox?.xMm ?? 3) * scaleX}
           y={
             tbY +
             (tbH -
-              (template.logoImage?.yMm ?? template.logoBox?.yMm ?? tbH - 16) -
-              (template.logoImage?.heightMm ?? template.logoBox?.heightMm ?? 12))
+              ((template.logoImage?.yMm ?? template.logoBox?.yMm ?? tbH - 16) +
+                (template.logoImage?.heightMm ?? template.logoBox?.heightMm ?? 12)) *
+                scaleY)
           }
-          width={Math.max(8, template.logoImage?.widthMm ?? template.logoBox?.widthMm ?? 28)}
-          height={Math.max(6, template.logoImage?.heightMm ?? template.logoBox?.heightMm ?? 12)}
+          width={Math.max(8, (template.logoImage?.widthMm ?? template.logoBox?.widthMm ?? 28) * scaleX)}
+          height={Math.max(6, (template.logoImage?.heightMm ?? template.logoBox?.heightMm ?? 12) * scaleY)}
           fill="#0284c7"
           fillOpacity={0.35}
           stroke="#0284c7"
@@ -181,11 +249,50 @@ export function StartScreenModal({
     useState<ProjectionAngleStandard>("third_angle");
   const [displayUnits, setDisplayUnits] = useState<DisplayUnits>("mm");
   const [showOnStartup, setShowOnStartup] = useState<boolean>(() => shouldShowSplashOnStartup());
+  const [importNotice, setImportNotice] = useState<string>("");
+  const importFileRef = useRef<HTMLInputElement | null>(null);
+
+  const ingestSharedTemplate = (fileName: string, text: string) => {
+    try {
+      const lower = fileName.toLowerCase();
+      const stem = fileName.replace(/^.*[\\/]/, "").replace(/\.[^.]+$/, "");
+      const parsed = lower.endsWith(".dxf")
+        ? importTitleBlockFromDxf(text, stem)
+        : lower.endsWith(".svg")
+        ? importTitleBlockFromSvg(text, stem)
+        : parseTitleBlockTemplate(text);
+      const nextLib = saveCustomTitleBlockToLibrary(parsed);
+      setCustomTemplates(nextLib);
+      setSelectedTplId(parsed.id);
+      if (parsed.paperStandard) setPaperStandard(parsed.paperStandard);
+      if (parsed.projectionStandard) setProjectionStandard(parsed.projectionStandard);
+      if (parsed.displayUnits) setDisplayUnits(parsed.displayUnits);
+      setImportNotice(`Imported "${parsed.name}" into Local Library`);
+    } catch (err) {
+      setImportNotice(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleImportSharedTemplate = async () => {
+    if (isTauriRuntime()) {
+      try {
+        const path = await openTitleBlockImportDialog();
+        if (!path) return;
+        const text = await readTextFile(path);
+        ingestSharedTemplate(path, text);
+      } catch (err) {
+        setImportNotice(`Import failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    } else {
+      importFileRef.current?.click();
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
     setRecent(loadRecentProjects());
     setCustomTemplates(loadCustomTitleBlockLibrary());
+    setImportNotice("");
   }, [open]);
 
   useEffect(() => {
@@ -200,7 +307,7 @@ export function StartScreenModal({
   if (!open) return null;
 
   const allTemplates: Array<{ tpl: TitleBlockTemplate; isCustom: boolean }> = [
-    ...BUILTIN_TITLE_BLOCK_PRESETS.map((tpl) => ({ tpl, isCustom: false })),
+    ...ALL_BUILTIN_TITLE_BLOCK_PRESETS.map((tpl) => ({ tpl, isCustom: false })),
     ...customTemplates.map((tpl) => ({ tpl, isCustom: true })),
   ];
   const selectedEntry =
@@ -364,17 +471,40 @@ export function StartScreenModal({
 
             <div className="splash-section-hdr">
               <span>Templates ({allTemplates.length})</span>
-              <button
-                type="button"
-                className="btn-mini"
-                onClick={() => {
-                  onClose();
-                  onOpenTemplateEditor();
-                }}
-              >
-                + New Custom Template
-              </button>
+              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                <input
+                  ref={importFileRef}
+                  type="file"
+                  accept=".json,.dxf,.svg"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    void file.text().then((txt) => ingestSharedTemplate(file.name, txt));
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn-mini"
+                  onClick={() => void handleImportSharedTemplate()}
+                  title="Import a shared .edtb.json, DXF, or SVG template into your Local Library"
+                >
+                  Import Shared Template (.edtb.json)…
+                </button>
+                <button
+                  type="button"
+                  className="btn-mini"
+                  onClick={() => {
+                    onClose();
+                    onOpenTemplateEditor();
+                  }}
+                >
+                  + New Custom Template
+                </button>
+              </div>
             </div>
+            {importNotice && <div className="tb-notice" style={{ marginBottom: 6 }}>{importNotice}</div>}
             <div className="splash-tpl-grid">
               {allTemplates.map(({ tpl, isCustom }) => {
                 const active = tpl.id === selectedEntry?.tpl.id;

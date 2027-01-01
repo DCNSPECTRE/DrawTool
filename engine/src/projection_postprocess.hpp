@@ -25,6 +25,12 @@ Mat3Basis orthonormalizeMatrixRows(const std::array<double, 16>& m);
 
 bool makeInstanceTrsf(const std::array<double, 16>& m, gp_Trsf& out_trsf);
 
+bool makeLocatedOrTransformedShape(const TopoDS_Shape& proto_shape,
+                                   const std::array<double, 16>& m,
+                                   TopoDS_Shape& out_shape);
+
+bool shapeHasCurvedFaces(const TopoDS_Shape& shape);
+
 std::unordered_set<uint32_t> buildHiddenNodeSet(
     const CachedScene& scene,
     const std::vector<uint32_t>& explicit_hidden);
@@ -35,7 +41,8 @@ std::unordered_set<uint32_t> buildHiddenNodeSet(
 
 void ensurePrototypeMeshed(const TopoDS_Shape& shape,
                            double lin_def = 0.0,
-                           double ang_def = 0.35);
+                           double ang_def = 0.35,
+                           bool large_assembly = false);
 
 struct SegmentWithZ {
   format::Segment2DRecord seg{};
@@ -54,6 +61,7 @@ struct RawShadeTri {
   uint32_t rgba = 0xFFD0D5DDu;
   uint32_t entity_id = 0;
   uint32_t layer_id = 0;
+  bool face_primary = false;
 };
 
 void clipSegmentsDetailCircle(std::vector<format::Segment2DRecord>& segs,
@@ -62,6 +70,12 @@ void clipSegmentsDetailCircle(std::vector<format::Segment2DRecord>& segs,
 void applyBreakViewCompression(std::vector<format::Segment2DRecord>& segs,
                                const BreakViewParams& brk);
 
+void clipTrianglesDetailCircle(std::vector<RawShadeTri>& tris,
+                               const DetailClipParams& clip);
+
+void applyBreakViewCompressionToTriangles(std::vector<RawShadeTri>& tris,
+                                          const BreakViewParams& brk);
+
 bool runSectionProjection(const CachedScene& scene,
                           const ProjectionOptions& options,
                           const std::unordered_set<uint32_t>& hidden_set,
@@ -69,7 +83,8 @@ bool runSectionProjection(const CachedScene& scene,
                           std::vector<format::Segment2DRecord>& out_segments,
                           std::vector<CutSectionLoop>& out_cut_loops,
                           std::string& out_cut_loops_json,
-                          bool& out_cancelled);
+                          bool& out_cancelled,
+                          std::vector<RawShadeTri>* out_shaded_tris = nullptr);
 
 std::string serializeCutLoopsJson(const std::vector<CutSectionLoop>& loops);
 
@@ -83,7 +98,15 @@ void buildShadedTriangles(const ProjectionOptions& options,
                           const std::unordered_set<uint32_t>& hidden_set,
                           const std::atomic<bool>& cancel_flag,
                           std::vector<RawShadeTri>& out_tris,
-                          bool for_zbuffer_only = false);
+                          bool for_zbuffer_only = false,
+                          bool apply_post_clips = true);
+
+void extractCurvedSilhouettes(
+    const ProjectionOptions& options,
+    const std::unordered_set<uint32_t>& hidden_set,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<SegmentWithZ>& out_segs_z,
+    const std::unordered_set<size_t>* only_instance_indices = nullptr);
 
 void classifyHiddenSegmentsWithZBuffer(
     std::vector<SegmentWithZ>& segs_with_z,

@@ -339,12 +339,48 @@ export function buildDimensionGeometry(
     arcs,
     polygons,
     text: {
-      x: 0.5 * (d0.x + d1.x) + nx * textHeight * 0.45,
-      y: 0.5 * (d0.y + d1.y) + ny * textHeight * 0.45,
+      x: 0.5 * (d0.x + d1.x) + nx * textHeight * 0.55,
+      y: 0.5 * (d0.y + d1.y) + ny * textHeight * 0.55,
       value: dim.toleranceUpperMm !== undefined || dim.toleranceLowerMm !== undefined ? label : trueValue,
       heightMm: textHeight,
       rotationDeg: rotDeg,
       align: "center",
     },
   };
+}
+
+export function normalizeAngleDeg180(deg: number): number {
+  let a = ((((deg + 180) % 360) + 360) % 360) - 180;
+  if (a <= -180) a += 360;
+  if (Math.abs(a) < 1e-9) return 0;
+  return a;
+}
+
+export function normalizeUprightTextAngleDeg(deg: number): number {
+  let a = normalizeAngleDeg180(deg);
+  if (a > 90 + 1e-6) a -= 180;
+  else if (a <= -90 + 1e-6) a += 180;
+  if (Math.abs(a) < 1e-9) return 0;
+  return a;
+}
+
+export function resolveDimensionTextAngleDeg(
+  baseModelRotDeg: number,
+  viewRotationDeg = 0,
+  dim?: Pick<DimensionEntity, "textOrientation" | "textFlipped" | "textRotationOffsetDeg">
+): number {
+  const mode = dim?.textOrientation ?? "aligned";
+  let angle =
+    mode === "horizontal"
+      ? 0
+      : mode === "vertical"
+      ? 90
+      : normalizeUprightTextAngleDeg(baseModelRotDeg + viewRotationDeg);
+  if (dim?.textFlipped) {
+    angle += 180;
+  }
+  if (dim?.textRotationOffsetDeg && Number.isFinite(dim.textRotationOffsetDeg)) {
+    angle += dim.textRotationOffsetDeg;
+  }
+  return normalizeAngleDeg180(angle);
 }

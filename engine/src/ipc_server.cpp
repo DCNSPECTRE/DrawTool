@@ -7,6 +7,8 @@
 #include "cad_engine/vector_exporter.hpp"
 #include "ipc_generated.h"
 
+#include <Standard_Failure.hxx>
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -371,7 +373,7 @@ int runIpcServer(const std::string& endpoint) {
           break;
         }
 
-        std::string cache_stem = sha_hex + "_v2";
+        std::string cache_stem = sha_hex + "_v3";
         if (opts.meta_json_path.has_value() && !opts.meta_json_path->empty() &&
             std::filesystem::exists(*opts.meta_json_path)) {
           std::array<uint8_t, 32> meta_bytes{};
@@ -564,18 +566,14 @@ int runIpcServer(const std::string& endpoint) {
 
         const std::string out_ed2d = req->output_ed2d_path()->str();
 
-        // Always attach live B-Rep scene when cached in RAM (so FastPreview writes .shade
-        // and runs Z-buffer HLR), and lazily rehydrate on cache-only reopen when HLR,
-        // Section, or a missing .shade companion needs shapes.
+        // Always attach live B-Rep scene when cached in RAM, and lazily rehydrate on
+        // cache-only reopen whenever source_path exists so FastPreview Z-buffer HLR,
+        // .shade companion generation, and section cuts stay accurate.
         std::shared_ptr<XcafScene> live_scene_ptr;
-        const bool needs_brep = (popts.tier != ProjectionTier::FastPreview) ||
-                                (popts.section.kind != SectionKind::None);
-        const bool shade_missing =
-            !out_ed2d.empty() && !std::filesystem::exists(out_ed2d + ".shade");
         if (auto lit = state.live_scenes.find(cache_path_str);
             lit != state.live_scenes.end()) {
           live_scene_ptr = lit->second;
-        } else if ((needs_brep || shade_missing) && !popts.source_path.empty() &&
+        } else if (!popts.source_path.empty() &&
                    std::filesystem::exists(popts.source_path)) {
           sendProgress(transport, req_id, "rehydrate", 5.0f,
                        "Rehydrating B-Rep geometry from source model...");
@@ -607,9 +605,27 @@ int runIpcServer(const std::string& endpoint) {
           }
         };
 
-        auto proj = projectSceneToEd2d(it->second, popts,
-                                       std::filesystem::path(out_ed2d),
-                                       state.cancel_flag);
+        ProjectionResult proj;
+        try {
+          proj = projectSceneToEd2d(it->second, popts,
+                                    std::filesystem::path(out_ed2d),
+                                    state.cancel_flag);
+        } catch (const Standard_Failure& ex) {
+          state.active_job_id.store(0, std::memory_order_relaxed);
+          sendError(transport, req_id, -6,
+                    std::string("OCCT projection exception: ") +
+                        (ex.GetMessageString() ? ex.GetMessageString() : "unknown"));
+          break;
+        } catch (const std::exception& ex) {
+          state.active_job_id.store(0, std::memory_order_relaxed);
+          sendError(transport, req_id, -6,
+                    std::string("Projection exception: ") + ex.what());
+          break;
+        } catch (...) {
+          state.active_job_id.store(0, std::memory_order_relaxed);
+          sendError(transport, req_id, -6, "Unknown projection exception");
+          break;
+        }
         state.active_job_id.store(0, std::memory_order_relaxed);
 
         if (!proj.ok) {

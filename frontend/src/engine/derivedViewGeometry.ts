@@ -1,4 +1,4 @@
-import type { BreakInterval, Point2DMm } from "@/types/cad";
+import type { BreakInterval, DrawingView, Point2DMm } from "@/types/cad";
 
 export interface SectionCalloutGeometry {
   lines: Array<{ p0: Point2DMm; p1: Point2DMm; thick?: boolean; dashed?: boolean }>;
@@ -17,6 +17,16 @@ export interface BreakLineGeometry {
   polylines: Point2DMm[][];
 }
 
+function dedupConsecutivePoints(pts: readonly Point2DMm[], eps = 1e-3): Point2DMm[] {
+  const out: Point2DMm[] = [];
+  for (const p of pts) {
+    if (out.length === 0 || Math.hypot(p.x - out[out.length - 1].x, p.y - out[out.length - 1].y) > eps) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
 export function buildSectionCalloutGeometry(
   polyline: readonly Point2DMm[],
   label: string,
@@ -25,16 +35,17 @@ export function buildSectionCalloutGeometry(
   const lines: SectionCalloutGeometry["lines"] = [];
   const arrows: Point2DMm[][] = [];
   const labels: SectionCalloutGeometry["labels"] = [];
-  if (polyline.length < 2) return { lines, arrows, labels };
+  const clean = dedupConsecutivePoints(polyline);
+  if (clean.length < 2) return { lines, arrows, labels };
 
-  for (let i = 0; i + 1 < polyline.length; i++) {
-    lines.push({ p0: polyline[i], p1: polyline[i + 1], dashed: true });
+  for (let i = 0; i + 1 < clean.length; i++) {
+    lines.push({ p0: clean[i], p1: clean[i + 1], dashed: true });
   }
 
-  const first = polyline[0];
-  const second = polyline[1];
-  const last = polyline[polyline.length - 1];
-  const prev = polyline[polyline.length - 2];
+  const first = clean[0];
+  const second = clean[1];
+  const last = clean[clean.length - 1];
+  const prev = clean[clean.length - 2];
 
   const makeEnd = (pt: Point2DMm, other: Point2DMm, isStart: boolean) => {
     const dx = isStart ? other.x - pt.x : pt.x - other.x;
@@ -42,7 +53,7 @@ export function buildSectionCalloutGeometry(
     const len = Math.max(Math.hypot(dx, dy), 1e-6);
     const ux = dx / len;
     const uy = dy / len;
-    // Perpendicular direction matching C++ section normal convention
+    // Perpendicular direction matching C++ section normal convention cross(parent.w, tw)
     const nx = -uy * (flip ? -1 : 1);
     const ny = ux * (flip ? -1 : 1);
     const tickLen = Math.max(12, Math.min(250, len * 0.08));
@@ -102,15 +113,26 @@ export function buildBreakLinesGeometry(
     .sort((a, b) => a.startMm - b.startMm);
   if (valid.length === 0) return { polylines };
 
+  // Merge overlapping intervals identically to C++ applyBreakViewCompression
+  const merged: BreakInterval[] = [];
+  for (const iv of valid) {
+    if (merged.length === 0 || iv.startMm > merged[merged.length - 1].endMm) {
+      merged.push({ startMm: iv.startMm, endMm: iv.endMm });
+    } else {
+      merged[merged.length - 1].endMm = Math.max(merged[merged.length - 1].endMm, iv.endMm);
+    }
+  }
+
   const pad = Math.max(10, (axis === "x" ? bbox2d[3] - bbox2d[1] : bbox2d[2] - bbox2d[0]) * 0.06);
   const gap = Math.max(1, gapMm);
-  const zigAmp = Math.max(2, gap * 0.45);
   let shift = 0;
 
-  for (const iv of valid) {
+  for (const iv of merged) {
+    const effGap = Math.min(gap, iv.endMm - iv.startMm);
+    const zigAmp = Math.max(2, effGap * 0.45);
     const posA = iv.startMm - shift;
-    const posB = posA + gap;
-    shift += iv.endMm - iv.startMm - gap;
+    const posB = posA + effGap;
+    shift += iv.endMm - iv.startMm - effGap;
 
     for (const pos of [posA, posB]) {
       if (axis === "x") {
@@ -145,36 +167,168 @@ export function buildBreakLinesGeometry(
   return { polylines };
 }
 
+function cross3(a: readonly number[], b: readonly number[]): [number, number, number] {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function norm3(a: readonly number[]): [number, number, number] {
+  const len = Math.max(Math.hypot(a[0], a[1], a[2]), 1e-12);
+  return [a[0] / len, a[1] / len, a[2] / len];
+}
+
 export function buildSectionViewMatrix(
   parentMatrix: readonly number[],
   polyline: readonly Point2DMm[],
   flip = false
 ): number[] {
-  const pu = [parentMatrix[0] ?? 1, parentMatrix[1] ?? 0, parentMatrix[2] ?? 0];
-  const pv = [parentMatrix[4] ?? 0, parentMatrix[5] ?? 1, parentMatrix[6] ?? 0];
-  const pw = [parentMatrix[8] ?? 0, parentMatrix[9] ?? 0, parentMatrix[10] ?? 1];
+  const pu = norm3([parentMatrix[0] ?? 1, parentMatrix[1] ?? 0, parentMatrix[2] ?? 0]);
+  const pv = norm3([parentMatrix[4] ?? 0, parentMatrix[5] ?? 1, parentMatrix[6] ?? 0]);
+  const pw = norm3(cross3(pu, pv));
 
-  const p0 = polyline[0] ?? { x: 0, y: 0 };
-  const p1 = polyline[polyline.length - 1] ?? { x: 1, y: 0 };
+  const clean = dedupConsecutivePoints(polyline);
+  const p0 = clean[0] ?? { x: 0, y: 0 };
+  const p1 = clean[clean.length - 1] ?? { x: 1, y: 0 };
   const dx = p1.x - p0.x;
   const dy = p1.y - p0.y;
   const len = Math.max(Math.hypot(dx, dy), 1e-6);
+  const tw = norm3([
+    (dx / len) * pu[0] + (dy / len) * pv[0],
+    (dx / len) * pu[1] + (dy / len) * pv[1],
+    (dx / len) * pu[2] + (dy / len) * pv[2],
+  ]);
   const s = flip ? -1 : 1;
-  const u = [
-    ((dx / len) * pu[0] + (dy / len) * pv[0]) * s,
-    ((dx / len) * pu[1] + (dy / len) * pv[1]) * s,
-    ((dx / len) * pu[2] + (dy / len) * pv[2]) * s,
-  ];
-  const v = [pw[0], pw[1], pw[2]];
-  const w = [
-    u[1] * v[2] - u[2] * v[1],
-    u[2] * v[0] - u[0] * v[2],
-    u[0] * v[1] - u[1] * v[0],
-  ];
+  // Normal matches C++ buildSectionPlanes: cross(parent.w, tw) * s
+  const nwBase = norm3(cross3(pw, tw));
+  const nw: [number, number, number] = [nwBase[0] * s, nwBase[1] * s, nwBase[2] * s];
+
+  const isVerticalCut = clean.length === 2 && Math.abs(dy) > Math.abs(dx);
+  const isUprightElevation = Math.abs(pw[2]) < 0.5 && Math.abs(pv[2]) > 0.7;
+  if (isVerticalCut && isUprightElevation) {
+    const v: [number, number, number] = pv[2] >= 0 ? [pv[0], pv[1], pv[2]] : [-pv[0], -pv[1], -pv[2]];
+    const w: [number, number, number] = [-nw[0], -nw[1], -nw[2]]; // toward viewer
+    const u = norm3(cross3(v, w));
+    return [
+      u[0], u[1], u[2], 0,
+      v[0], v[1], v[2], 0,
+      w[0], w[1], w[2], 0,
+      0, 0, 0, 1,
+    ];
+  }
+
+  const u: [number, number, number] = [tw[0] * s, tw[1] * s, tw[2] * s];
+  const v: [number, number, number] = [pw[0], pw[1], pw[2]];
+  const w = norm3(cross3(u, v)); // equals -nw for right-handed det = +1
   return [
     u[0], u[1], u[2], 0,
     v[0], v[1], v[2], 0,
     w[0], w[1], w[2], 0,
     0, 0, 0, 1,
   ];
+}
+
+export interface EffectiveProjectionParams {
+  sectionKind: DrawingView["kind"] | null;
+  cuttingPlanePolyline?: Point2DMm[];
+  sectionParentMatrix?: number[];
+  sectionFlip?: boolean;
+  sectionDepthMm?: number;
+  breakAxis?: DrawingView["breakAxis"];
+  breakIntervals?: BreakInterval[];
+  breakGapMm?: number;
+}
+
+/**
+ * Resolves effective section and break projection parameters for a view.
+ * Detail views created from a section view or break view inherit the ancestor's
+ * section cut (including the grandparent viewMatrix as sectionParentMatrix) and/or
+ * break intervals so detail projections match the parent view accurately.
+ */
+export function resolveEffectiveProjectionParams(
+  view: DrawingView,
+  allViews: readonly DrawingView[]
+): EffectiveProjectionParams {
+  const byId = new Map<number, DrawingView>();
+  for (const v of allViews) byId.set(v.id, v);
+
+  let sectionKind: DrawingView["kind"] | null = null;
+  let cuttingPlanePolyline: Point2DMm[] | undefined;
+  let sectionParentMatrix: number[] | undefined;
+  let sectionFlip: boolean | undefined;
+  let sectionDepthMm: number | undefined;
+
+  let breakAxis: DrawingView["breakAxis"] = view.breakAxis;
+  let breakIntervals: BreakInterval[] | undefined =
+    view.breakIntervals && view.breakIntervals.length > 0 ? view.breakIntervals : undefined;
+  let breakGapMm: number | undefined = view.breakGapMm;
+
+  const directParent =
+    view.parentViewId !== undefined ? byId.get(view.parentViewId) : undefined;
+
+  if (view.kind.startsWith("section")) {
+    sectionKind = view.kind;
+    cuttingPlanePolyline = view.cuttingPlanePolyline;
+    sectionParentMatrix = directParent?.viewMatrix ? [...directParent.viewMatrix] : undefined;
+    sectionFlip = view.sectionFlip;
+    sectionDepthMm = view.sectionDepthMm;
+    return {
+      sectionKind,
+      cuttingPlanePolyline,
+      sectionParentMatrix,
+      sectionFlip,
+      sectionDepthMm,
+      breakAxis,
+      breakIntervals,
+      breakGapMm,
+    };
+  }
+
+  if (view.kind === "detail") {
+    const visited = new Set<number>([view.id]);
+    let cur: DrawingView | undefined = directParent;
+    while (cur && !visited.has(cur.id)) {
+      visited.add(cur.id);
+      if (
+        !sectionKind &&
+        cur.kind.startsWith("section") &&
+        cur.cuttingPlanePolyline &&
+        cur.cuttingPlanePolyline.length >= 2
+      ) {
+        const sectionParent =
+          cur.parentViewId !== undefined ? byId.get(cur.parentViewId) : undefined;
+        sectionKind = cur.kind;
+        cuttingPlanePolyline = cur.cuttingPlanePolyline;
+        sectionParentMatrix = sectionParent?.viewMatrix
+          ? [...sectionParent.viewMatrix]
+          : undefined;
+        sectionFlip = cur.sectionFlip;
+        sectionDepthMm = cur.sectionDepthMm;
+      }
+      if (
+        (!breakAxis || !breakIntervals) &&
+        cur.breakAxis &&
+        cur.breakIntervals &&
+        cur.breakIntervals.length > 0
+      ) {
+        breakAxis = cur.breakAxis;
+        breakIntervals = cur.breakIntervals;
+        breakGapMm = cur.breakGapMm;
+      }
+      cur = cur.parentViewId !== undefined ? byId.get(cur.parentViewId) : undefined;
+    }
+  }
+
+  return {
+    sectionKind,
+    cuttingPlanePolyline,
+    sectionParentMatrix,
+    sectionFlip,
+    sectionDepthMm,
+    breakAxis,
+    breakIntervals,
+    breakGapMm,
+  };
 }

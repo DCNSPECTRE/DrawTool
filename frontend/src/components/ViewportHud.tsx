@@ -30,6 +30,7 @@ export function ViewportHud({
   const osnapModes = useViewportStore((s) => s.osnapModes);
   const toggleOsnapMode = useViewportStore((s) => s.toggleOsnapMode);
   const measured = useViewportStore((s) => s.measuredDistanceMm);
+  const titleBlockEditMode = useViewportStore((s) => s.titleBlockEditMode);
 
   const displayUnits = useDocumentStore((s) => s.doc.displayUnits ?? "mm");
   const activeSheetId = useDocumentStore((s) => s.doc.activeSheetId);
@@ -59,57 +60,59 @@ export function ViewportHud({
   return (
     <>
       {/* Top-Right Autodesk-style ViewCube */}
-      <div className="viewcube-widget" aria-label="View Orientation Cube">
-        <div className="viewcube-top-row">
-          <button
-            className="vc-home"
-            title="Isometric (Home View)"
-            onClick={() => onChangeOrientation("isometric")}
-          >
-            ISO
-          </button>
-          <button
-            className={`vc-face ${orientation === "top" ? "active" : ""}`}
-            onClick={() => onChangeOrientation("top")}
-          >
-            TOP
-          </button>
+      {!titleBlockEditMode && (
+        <div className="viewcube-widget" aria-label="View Orientation Cube">
+          <div className="viewcube-top-row">
+            <button
+              className="vc-home"
+              title="Isometric (Home View)"
+              onClick={() => onChangeOrientation("isometric")}
+            >
+              ISO
+            </button>
+            <button
+              className={`vc-face ${orientation === "top" ? "active" : ""}`}
+              onClick={() => onChangeOrientation("top")}
+            >
+              TOP
+            </button>
+          </div>
+          <div className="viewcube-mid-row">
+            <button
+              className={`vc-face ${orientation === "left" ? "active" : ""}`}
+              onClick={() => onChangeOrientation("left")}
+            >
+              L
+            </button>
+            <button
+              className={`vc-face center ${orientation === "front" ? "active" : ""}`}
+              onClick={() => onChangeOrientation("front")}
+            >
+              FRONT
+            </button>
+            <button
+              className={`vc-face ${orientation === "right" ? "active" : ""}`}
+              onClick={() => onChangeOrientation("right")}
+            >
+              R
+            </button>
+          </div>
+          <div className="viewcube-bot-row">
+            <button
+              className={`vc-face ${orientation === "bottom" ? "active" : ""}`}
+              onClick={() => onChangeOrientation("bottom")}
+            >
+              BOT
+            </button>
+            <button
+              className={`vc-face ${orientation === "back" ? "active" : ""}`}
+              onClick={() => onChangeOrientation("back")}
+            >
+              BACK
+            </button>
+          </div>
         </div>
-        <div className="viewcube-mid-row">
-          <button
-            className={`vc-face ${orientation === "left" ? "active" : ""}`}
-            onClick={() => onChangeOrientation("left")}
-          >
-            L
-          </button>
-          <button
-            className={`vc-face center ${orientation === "front" ? "active" : ""}`}
-            onClick={() => onChangeOrientation("front")}
-          >
-            FRONT
-          </button>
-          <button
-            className={`vc-face ${orientation === "right" ? "active" : ""}`}
-            onClick={() => onChangeOrientation("right")}
-          >
-            R
-          </button>
-        </div>
-        <div className="viewcube-bot-row">
-          <button
-            className={`vc-face ${orientation === "bottom" ? "active" : ""}`}
-            onClick={() => onChangeOrientation("bottom")}
-          >
-            BOT
-          </button>
-          <button
-            className={`vc-face ${orientation === "back" ? "active" : ""}`}
-            onClick={() => onChangeOrientation("back")}
-          >
-            BACK
-          </button>
-        </div>
-      </div>
+      )}
 
       {/* Bottom-Center Floating Navigation, Ortho, Grid & OSNAP Bar */}
       <div className="viewport-navbar">

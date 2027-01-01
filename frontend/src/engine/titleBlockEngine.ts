@@ -1,7 +1,9 @@
 import type {
+  TitleBlockColumnSection,
   TitleBlockField,
   TitleBlockLine,
   TitleBlockRect,
+  TitleBlockRightColumnConfig,
   TitleBlockTemplate,
 } from "@/types/cad";
 
@@ -17,6 +19,14 @@ function cloneTemplate(t: TitleBlockTemplate): TitleBlockTemplate {
     logoBox: t.logoBox ? { ...t.logoBox } : undefined,
     logoViewBox: t.logoViewBox ? [...t.logoViewBox] as [number, number, number, number] : undefined,
     logoImage: t.logoImage ? { ...t.logoImage } : undefined,
+    secondaryLogoBox: t.secondaryLogoBox ? { ...t.secondaryLogoBox } : undefined,
+    secondaryLogoImage: t.secondaryLogoImage ? { ...t.secondaryLogoImage } : undefined,
+    rightColumn: t.rightColumn
+      ? {
+          ...t.rightColumn,
+          sections: t.rightColumn.sections.map((s) => ({ ...s })),
+        }
+      : undefined,
   };
 }
 
@@ -260,6 +270,302 @@ export const BUILTIN_TITLE_BLOCK_PRESETS: TitleBlockTemplate[] = [
   createAnsiY141TitleBlock(),
   createArchFacilityBannerTitleBlock(),
   createMinimalDetailTitleBlock(),
+];
+
+export type DrawingColumnSectionPresetId =
+  | "equipment_ga"
+  | "mechanical_detail"
+  | "pid_process"
+  | "structural_civil"
+  | "none";
+
+export interface DrawingColumnSectionPreset {
+  id: DrawingColumnSectionPresetId;
+  label: string;
+  enabled: boolean;
+  sections: TitleBlockColumnSection[];
+}
+
+export const DRAWING_COLUMN_SECTION_PRESETS: DrawingColumnSectionPreset[] = [
+  {
+    id: "equipment_ga",
+    label: "Equipment / General Arrangement",
+    enabled: true,
+    sections: [
+      { id: "sec-equip", title: "EQUIPMENT DESIGNATION", bodyText: "", heightWeight: 3.0, showHeader: true, headerHeightMm: 9, visible: true },
+      { id: "sec-notes", title: "NOTES", bodyText: "", heightWeight: 1.0, showHeader: true, headerHeightMm: 9, visible: true },
+      { id: "sec-hold", title: "HOLD NOTES", bodyText: "1.\n2.", heightWeight: 1.2, showHeader: true, headerHeightMm: 9, visible: true },
+    ],
+  },
+  {
+    id: "mechanical_detail",
+    label: "Mechanical / Fabrication Detail",
+    enabled: true,
+    sections: [
+      {
+        id: "sec-gen-notes",
+        title: "GENERAL NOTES",
+        bodyText: "1. ALL DIMENSIONS IN MILLIMETRES UNLESS NOTED.\n2. REMOVE ALL BURRS & SHARP EDGES.",
+        heightWeight: 2.2,
+        showHeader: true,
+        headerHeightMm: 9,
+        visible: true,
+      },
+      { id: "sec-hold", title: "HOLD NOTES", bodyText: "1.", heightWeight: 1.0, showHeader: true, headerHeightMm: 9, visible: true },
+    ],
+  },
+  {
+    id: "pid_process",
+    label: "P&ID / Process Flow",
+    enabled: true,
+    sections: [
+      { id: "sec-legend", title: "LEGEND", bodyText: "", heightWeight: 1.8, showHeader: true, headerHeightMm: 9, visible: true },
+      { id: "sec-equip-list", title: "EQUIPMENT LIST", bodyText: "", heightWeight: 1.8, showHeader: true, headerHeightMm: 9, visible: true },
+      { id: "sec-notes", title: "NOTES", bodyText: "", heightWeight: 1.0, showHeader: true, headerHeightMm: 9, visible: true },
+      { id: "sec-hold", title: "HOLD NOTES", bodyText: "1.", heightWeight: 1.0, showHeader: true, headerHeightMm: 9, visible: true },
+    ],
+  },
+  {
+    id: "structural_civil",
+    label: "Structural / Civil",
+    enabled: true,
+    sections: [
+      { id: "sec-criteria", title: "DESIGN CRITERIA", bodyText: "", heightWeight: 1.6, showHeader: true, headerHeightMm: 9, visible: true },
+      { id: "sec-gen-notes", title: "GENERAL NOTES", bodyText: "", heightWeight: 2.0, showHeader: true, headerHeightMm: 9, visible: true },
+      { id: "sec-hold", title: "HOLD NOTES", bodyText: "1.", heightWeight: 1.0, showHeader: true, headerHeightMm: 9, visible: true },
+    ],
+  },
+  {
+    id: "none",
+    label: "No Right Column (Full Drawing Area)",
+    enabled: false,
+    sections: [],
+  },
+];
+
+export function createIndustrialA1DrawingTemplate(): TitleBlockTemplate {
+  const revRowYs = [13.4, 19.8, 26.2, 32.6, 39.0, 45.4];
+  const revColsX = [198, 218, 354, 372, 390, 408, 426, 444, 462];
+
+  const lines: TitleBlockLine[] = [
+    // Block 1 — Reference Drawings Table (x = 0..186, y = 0..52)
+    { x0Mm: 62, y0Mm: 0, x1Mm: 62, y1Mm: 52, lineweightMm: 0.25 },
+    { x0Mm: 186, y0Mm: 0, x1Mm: 186, y1Mm: 52, lineweightMm: 0.45 },
+    // Shared horizontal header + data-row dividers across Blocks 1 & 2 (x = 0..480)
+    { x0Mm: 0, y0Mm: 7, x1Mm: 480, y1Mm: 7, lineweightMm: 0.35 },
+    ...revRowYs.map((y) => ({ x0Mm: 0, y0Mm: y, x1Mm: 480, y1Mm: y, lineweightMm: 0.18 })),
+    // Block 2 — Revision History Table (x = 186..480, y = 0..52)
+    ...revColsX.map((x) => ({ x0Mm: x, y0Mm: 0, x1Mm: x, y1Mm: 52, lineweightMm: 0.22 })),
+    { x0Mm: 480, y0Mm: 0, x1Mm: 480, y1Mm: 52, lineweightMm: 0.45 },
+    // Block 3 — Logo Box 1 (x = 480..556, y = 0..52)
+    { x0Mm: 556, y0Mm: 0, x1Mm: 556, y1Mm: 52, lineweightMm: 0.45 },
+    // Block 4 — North Box (x = 556..602, y = 0..52)
+    { x0Mm: 602, y0Mm: 0, x1Mm: 602, y1Mm: 52, lineweightMm: 0.45 },
+    // Block 5 — Project Number & Disclaimer (x = 602..648, y = 0..52)
+    { x0Mm: 602, y0Mm: 44, x1Mm: 648, y1Mm: 44, lineweightMm: 0.25 },
+    { x0Mm: 602, y0Mm: 35, x1Mm: 648, y1Mm: 35, lineweightMm: 0.25 },
+    // Block 6 — Right Title Block (x = 648..813, y = 0..72)
+    { x0Mm: 648, y0Mm: 52, x1Mm: 813, y1Mm: 52, lineweightMm: 0.45 },
+    { x0Mm: 648, y0Mm: 43, x1Mm: 813, y1Mm: 43, lineweightMm: 0.3 },
+    { x0Mm: 648, y0Mm: 14, x1Mm: 813, y1Mm: 14, lineweightMm: 0.4 },
+    { x0Mm: 730, y0Mm: 52, x1Mm: 730, y1Mm: 72, lineweightMm: 0.3 },
+    { x0Mm: 664, y0Mm: 0, x1Mm: 664, y1Mm: 14, lineweightMm: 0.3 },
+    { x0Mm: 686, y0Mm: 0, x1Mm: 686, y1Mm: 14, lineweightMm: 0.3 },
+    { x0Mm: 795, y0Mm: 0, x1Mm: 795, y1Mm: 14, lineweightMm: 0.3 },
+  ];
+
+  const revSigCols: Array<{ key: string; xMm: number }> = [
+    { key: "drn", xMm: 363 },
+    { key: "chk", xMm: 381 },
+    { key: "sup", xMm: 399 },
+    { key: "des", xMm: 417 },
+    { key: "dap", xMm: 435 },
+    { key: "pap", xMm: 453 },
+    { key: "fmg", xMm: 471 },
+  ];
+
+  const refTableFields: TitleBlockField[] = [];
+  const revTableFields: TitleBlockField[] = [];
+  const totalDataRows = revRowYs.length + 1; // 7 rows from y = 7.0 up to y = 52.0
+  for (let row = 1; row <= totalDataRows; row++) {
+    const rowBottom = row === 1 ? 7.0 : revRowYs[row - 2];
+    const rowTop = row <= revRowYs.length ? revRowYs[row - 1] : 52.0;
+    const rowH = Number((rowTop - rowBottom).toFixed(2));
+    const textY = Number((rowBottom + 1.8).toFixed(2));
+
+    refTableFields.push(
+      {
+        key: `ref_${row}_drg`,
+        templateText: "",
+        xMm: 3,
+        yMm: textY,
+        fontSizeMm: 2.2,
+        align: "left",
+        widthMm: 58,
+        heightMm: rowH,
+      },
+      {
+        key: `ref_${row}_title`,
+        templateText: "",
+        xMm: 65,
+        yMm: textY,
+        fontSizeMm: 2.2,
+        align: "left",
+        widthMm: 118,
+        heightMm: rowH,
+      }
+    );
+
+    revTableFields.push(
+      {
+        key: `rev_${row}`,
+        templateText: row === 1 ? "{{revision}}" : "",
+        xMm: 192,
+        yMm: textY,
+        fontSizeMm: 2.2,
+        align: "center",
+        widthMm: 12,
+        heightMm: rowH,
+      },
+      {
+        key: `rev_${row}_date`,
+        templateText: row === 1 ? "{{date}}" : "",
+        xMm: 208,
+        yMm: textY,
+        fontSizeMm: 2.0,
+        align: "center",
+        widthMm: 20,
+        heightMm: rowH,
+      },
+      {
+        key: `rev_${row}_desc`,
+        templateText: row === 1 ? "ISSUED FOR 50% DESIGN REVIEW" : "",
+        xMm: 220,
+        yMm: textY,
+        fontSizeMm: 2.2,
+        align: "left",
+        widthMm: 132,
+        heightMm: rowH,
+      },
+      ...revSigCols.map(
+        (col): TitleBlockField => ({
+          key: `rev_${row}_${col.key}`,
+          templateText: "",
+          xMm: col.xMm,
+          yMm: textY,
+          fontSizeMm: 2.1,
+          align: "center",
+          widthMm: 18,
+          heightMm: rowH,
+        })
+      )
+    );
+  }
+
+  return {
+    id: "industrial-a1-modular",
+    name: "Industrial A1 — Modular Column Layout (12×8)",
+    paperStandard: "ISO_A1",
+    projectionStandard: "third_angle",
+    displayUnits: "mm",
+    borderZoneGrid: true,
+    zoneGridOuterFrame: true,
+    zoneColumns: 12,
+    zoneRows: 8,
+    reverseZoneColumns: false,
+    bottomToTopZoneRows: false,
+    anchorMode: "full_width",
+    omitOuterRect: true,
+    widthMm: 813,
+    heightMm: 72,
+    viewportBottomReserveMm: 52,
+    marginLeftMm: 14,
+    marginRightMm: 14,
+    marginTopMm: 12,
+    marginBottomMm: 12,
+    showCenterMarks: false,
+    showCropMarks: false,
+    outerBorderLineweightMm: 0.7,
+    sourceFormat: "builtin",
+    logoBox: { xMm: 484, yMm: 5, widthMm: 68, heightMm: 42 },
+    secondaryLogoBox: { xMm: 734, yMm: 54, widthMm: 75, heightMm: 16 },
+    vectorLogoPaths: [],
+    rightColumn: {
+      enabled: true,
+      widthMm: 165,
+      bottomOffsetMm: 72,
+      sections: DRAWING_COLUMN_SECTION_PRESETS[0].sections.map((s) => ({ ...s })),
+    },
+    rects: [
+      { xMm: 0, yMm: 0, widthMm: 648, heightMm: 52, fillRgba: 0xffffffff, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+      { xMm: 648, yMm: 0, widthMm: 165, heightMm: 72, fillRgba: 0xffffffff, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+    ],
+    lines,
+    fields: [
+      // Reference Drawings Headers
+      { key: "ref_drg_hdr", templateText: "REF. DRG No.", xMm: 31, yMm: 2.2, fontSizeMm: 2.3, align: "center", bold: true },
+      { key: "ref_title_hdr", templateText: "TITLE", xMm: 124, yMm: 2.2, fontSizeMm: 2.3, align: "center", bold: true },
+      // Reference Drawings Data Rows (Rows 1–7, bottom to top)
+      ...refTableFields,
+      // Revision Table Headers
+      { key: "rev_hdr", templateText: "REV", xMm: 192, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      { key: "date_hdr", templateText: "DATE", xMm: 208, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      { key: "desc_hdr", templateText: "DESCRIPTION", xMm: 286, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      { key: "drn_hdr", templateText: "DRN", xMm: 363, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      { key: "chk_hdr", templateText: "CHK", xMm: 381, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      { key: "sup_hdr", templateText: "SUP", xMm: 399, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      { key: "des_hdr", templateText: "DES", xMm: 417, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      { key: "dap_hdr", templateText: "DAP", xMm: 435, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      { key: "pap_hdr", templateText: "PAP", xMm: 453, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      { key: "fmg_hdr", templateText: "FMG", xMm: 471, yMm: 2.2, fontSizeMm: 2.2, align: "center", bold: true },
+      // Revision & Signature Data Rows (Rows 1–7, bottom to top)
+      ...revTableFields,
+      // Logo Slot 1 Placeholder
+      { key: "logo_1_placeholder", templateText: "LOGO HERE", xMm: 518, yMm: 24, fontSizeMm: 4.0, align: "center", bold: true },
+      // North Box
+      { key: "north_label", templateText: "NORTH", xMm: 579, yMm: 2.5, fontSizeMm: 3.0, align: "center" },
+      // Project Number & Disclaimer
+      { key: "proj_num_hdr", templateText: "PROJECT NUMBER", xMm: 625, yMm: 46.5, fontSizeMm: 2.3, align: "center", bold: true },
+      { key: "project_number", templateText: "{{project.number}}", xMm: 625, yMm: 37.5, fontSizeMm: 2.8, align: "center", bold: true },
+      {
+        key: "disclaimer",
+        templateText:
+          "This drawing must not\nbe copied or reproduced\nin any form or used for\nany purpose other than\noriginally intended without\nwritten approval of\n{{company}}",
+        xMm: 625,
+        yMm: 30.2,
+        fontSizeMm: 1.9,
+        align: "center",
+      },
+      // Right Title Block
+      { key: "vendor_drg_hdr", templateText: "VENDOR DRG No", xMm: 651, yMm: 67.2, fontSizeMm: 2.2, align: "left" },
+      { key: "vendor_drg_no", templateText: "", xMm: 651, yMm: 57.5, fontSizeMm: 2.8, align: "left", widthMm: 76, heightMm: 10 },
+      { key: "logo_2_placeholder", templateText: "LOGO HERE", xMm: 771.5, yMm: 60.0, fontSizeMm: 3.4, align: "center", bold: true },
+      { key: "site_banner", templateText: "{{project.name}}", xMm: 730.5, yMm: 45.8, fontSizeMm: 3.1, align: "center", bold: true },
+      {
+        key: "drawing_title",
+        templateText:
+          "{{sheet.name}}\nEQUIPMENT GENERAL ARRANGEMENT\nPLAN & ELEVATION\nSHEET {{sheet.number}} OF {{sheet.total}}",
+        xMm: 730.5,
+        yMm: 35.8,
+        fontSizeMm: 3.1,
+        align: "center",
+        bold: true,
+      },
+      { key: "paper_size", templateText: "{{paper.short}}", xMm: 656, yMm: 4.5, fontSizeMm: 5.0, align: "center", bold: true },
+      { key: "scale_hdr", templateText: "SCALE", xMm: 675, yMm: 10.2, fontSizeMm: 2.0, align: "center" },
+      { key: "scale", templateText: "{{scale}}", xMm: 675, yMm: 3.4, fontSizeMm: 2.8, align: "center", bold: true },
+      { key: "drawing_no_hdr", templateText: "DRG No", xMm: 689, yMm: 10.2, fontSizeMm: 2.0, align: "left" },
+      { key: "drawing_no", templateText: "{{drawing.number}}", xMm: 690, yMm: 3.2, fontSizeMm: 3.6, align: "left", bold: true },
+      { key: "revision_hdr", templateText: "REV", xMm: 804, yMm: 10.2, fontSizeMm: 2.0, align: "center" },
+      { key: "revision", templateText: "{{revision}}", xMm: 804, yMm: 3.2, fontSizeMm: 3.6, align: "center", bold: true },
+    ],
+  };
+}
+
+export const ALL_BUILTIN_TITLE_BLOCK_PRESETS: TitleBlockTemplate[] = [
+  ...BUILTIN_TITLE_BLOCK_PRESETS,
+  createIndustrialA1DrawingTemplate(),
+  createInventorIsoTitleBlock(),
 ];
 
 export function createGridTitleBlockTemplate(opts: {
@@ -921,16 +1227,48 @@ export function svgPathToPolylines(
   return polylines;
 }
 
-export function serializeTitleBlockTemplate(template: TitleBlockTemplate): string {
+export function deriveTemplateFileName(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `${slug || "custom-title-block"}.edtb.json`;
+}
+
+export function serializeTitleBlockTemplate(
+  template: TitleBlockTemplate,
+  meta?: { author?: string }
+): string {
   return JSON.stringify(
     {
       format: "drawtool-title-block",
       schemaVersion: 1,
+      savedAtIso: new Date().toISOString(),
+      ...(meta?.author ? { author: meta.author } : {}),
       template: cloneTemplate(template),
     },
     null,
     2
   );
+}
+
+export function downloadTemplateFile(
+  template: TitleBlockTemplate,
+  meta?: { author?: string }
+): string {
+  const fileName = deriveTemplateFileName(template.name);
+  const json = serializeTitleBlockTemplate(template, meta);
+  if (typeof document !== "undefined" && typeof URL !== "undefined") {
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+  return fileName;
 }
 
 export function parseTitleBlockTemplate(jsonText: string): TitleBlockTemplate {
@@ -950,6 +1288,21 @@ export function parseTitleBlockTemplate(jsonText: string): TitleBlockTemplate {
     borderZoneGrid: typeof raw.borderZoneGrid === "boolean" ? raw.borderZoneGrid : true,
     zoneColumns: typeof raw.zoneColumns === "number" ? raw.zoneColumns : 8,
     zoneRows: typeof raw.zoneRows === "number" ? raw.zoneRows : 6,
+    reverseZoneColumns:
+      typeof raw.reverseZoneColumns === "boolean" ? raw.reverseZoneColumns : undefined,
+    bottomToTopZoneRows:
+      typeof raw.bottomToTopZoneRows === "boolean" ? raw.bottomToTopZoneRows : undefined,
+    zoneGridOuterFrame:
+      typeof raw.zoneGridOuterFrame === "boolean" ? raw.zoneGridOuterFrame : undefined,
+    anchorMode:
+      raw.anchorMode === "full_width" || raw.anchorMode === "bottom_right"
+        ? raw.anchorMode
+        : undefined,
+    omitOuterRect: typeof raw.omitOuterRect === "boolean" ? raw.omitOuterRect : undefined,
+    viewportBottomReserveMm:
+      typeof raw.viewportBottomReserveMm === "number" ? raw.viewportBottomReserveMm : undefined,
+    defaultFontFamily:
+      typeof raw.defaultFontFamily === "string" ? raw.defaultFontFamily : undefined,
     vectorLogoPaths: Array.isArray(raw.vectorLogoPaths) ? raw.vectorLogoPaths.map(String) : [],
     fields: raw.fields.map((f, i) => ({
       key: typeof f.key === "string" ? f.key : `field_${i + 1}`,
@@ -958,14 +1311,18 @@ export function parseTitleBlockTemplate(jsonText: string): TitleBlockTemplate {
       xMm: Number(f.xMm) || 0,
       yMm: Number(f.yMm) || 0,
       fontSizeMm: Math.max(1.2, Number(f.fontSizeMm) || 3.2),
+      fontFamily: typeof f.fontFamily === "string" ? f.fontFamily : undefined,
       align: f.align === "center" || f.align === "right" ? f.align : "left",
       bold: !!f.bold,
+      italic: !!f.italic,
       widthMm: typeof f.widthMm === "number" ? f.widthMm : undefined,
       heightMm: typeof f.heightMm === "number" ? f.heightMm : undefined,
       rgba: typeof f.rgba === "number" ? f.rgba : undefined,
     })),
     widthMm: typeof raw.widthMm === "number" ? raw.widthMm : undefined,
     heightMm: typeof raw.heightMm === "number" ? raw.heightMm : undefined,
+    offsetXMm: typeof raw.offsetXMm === "number" && Number.isFinite(raw.offsetXMm) ? raw.offsetXMm : undefined,
+    offsetYMm: typeof raw.offsetYMm === "number" && Number.isFinite(raw.offsetYMm) ? raw.offsetYMm : undefined,
     marginLeftMm: typeof raw.marginLeftMm === "number" ? raw.marginLeftMm : undefined,
     marginRightMm: typeof raw.marginRightMm === "number" ? raw.marginRightMm : undefined,
     marginTopMm: typeof raw.marginTopMm === "number" ? raw.marginTopMm : undefined,
@@ -980,6 +1337,39 @@ export function parseTitleBlockTemplate(jsonText: string): TitleBlockTemplate {
     logoViewBox: Array.isArray(raw.logoViewBox) && raw.logoViewBox.length >= 4
       ? [Number(raw.logoViewBox[0]), Number(raw.logoViewBox[1]), Number(raw.logoViewBox[2]), Number(raw.logoViewBox[3])]
       : undefined,
+    logoImage: raw.logoImage && typeof raw.logoImage.dataUrl === "string"
+      ? { ...raw.logoImage }
+      : undefined,
+    secondaryLogoBox: raw.secondaryLogoBox ? { ...raw.secondaryLogoBox } : undefined,
+    secondaryLogoImage:
+      raw.secondaryLogoImage && typeof raw.secondaryLogoImage.dataUrl === "string"
+        ? { ...raw.secondaryLogoImage }
+        : undefined,
+    rightColumn:
+      raw.rightColumn && typeof raw.rightColumn === "object"
+        ? ({
+            enabled: Boolean(raw.rightColumn.enabled),
+            widthMm: Math.max(30, Number(raw.rightColumn.widthMm) || 165),
+            bottomOffsetMm: Math.max(0, Number(raw.rightColumn.bottomOffsetMm) || 72),
+            sections: Array.isArray(raw.rightColumn.sections)
+              ? raw.rightColumn.sections.map((s, idx) => ({
+                  id: typeof s.id === "string" && s.id.trim() ? s.id : `sec-${idx + 1}`,
+                  title: typeof s.title === "string" ? s.title : "",
+                  bodyText: typeof s.bodyText === "string" ? s.bodyText : "",
+                  heightWeight: Math.max(0.2, Number(s.heightWeight) || 1),
+                  showHeader: s.showHeader !== false,
+                  headerHeightMm:
+                    typeof s.headerHeightMm === "number" ? s.headerHeightMm : 9,
+                  visible: s.visible !== false,
+                }))
+              : [],
+          } satisfies TitleBlockRightColumnConfig)
+        : undefined,
+    paperStandard: raw.paperStandard,
+    sheetWidthMm: typeof raw.sheetWidthMm === "number" && Number.isFinite(raw.sheetWidthMm) ? raw.sheetWidthMm : undefined,
+    sheetHeightMm: typeof raw.sheetHeightMm === "number" && Number.isFinite(raw.sheetHeightMm) ? raw.sheetHeightMm : undefined,
+    projectionStandard: raw.projectionStandard,
+    displayUnits: raw.displayUnits,
     sourceFormat: "edtb",
   };
 }

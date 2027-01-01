@@ -6,8 +6,16 @@ import {
   computeSheetLayout,
   computeSheetViewportTransform as computeSharedSheetVt,
   computeViewSheetRects,
+  getViewPivotMm,
+  modelToSheetPoint,
+  rotatePointAround,
+  sheetToModelPoint,
 } from "@/engine/sheetLayout";
-import { spatialIndex, type SnapCandidate } from "@/engine/spatialIndex";
+import {
+  getSpatialIndexForView,
+  spatialIndex,
+  type SnapCandidate,
+} from "@/engine/spatialIndex";
 import { parseExcelClipboardToCustomTable } from "@/engine/tableClipboard";
 import { CAD_SCALE_PRESETS, VIEW_DISPLAY_STYLES } from "@/engine/viewPresets";
 import {
@@ -209,6 +217,7 @@ function getActiveSheetContext(
   const viewRect = activeView ? rects.get(activeView.id) : undefined;
   const viewSnapBbox = activeView ? geometryStore.getViewSnapshot(activeView.id)?.bbox2d ?? bbox : bbox;
   const vt = computeSharedSheetVt(layout, activeView, viewSnapBbox, viewRect);
+  const rotCenterMm = getViewPivotMm(activeView, viewSnapBbox);
   const isCircularDetail = activeView?.kind === "detail" && activeView.detailBoundaryStyle !== "rectangle";
   const clipCircleMm: [number, number, number] | undefined =
     isCircularDetail && viewRect
@@ -224,6 +233,7 @@ function getActiveSheetContext(
       ...vt,
       displayStyle: activeView?.displayStyle,
       rotationDeg: activeView?.rotationDeg,
+      rotCenterMm,
       ...(clipCircleMm ? { clipCircleMm } : {}),
     },
     viewRect,
@@ -271,6 +281,7 @@ export function CadViewport({
 
   const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
   const [previewAnnotations, setPreviewAnnotations] = useState<ToolPreviewAnnotation[]>([]);
+  const [toolTargetViewId, setToolTargetViewId] = useState<number | null>(null);
   const [modelBbox2d, setModelBbox2d] = useState<[number, number, number, number] | undefined>(
     undefined
   );
@@ -281,6 +292,15 @@ export function CadViewport({
   const activeToolHint = useViewportStore((s) => s.activeToolHint);
   const balloonDraft = useViewportStore((s) => s.balloonDraft);
   const pendingViewPlacement = useViewportStore((s) => s.pendingViewPlacement);
+  const titleBlockEditMode = useViewportStore((s) => s.titleBlockEditMode);
+  const exitTitleBlockEditMode = useViewportStore((s) => s.exitTitleBlockEditMode);
+  const setEditingTitleBlockFieldIndex = useViewportStore((s) => s.setEditingTitleBlockFieldIndex);
+  const workspaceMode = useViewportStore((s) => s.workspaceMode);
+  const activeSheet = useDocumentStore((s) => {
+    const sh = s.doc.sheets.find((x) => x.id === s.doc.activeSheetId) ?? s.doc.sheets[0];
+    return sh;
+  });
+  const updateTitleBlock = useDocumentStore((s) => s.updateTitleBlock);
   const [isPanning, setIsPanning] = useState(false);
 
   const snapRafRef = useRef<number>(0);
@@ -336,7 +356,11 @@ export function CadViewport({
         }
       },
       hitTestEntity: (pt) => {
-        const hit = spatialIndex.hitTest(pt, tolMm, enabled);
+        const idx = getSpatialIndexForView(
+          activeViewId,
+          geometryStore.getViewSnapshot(activeViewId)
+        );
+        const hit = idx.hitTest(pt, tolMm, enabled);
         if (hit !== null && hiddenExpanded.has(hit)) return null;
         return hit;
       },
@@ -417,8 +441,18 @@ export function CadViewport({
 
       const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
       const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
-      const lockedViewId = lockedToolViewIdRef.current ?? doc.activeViewId;
-      const sheetCtx = isSheet ? getActiveSheetContext(snapshot.bbox2d, lockedViewId) : null;
+      const toolIsSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+      const overlayViewId =
+        lockedToolViewIdRef.current ??
+        (isSheet &&
+        !toolIsSheetSpace &&
+        vp.activeTool !== "select" &&
+        vp.activeTool !== "pan" &&
+        hoveredViewIdRef.current !== null
+          ? hoveredViewIdRef.current
+          : doc.activeViewId);
+      const overlayBbox = geometryStore.getViewSnapshot(overlayViewId)?.bbox2d ?? snapshot.bbox2d;
+      const sheetCtx = isSheet ? getActiveSheetContext(overlayBbox, overlayViewId) : null;
       const vt = sheetCtx?.vt ?? null;
 
       // Multi-view passes on Sheet workspace
@@ -435,15 +469,17 @@ export function CadViewport({
           let snap = geometryStore.getViewSnapshot(sv.id);
           if (!snap && !doc.cachePath) {
             // Auto-populate 3D demo projection in browser preview so every view renders immediately
-            snap = geometryStore.loadDemoProjectionForOrientation(
-              sv.id,
-              sv.orientation ?? "top",
-              sv.viewMatrix
-            );
+            const parent =
+              sv.parentViewId !== undefined
+                ? doc.views.find((v) => v.id === sv.parentViewId)
+                : undefined;
+            snap = geometryStore.loadDemoProjectionForView(sv, parent, doc.views);
           }
-          if (!snap || snap.segmentCount === 0) continue;
+          const hasShaded = Boolean(snap?.shadedMesh && snap.shadedMesh.triangleCount > 0);
+          if (!snap || (snap.segmentCount === 0 && !hasShaded)) continue;
           const rect = viewRects.get(sv.id) ?? layout.viewportRect;
           const svVt = computeSharedSheetVt(layout, sv, snap.bbox2d, rect);
+          const rotCenterMm = getViewPivotMm(sv, snap.bbox2d);
           const isCircularDetail = sv.kind === "detail" && sv.detailBoundaryStyle !== "rectangle";
           const clipCircleMm: [number, number, number] | undefined = isCircularDetail
             ? [
@@ -463,6 +499,7 @@ export function CadViewport({
               ...svVt,
               displayStyle: sv.displayStyle,
               rotationDeg: sv.rotationDeg,
+              rotCenterMm,
               ...(clipCircleMm ? { clipCircleMm } : {}),
             },
             displayStyle: sv.displayStyle,
@@ -479,27 +516,54 @@ export function CadViewport({
         }
       }
 
-      // Transform model-space rubber-band overlay & snap markers into sheet mm when in Sheet mode
+      // Transform model-space rubber-band overlay & snap markers into sheet mm (or rotated model mm)
       let overlaySegments: ToolOverlaySegment[] = rawOverlaySegments;
       let snapCandidate: SnapCandidate | null = vp.snapEnabled ? vp.activeSnap : null;
-      const toolIsSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
-      if (vt && !toolIsSheetSpace) {
-        const s = vt.scale;
-        const ox = vt.originMm.x;
-        const oy = vt.originMm.y;
-        overlaySegments = rawOverlaySegments.map((seg) => ({
-          ...seg,
-          p0: { x: ox + seg.p0.x * s, y: oy + seg.p0.y * s },
-          p1: { x: ox + seg.p1.x * s, y: oy + seg.p1.y * s },
-        }));
+      if (isSheet && !toolIsSheetSpace) {
+        if (vt) {
+          const pivot = vt.rotCenterMm ?? { x: 0, y: 0 };
+          const rotDeg = vt.rotationDeg ?? 0;
+          overlaySegments = rawOverlaySegments.map((seg) => ({
+            ...seg,
+            p0: modelToSheetPoint(seg.p0, vt, pivot, rotDeg),
+            p1: modelToSheetPoint(seg.p1, vt, pivot, rotDeg),
+          }));
+        }
         if (snapCandidate) {
-          snapCandidate = {
-            ...snapCandidate,
-            pointMm: {
-              x: ox + snapCandidate.pointMm.x * s,
-              y: oy + snapCandidate.pointMm.y * s,
-            },
-          };
+          const snapVid = vp.activeSnapViewId ?? overlayViewId;
+          const snapCtx =
+            snapVid === overlayViewId
+              ? sheetCtx
+              : getActiveSheetContext(
+                  geometryStore.getViewSnapshot(snapVid)?.bbox2d ?? snapshot.bbox2d,
+                  snapVid
+                );
+          if (snapCtx?.vt) {
+            const sPivot = snapCtx.vt.rotCenterMm ?? { x: 0, y: 0 };
+            const sRot = snapCtx.vt.rotationDeg ?? 0;
+            snapCandidate = {
+              ...snapCandidate,
+              pointMm: modelToSheetPoint(snapCandidate.pointMm, snapCtx.vt, sPivot, sRot),
+            };
+          } else {
+            snapCandidate = null;
+          }
+        }
+      } else if (!isSheet && !toolIsSheetSpace) {
+        const modelRotDeg = activeView?.rotationDeg ?? 0;
+        if (Math.abs(modelRotDeg) > 1e-6) {
+          const mPivot = getViewPivotMm(activeView, snapshot.bbox2d);
+          overlaySegments = rawOverlaySegments.map((seg) => ({
+            ...seg,
+            p0: rotatePointAround(seg.p0, mPivot, modelRotDeg),
+            p1: rotatePointAround(seg.p1, mPivot, modelRotDeg),
+          }));
+          if (snapCandidate) {
+            snapCandidate = {
+              ...snapCandidate,
+              pointMm: rotatePointAround(snapCandidate.pointMm, mPivot, modelRotDeg),
+            };
+          }
         }
       }
 
@@ -639,6 +703,7 @@ export function CadViewport({
       if (state.activeTool !== lastToolId) {
         lastDrawAnchorRef.current = null;
         lockedToolViewIdRef.current = null;
+        setToolTargetViewId(null);
         try {
           toolRegistry.get(lastToolId).onDeactivate?.(buildToolContext());
         } catch {
@@ -662,6 +727,7 @@ export function CadViewport({
 
       if (state.workspaceMode !== prev.workspaceMode) {
         lockedToolViewIdRef.current = null;
+        setToolTargetViewId(null);
         if (state.workspaceMode === "sheet") {
           const activeId = useDocumentStore.getState().doc.activeSheetId;
           if (!state.sheetCameras[activeId] || !state.hasVisitedSheet[activeId]) {
@@ -680,6 +746,7 @@ export function CadViewport({
         state.cameraCenterYMm !== prev.cameraCenterYMm ||
         state.pxPerMm !== prev.pxPerMm ||
         state.activeSnap !== prev.activeSnap ||
+        state.activeSnapViewId !== prev.activeSnapViewId ||
         state.snapEnabled !== prev.snapEnabled ||
         state.activeTool !== prev.activeTool ||
         state.selectedEntityId !== prev.selectedEntityId ||
@@ -721,7 +788,10 @@ export function CadViewport({
       if (handled) {
         e.preventDefault();
         lastDrawAnchorRef.current = null;
-        if (e.key === "Escape") lockedToolViewIdRef.current = null;
+        if (e.key === "Escape" || e.key === "Enter") {
+          lockedToolViewIdRef.current = null;
+          setToolTargetViewId(null);
+        }
         setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
         scheduleRender();
       }
@@ -847,7 +917,8 @@ export function CadViewport({
   const applyGridAndOrtho = (
     pt: { x: number; y: number },
     shiftKey: boolean,
-    isSheetSpace: boolean
+    isSheetSpace: boolean,
+    viewRotDeg = 0
   ): { x: number; y: number } => {
     const vp = useViewportStore.getState();
     let x = pt.x;
@@ -859,8 +930,22 @@ export function CadViewport({
     }
     if ((vp.orthoEnabled || shiftKey) && lastDrawAnchorRef.current) {
       const a = lastDrawAnchorRef.current;
-      if (Math.abs(x - a.x) >= Math.abs(y - a.y)) y = a.y;
-      else x = a.x;
+      if (!isSheetSpace && Math.abs(viewRotDeg) > 1e-6) {
+        const rad = (viewRotDeg * Math.PI) / 180;
+        const c = Math.cos(rad);
+        const s = Math.sin(rad);
+        const dx = x - a.x;
+        const dy = y - a.y;
+        let rx = dx * c - dy * s;
+        let ry = dx * s + dy * c;
+        if (Math.abs(rx) >= Math.abs(ry)) ry = 0;
+        else rx = 0;
+        x = a.x + rx * c + ry * s;
+        y = a.y - rx * s + ry * c;
+      } else {
+        if (Math.abs(x - a.x) >= Math.abs(y - a.y)) y = a.y;
+        else x = a.x;
+      }
     }
     return { x, y };
   };
@@ -868,22 +953,114 @@ export function CadViewport({
   const screenToModelMm = (clientX: number, clientY: number, viewIdOverride?: number | null) => {
     const camPt = screenToCameraMm(clientX, clientY);
     const vp = useViewportStore.getState();
+    const doc = useDocumentStore.getState().doc;
     if (vp.workspaceMode !== "sheet") {
+      const vid = viewIdOverride ?? doc.activeViewId;
+      const activeView = doc.views.find((v) => v.id === vid) ?? doc.views[0];
+      const rotDeg = activeView?.rotationDeg ?? 0;
+      if (Math.abs(rotDeg) > 1e-6) {
+        const snap = geometryStore.getViewSnapshot(activeView?.id ?? vid) ?? geometryStore.getSnapshot();
+        const pivot = getViewPivotMm(activeView, snap.bbox2d);
+        const modelPt = rotatePointAround({ x: camPt.x, y: camPt.y }, pivot, -rotDeg);
+        return { ...camPt, x: modelPt.x, y: modelPt.y, sheetX: camPt.x, sheetY: camPt.y, effScale: 1 };
+      }
       return { ...camPt, sheetX: camPt.x, sheetY: camPt.y, effScale: 1 };
     }
-    const vid = viewIdOverride ?? lockedToolViewIdRef.current ?? useDocumentStore.getState().doc.activeViewId;
-    const ctx = getActiveSheetContext(geometryStore.getSnapshot().bbox2d, vid);
+    const vid = viewIdOverride ?? lockedToolViewIdRef.current ?? doc.activeViewId;
+    const ctx = getActiveSheetContext(geometryStore.getViewSnapshot(vid)?.bbox2d ?? geometryStore.getSnapshot().bbox2d, vid);
     if (!ctx) return { ...camPt, sheetX: camPt.x, sheetY: camPt.y, effScale: 1 };
     const s = Math.max(ctx.vt.scale, 1e-6);
+    const modelPt = sheetToModelPoint(
+      { x: camPt.x, y: camPt.y },
+      ctx.vt,
+      ctx.vt.rotCenterMm ?? { x: 0, y: 0 },
+      ctx.vt.rotationDeg ?? 0
+    );
     return {
-      x: (camPt.x - ctx.vt.originMm.x) / s,
-      y: (camPt.y - ctx.vt.originMm.y) / s,
+      x: modelPt.x,
+      y: modelPt.y,
       sheetX: camPt.x,
       sheetY: camPt.y,
       localX: camPt.localX,
       localY: camPt.localY,
       effScale: s,
     };
+  };
+
+  const resolvePointerTarget = (
+    clientX: number,
+    clientY: number,
+    shiftKey: boolean,
+    explicitViewId?: number | null
+  ) => {
+    const vp = useViewportStore.getState();
+    const doc = useDocumentStore.getState().doc;
+    const camPt = screenToCameraMm(clientX, clientY);
+    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+    const isDrawingTool = vp.activeTool !== "select" && vp.activeTool !== "pan";
+
+    let hitView: DrawingView | null = null;
+    let targetViewId: number | null = explicitViewId !== undefined ? explicitViewId : lockedToolViewIdRef.current;
+    let outsideAnyViewOnSheet = false;
+
+    if (vp.workspaceMode === "sheet") {
+      hitView = findViewAtSheetPoint({ x: camPt.x, y: camPt.y });
+      if (targetViewId === null && isDrawingTool && !isSheetSpace) {
+        if (hitView) {
+          targetViewId = hitView.id;
+        } else {
+          outsideAnyViewOnSheet = true;
+        }
+      }
+    }
+
+    const effectiveViewId = targetViewId ?? doc.activeViewId;
+    const effView = doc.views.find((v) => v.id === effectiveViewId) ?? doc.views[0];
+    const viewRotDeg = effView?.rotationDeg ?? 0;
+    const pt = screenToModelMm(clientX, clientY, effectiveViewId);
+
+    const enabled = new Set<number>(
+      Object.values(doc.layers)
+        .filter((l) => l.visible && !l.frozen)
+        .map((l) => l.id)
+    );
+    const hiddenEntityIds = new Set<number>(
+      expandHiddenNodes(doc.xcafNodes, [
+        ...doc.hiddenNodeIds,
+        ...(effView?.hiddenNodeIds ?? []),
+      ])
+    );
+
+    let snap: SnapCandidate | null = null;
+    let snapViewId: number | null = null;
+    if (
+      !isSheetSpace &&
+      vp.snapEnabled &&
+      vp.pendingViewPlacement === null &&
+      !outsideAnyViewOnSheet &&
+      effView
+    ) {
+      const tolMm = 12 / Math.max(vp.pxPerMm * pt.effScale, 1e-6);
+      const snapIdx = getSpatialIndexForView(
+        effView.id,
+        geometryStore.getViewSnapshot(effView.id)
+      );
+      const viewSketches = doc.sketchEntities.filter(
+        (sk) => (sk.viewId ?? doc.activeViewId) === effView.id
+      );
+      snap = snapIdx.findSnap({ x: pt.x, y: pt.y }, tolMm, enabled, {
+        hiddenEntityIds,
+        osnapModes: vp.osnapModes,
+        sketchEntities: viewSketches,
+      });
+      if (snap) snapViewId = effView.id;
+    }
+
+    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
+    const effectivePt =
+      !isSheetSpace && snap ? snap.pointMm : applyGridAndOrtho(rawTarget, shiftKey, isSheetSpace, viewRotDeg);
+
+    return { camPt, hitView, targetViewId, effectiveViewId, pt, snap, snapViewId, effectivePt, isSheetSpace };
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -893,8 +1070,6 @@ export function CadViewport({
     if (e.button === 2 && (vp.activeTool === "select" || vp.activeTool === "pan")) {
       return;
     }
-
-    let pt = screenToModelMm(e.clientX, e.clientY);
 
     if (e.button === 1 || (e.button === 0 && vp.activeTool === "pan")) {
       panDragRef.current = {
@@ -909,9 +1084,18 @@ export function CadViewport({
       return;
     }
 
+    if (vp.titleBlockEditMode) {
+      if (e.button === 0) {
+        setEditingTitleBlockFieldIndex(null);
+      }
+      return;
+    }
+
     const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+    let clickViewId: number | undefined;
     if (e.button === 0 && vp.workspaceMode === "sheet" && !vp.pendingViewPlacement) {
-      const hitView = findViewAtSheetPoint({ x: pt.sheetX, y: pt.sheetY });
+      const camPt = screenToCameraMm(e.clientX, e.clientY);
+      const hitView = findViewAtSheetPoint({ x: camPt.x, y: camPt.y });
       const docStore = useDocumentStore.getState();
       if (hitView && (vp.activeTool === "select" || (!lockedToolViewIdRef.current && !isSheetSpace))) {
         if (hitView.id !== docStore.doc.activeViewId) {
@@ -920,8 +1104,9 @@ export function CadViewport({
         }
         if (vp.activeTool !== "select" && !isSheetSpace) {
           lockedToolViewIdRef.current = hitView.id;
+          setToolTargetViewId(hitView.id);
         }
-        pt = screenToModelMm(e.clientX, e.clientY, hitView.id);
+        clickViewId = hitView.id;
       } else if (!hitView && vp.activeTool === "select") {
         vp.clearSelection();
         setPreviewAnnotations([]);
@@ -929,23 +1114,22 @@ export function CadViewport({
         return;
       } else if (vp.activeTool !== "select" && !isSheetSpace && !lockedToolViewIdRef.current) {
         lockedToolViewIdRef.current = docStore.doc.activeViewId;
+        setToolTargetViewId(docStore.doc.activeViewId);
+        clickViewId = docStore.doc.activeViewId;
       }
     }
 
-    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
-    const snapped =
-      !isSheetSpace && vp.snapEnabled && vp.activeSnap
-        ? vp.activeSnap.pointMm
-        : applyGridAndOrtho(rawTarget, e.shiftKey, isSheetSpace);
+    const resolved = resolvePointerTarget(e.clientX, e.clientY, e.shiftKey, clickViewId);
+    vp.setCursorMm(resolved.effectivePt, resolved.snap, resolved.snapViewId);
 
-    lastDrawAnchorRef.current = { x: snapped.x, y: snapped.y };
+    lastDrawAnchorRef.current = { x: resolved.effectivePt.x, y: resolved.effectivePt.y };
     const tool = toolRegistry.get(vp.activeTool);
     tool.onPointerDown?.(
       {
-        worldMm: snapped,
-        sheetMm: { x: pt.sheetX, y: pt.sheetY },
-        screenX: pt.localX,
-        screenY: pt.localY,
+        worldMm: resolved.effectivePt,
+        sheetMm: { x: resolved.pt.sheetX, y: resolved.pt.sheetY },
+        screenX: resolved.pt.localX,
+        screenY: resolved.pt.localY,
         button: e.button,
         shiftKey: e.shiftKey,
         ctrlKey: e.ctrlKey,
@@ -961,6 +1145,7 @@ export function CadViewport({
       !useViewportStore.getState().pendingViewPlacement
     ) {
       lockedToolViewIdRef.current = null;
+      setToolTargetViewId(null);
     }
     setPreviewAnnotations(nextPreview);
     scheduleRenderRef.current();
@@ -973,60 +1158,33 @@ export function CadViewport({
     if (!ev || !canvasRef.current || panDragRef.current.active) return;
 
     const vp = useViewportStore.getState();
-    const doc = useDocumentStore.getState().doc;
-    const camPt = screenToCameraMm(ev.clientX, ev.clientY);
+    if (vp.titleBlockEditMode) return;
+    const resolved = resolvePointerTarget(ev.clientX, ev.clientY, ev.shiftKey);
 
-    let targetViewId: number | null = lockedToolViewIdRef.current;
     if (vp.workspaceMode === "sheet") {
-      const hitView = findViewAtSheetPoint({ x: camPt.x, y: camPt.y });
-      const hitId = hitView?.id ?? null;
+      const hitId = resolved.hitView?.id ?? null;
       if (hitId !== hoveredViewIdRef.current) {
         hoveredViewIdRef.current = hitId;
         vp.setHoveredViewId(hitId);
       }
-      if (!targetViewId && vp.activeTool !== "select" && vp.activeTool !== "pan" && hitId !== null) {
-        targetViewId = hitId;
+      if (vp.activeTool !== "select" && vp.activeTool !== "pan" && !resolved.isSheetSpace) {
+        const nextTarget = lockedToolViewIdRef.current ?? hitId;
+        setToolTargetViewId((prev) => (prev === nextTarget ? prev : nextTarget));
       }
     } else if (hoveredViewIdRef.current !== null) {
       hoveredViewIdRef.current = null;
       vp.setHoveredViewId(null);
     }
 
-    const pt = screenToModelMm(ev.clientX, ev.clientY, targetViewId);
-    const enabled = new Set<number>(
-      Object.values(doc.layers)
-        .filter((l) => l.visible && !l.frozen)
-        .map((l) => l.id)
-    );
-    const effView = doc.views.find((v) => v.id === (targetViewId ?? doc.activeViewId));
-    const hiddenEntityIds = new Set<number>(
-      expandHiddenNodes(doc.xcafNodes, [
-        ...doc.hiddenNodeIds,
-        ...(effView?.hiddenNodeIds ?? []),
-      ])
-    );
-    const tolMm = 12 / Math.max(vp.pxPerMm * pt.effScale, 1e-6);
-    const snap = vp.snapEnabled
-      ? spatialIndex.findSnap({ x: pt.x, y: pt.y }, tolMm, enabled, {
-          hiddenEntityIds,
-          osnapModes: vp.osnapModes,
-          sketchEntities: doc.sketchEntities,
-        })
-      : null;
-
-    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
-    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
-    const effectivePt =
-      !isSheetSpace && snap ? snap.pointMm : applyGridAndOrtho(rawTarget, ev.shiftKey, isSheetSpace);
-    vp.setCursorMm(effectivePt, snap);
+    vp.setCursorMm(resolved.effectivePt, resolved.snap, resolved.snapViewId);
 
     const tool = toolRegistry.get(vp.activeTool);
     tool.onPointerMove?.(
       {
-        worldMm: effectivePt,
-        sheetMm: { x: pt.sheetX, y: pt.sheetY },
-        screenX: pt.localX,
-        screenY: pt.localY,
+        worldMm: resolved.effectivePt,
+        sheetMm: { x: resolved.pt.sheetX, y: resolved.pt.sheetY },
+        screenX: resolved.pt.localX,
+        screenY: resolved.pt.localY,
         button: ev.button,
         shiftKey: ev.shiftKey,
         ctrlKey: ev.ctrlKey,
@@ -1075,20 +1233,15 @@ export function CadViewport({
       return;
     }
     const vp = useViewportStore.getState();
-    const pt = screenToModelMm(e.clientX, e.clientY);
-    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
-    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
-    const snapped =
-      !isSheetSpace && vp.snapEnabled && vp.activeSnap
-        ? vp.activeSnap.pointMm
-        : applyGridAndOrtho(rawTarget, e.shiftKey, isSheetSpace);
+    const resolved = resolvePointerTarget(e.clientX, e.clientY, e.shiftKey);
+    vp.setCursorMm(resolved.effectivePt, resolved.snap, resolved.snapViewId);
     const tool = toolRegistry.get(vp.activeTool);
     tool.onPointerUp?.(
       {
-        worldMm: snapped,
-        sheetMm: { x: pt.sheetX, y: pt.sheetY },
-        screenX: pt.localX,
-        screenY: pt.localY,
+        worldMm: resolved.effectivePt,
+        sheetMm: { x: resolved.pt.sheetX, y: resolved.pt.sheetY },
+        screenX: resolved.pt.localX,
+        screenY: resolved.pt.localY,
         button: e.button,
         shiftKey: e.shiftKey,
         ctrlKey: e.ctrlKey,
@@ -1102,27 +1255,22 @@ export function CadViewport({
 
   const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const vp = useViewportStore.getState();
-    const pt = screenToModelMm(e.clientX, e.clientY);
+    if (vp.titleBlockEditMode) return;
+    const resolved = resolvePointerTarget(e.clientX, e.clientY, e.shiftKey);
     if (vp.workspaceMode === "sheet" && vp.activeTool === "select") {
-      const hitView = findViewAtSheetPoint({ x: pt.sheetX, y: pt.sheetY });
-      if (hitView) {
-        onEditView?.(hitView.id);
+      if (resolved.hitView) {
+        onEditView?.(resolved.hitView.id);
         return;
       }
     }
-    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
-    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
-    const snapped =
-      !isSheetSpace && vp.snapEnabled && vp.activeSnap
-        ? vp.activeSnap.pointMm
-        : applyGridAndOrtho(rawTarget, e.shiftKey, isSheetSpace);
+    vp.setCursorMm(resolved.effectivePt, resolved.snap, resolved.snapViewId);
     const tool = toolRegistry.get(vp.activeTool);
     tool.onDoubleClick?.(
       {
-        worldMm: snapped,
-        sheetMm: { x: pt.sheetX, y: pt.sheetY },
-        screenX: pt.localX,
-        screenY: pt.localY,
+        worldMm: resolved.effectivePt,
+        sheetMm: { x: resolved.pt.sheetX, y: resolved.pt.sheetY },
+        screenX: resolved.pt.localX,
+        screenY: resolved.pt.localY,
         button: e.button,
         shiftKey: e.shiftKey,
         ctrlKey: e.ctrlKey,
@@ -1130,13 +1278,24 @@ export function CadViewport({
       },
       buildToolContext()
     );
-    setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
+    const nextOverlay = tool.getOverlaySegments?.() ?? [];
+    const nextPreview = tool.getPreviewAnnotations?.() ?? [];
+    if (
+      nextOverlay.length === 0 &&
+      nextPreview.length === 0 &&
+      !useViewportStore.getState().pendingViewPlacement
+    ) {
+      lockedToolViewIdRef.current = null;
+      setToolTargetViewId(null);
+    }
+    setPreviewAnnotations(nextPreview);
     scheduleRenderRef.current();
   };
 
   const handleContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
     const vp = useViewportStore.getState();
+    if (vp.titleBlockEditMode) return;
     const tool = toolRegistry.get(vp.activeTool);
     const midStroke =
       vp.pendingViewPlacement !== null ||
@@ -1169,7 +1328,11 @@ export function CadViewport({
         ])
       );
       const tolMm = 10 / Math.max(vp.pxPerMm * pt.effScale, 1e-6);
-      const hitNode = spatialIndex.hitTest({ x: pt.x, y: pt.y }, tolMm, enabled);
+      const hitIdx = getSpatialIndexForView(
+        hitView.id,
+        geometryStore.getViewSnapshot(hitView.id)
+      );
+      const hitNode = hitIdx.hitTest({ x: pt.x, y: pt.y }, tolMm, enabled);
       if (hitNode !== null && !hiddenExpanded.has(hitNode)) {
         vp.setSelectedEntityId(hitNode);
         vp.setHighlightedNodeIds([]);
@@ -1219,6 +1382,7 @@ export function CadViewport({
         widthPx={viewportSize.width}
         heightPx={viewportSize.height}
         previewAnnotations={previewAnnotations}
+        toolTargetViewId={toolTargetViewId}
         modelBbox2d={modelBbox2d}
         onDoubleClickTitleBlock={onOpenTitleBlockModal}
         onEditView={onEditView}
@@ -1244,6 +1408,44 @@ export function CadViewport({
         />
       )}
       {hud}
+      {workspaceMode === "sheet" && titleBlockEditMode && activeSheet && (
+        <div className="tb-edit-banner" role="region" aria-label="Editing Title Block">
+          <span className="tb-edit-banner-badge">Editing Title Block</span>
+          <span className="tb-edit-banner-hint">
+            Click any field to edit · Drag handle to move
+          </span>
+          <button
+            type="button"
+            className="btn btn-mini"
+            disabled={
+              Math.abs(activeSheet.titleBlock.offsetXMm ?? 0) < 0.01 &&
+              Math.abs(activeSheet.titleBlock.offsetYMm ?? 0) < 0.01
+            }
+            onClick={() => updateTitleBlock(activeSheet.id, { offsetXMm: 0, offsetYMm: 0 })}
+          >
+            Reset Position
+          </button>
+          {onOpenTitleBlockModal && (
+            <button
+              type="button"
+              className="btn btn-mini"
+              onClick={() => {
+                exitTitleBlockEditMode();
+                onOpenTitleBlockModal();
+              }}
+            >
+              Title Block Studio…
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn primary btn-mini"
+            onClick={() => exitTitleBlockEditMode()}
+          >
+            Finish Title Block
+          </button>
+        </div>
+      )}
       {activeTool === "balloon" && (
         <div className="tool-mini-bar">
           <span className="mini-bar-title">Balloon</span>

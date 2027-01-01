@@ -64,9 +64,12 @@ pub fn run() {
             commands::save_edraw_project,
             commands::open_edraw_project,
             commands::export_vector,
+            commands::check_export_converters,
             commands::take_pending_launch_target,
             commands::read_text_file,
             commands::write_text_file,
+            commands::save_template_to_project_folder,
+            commands::list_project_folder_templates,
             commands::read_shade_binary,
         ])
         .run(tauri::generate_context!())

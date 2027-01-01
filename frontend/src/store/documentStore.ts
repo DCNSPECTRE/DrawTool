@@ -50,7 +50,12 @@ import {
   type XcafTreeNode,
   type ZCutPlaneConfig,
 } from "@/types/cad";
-import { resizeViewRectKeepingCenter } from "@/engine/sheetLayout";
+import {
+  computeDetailFrameSizeForScale,
+  computeSheetLayout,
+  computeViewFrameSizeForScale,
+  resizeViewRectKeepingCenter,
+} from "@/engine/sheetLayout";
 
 /**
  * Immer-safe recursive deep clone that unwraps nested Immer Draft proxies via
@@ -554,6 +559,10 @@ export interface DocumentStoreState {
   setViewScaleAndResize: (
     viewId: number,
     scale: number,
+    modelBbox2d?: readonly [number, number, number, number]
+  ) => void;
+  resizeViewFrameToGeometry: (
+    viewId: number,
     modelBbox2d?: readonly [number, number, number, number]
   ) => void;
   addProjectionSymbol: (sym: ProjectionAngleSymbol) => void;
@@ -3091,16 +3100,51 @@ export const useDocumentStore = create<DocumentStoreState>()(
         const prevScale = v.scale;
         const prevRect = v.viewportRectMm ? deepClone(v.viewportRectMm) : undefined;
         let nextRect = prevRect ? deepClone(prevRect) : undefined;
-        if (prevRect && modelBbox2d && modelBbox2d[2] > modelBbox2d[0] && modelBbox2d[3] > modelBbox2d[1]) {
-          nextRect = resizeViewRectKeepingCenter(prevRect, modelBbox2d, safeScale);
-          const sheet = state.doc.sheets.find((s) => s.id === v.sheetId) ?? state.doc.sheets[0];
+        const sheet = state.doc.sheets.find((s) => s.id === v.sheetId) ?? state.doc.sheets[0];
+        if (!nextRect && sheet && modelBbox2d && modelBbox2d[2] > modelBbox2d[0] && modelBbox2d[3] > modelBbox2d[1]) {
+          const layout = computeSheetLayout(sheet, state.doc, v);
+          const sz = computeViewFrameSizeForScale(modelBbox2d, safeScale, 28, v.rotationDeg ?? 0);
+          const cx = layout.viewportRect.x + layout.viewportRect.width * 0.5;
+          const cy = layout.viewportRect.y + layout.viewportRect.height * 0.5;
+          nextRect = {
+            x: Number((cx - sz.width * 0.5).toFixed(2)),
+            y: Number((cy - sz.height * 0.5).toFixed(2)),
+            width: sz.width,
+            height: sz.height,
+          };
+        } else if (prevRect) {
+          if (v.kind === "detail" && v.detailRadiusMm && v.detailRadiusMm > 0) {
+            const cx = prevRect.x + prevRect.width * 0.5;
+            const cy = prevRect.y + prevRect.height * 0.5;
+            const sz = computeDetailFrameSizeForScale(v.detailRadiusMm, safeScale, 20);
+            nextRect = {
+              x: Number((cx - sz.width * 0.5).toFixed(2)),
+              y: Number((cy - sz.height * 0.5).toFixed(2)),
+              width: sz.width,
+              height: sz.height,
+            };
+          } else if (
+            modelBbox2d &&
+            modelBbox2d[2] > modelBbox2d[0] &&
+            modelBbox2d[3] > modelBbox2d[1]
+          ) {
+            nextRect = resizeViewRectKeepingCenter(
+              prevRect,
+              modelBbox2d,
+              safeScale,
+              28,
+              v.rotationDeg ?? 0
+            );
+          }
+        }
+        if (nextRect) {
           if (sheet) {
             const mL = sheet.titleBlock.marginLeftMm ?? 20;
             const mR = sheet.titleBlock.marginRightMm ?? 10;
             const mT = sheet.titleBlock.marginTopMm ?? 10;
             const mB = sheet.titleBlock.marginBottomMm ?? 10;
-            const maxW = Math.max(28, sheet.widthMm - mL - mR - 8);
-            const maxH = Math.max(28, sheet.heightMm - mT - mB - 12);
+            const maxW = Math.max(20, sheet.widthMm - mL - mR - 8);
+            const maxH = Math.max(20, sheet.heightMm - mT - mB - 12);
             const clampedW = Math.min(nextRect.width, maxW);
             const clampedH = Math.min(nextRect.height, maxH);
             const minX = mL + 4;
@@ -3113,6 +3157,19 @@ export const useDocumentStore = create<DocumentStoreState>()(
               width: Number(clampedW.toFixed(2)),
               height: Number(clampedH.toFixed(2)),
             };
+          }
+          if (v.alignmentLocked && v.parentViewId !== undefined && v.projectionDirection) {
+            const parent = state.doc.views.find((p) => p.id === v.parentViewId);
+            const pRect = parent?.viewportRectMm;
+            if (pRect) {
+              const pcx = pRect.x + pRect.width * 0.5;
+              const pcy = pRect.y + pRect.height * 0.5;
+              if (v.projectionDirection === "above" || v.projectionDirection === "below") {
+                nextRect.x = Number((pcx - nextRect.width * 0.5).toFixed(2));
+              } else if (v.projectionDirection === "left" || v.projectionDirection === "right") {
+                nextRect.y = Number((pcy - nextRect.height * 0.5).toFixed(2));
+              }
+            }
           }
         }
         const cmd: DocumentCommand = {
@@ -3133,6 +3190,81 @@ export const useDocumentStore = create<DocumentStoreState>()(
         cmd.apply(state.doc);
         state.undoStack.push(cmd);
         state.redoStack = [];
+      }),
+
+    resizeViewFrameToGeometry: (viewId, modelBbox2d) =>
+      set((state) => {
+        const v = state.doc.views.find((x) => x.id === viewId);
+        if (!v) return;
+        const sheet = state.doc.sheets.find((s) => s.id === v.sheetId) ?? state.doc.sheets[0];
+        let prevRect = v.viewportRectMm;
+        if (!prevRect) {
+          if (!sheet || !modelBbox2d || !(modelBbox2d[2] > modelBbox2d[0] && modelBbox2d[3] > modelBbox2d[1])) {
+            return;
+          }
+          const layout = computeSheetLayout(sheet, state.doc, v);
+          prevRect = layout.viewportRect;
+        }
+        let nextRect = deepClone(prevRect);
+        if (v.kind === "detail" && v.detailRadiusMm && v.detailRadiusMm > 0) {
+          const cx = prevRect.x + prevRect.width * 0.5;
+          const cy = prevRect.y + prevRect.height * 0.5;
+          const sz = computeDetailFrameSizeForScale(v.detailRadiusMm, v.scale, 20);
+          nextRect = {
+            x: Number((cx - sz.width * 0.5).toFixed(2)),
+            y: Number((cy - sz.height * 0.5).toFixed(2)),
+            width: sz.width,
+            height: sz.height,
+          };
+        } else if (
+          modelBbox2d &&
+          modelBbox2d[2] > modelBbox2d[0] &&
+          modelBbox2d[3] > modelBbox2d[1]
+        ) {
+          nextRect = resizeViewRectKeepingCenter(
+            prevRect,
+            modelBbox2d,
+            v.scale,
+            28,
+            v.rotationDeg ?? 0
+          );
+        } else {
+          return;
+        }
+        if (sheet) {
+          const mL = sheet.titleBlock.marginLeftMm ?? 20;
+          const mR = sheet.titleBlock.marginRightMm ?? 10;
+          const mT = sheet.titleBlock.marginTopMm ?? 10;
+          const mB = sheet.titleBlock.marginBottomMm ?? 10;
+          const maxW = Math.max(20, sheet.widthMm - mL - mR - 8);
+          const maxH = Math.max(20, sheet.heightMm - mT - mB - 12);
+          const clampedW = Math.min(nextRect.width, maxW);
+          const clampedH = Math.min(nextRect.height, maxH);
+          const minX = mL + 4;
+          const minY = mB + 4;
+          const maxX = mL + 4 + maxW - clampedW;
+          const maxY = mB + 4 + maxH - clampedH;
+          nextRect = {
+            x: Number(Math.max(minX, Math.min(maxX, nextRect.x)).toFixed(2)),
+            y: Number(Math.max(minY, Math.min(maxY, nextRect.y)).toFixed(2)),
+            width: Number(clampedW.toFixed(2)),
+            height: Number(clampedH.toFixed(2)),
+          };
+        }
+        if (v.alignmentLocked && v.parentViewId !== undefined && v.projectionDirection) {
+          const parent = state.doc.views.find((p) => p.id === v.parentViewId);
+          const pRect = parent?.viewportRectMm;
+          if (pRect) {
+            const pcx = pRect.x + pRect.width * 0.5;
+            const pcy = pRect.y + pRect.height * 0.5;
+            if (v.projectionDirection === "above" || v.projectionDirection === "below") {
+              nextRect.x = Number((pcx - nextRect.width * 0.5).toFixed(2));
+            } else if (v.projectionDirection === "left" || v.projectionDirection === "right") {
+              nextRect.y = Number((pcy - nextRect.height * 0.5).toFixed(2));
+            }
+          }
+        }
+        v.viewportRectMm = nextRect;
       }),
 
     addProjectionSymbol: (sym) =>

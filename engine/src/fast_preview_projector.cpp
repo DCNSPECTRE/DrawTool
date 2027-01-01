@@ -121,7 +121,9 @@ class FastPreviewProjector final : public IProjector {
       bool cancelled = false;
       detail::runSectionProjection(scene, options, hidden_set, cancel_flag,
                                    all_segments, result.cut_loops,
-                                   result.cut_loops_json, cancelled);
+                                   result.cut_loops_json, cancelled,
+                                   options.live_scene != nullptr ? &shaded_tris : nullptr);
+      built_shade = (options.live_scene != nullptr);
       if (cancelled || cancel_flag.load(std::memory_order_relaxed)) {
         result.ok = true;
         result.cancelled = true;
@@ -158,6 +160,9 @@ class FastPreviewProjector final : public IProjector {
                             for (uint32_t e = proto.edge_start;
                                  e < end_edge && e < scene.edges.size(); ++e) {
                               const auto& edge = scene.edges[e];
+                              if (use_zbuf && (edge.flags & format::kEdgeFlagSeam) != 0) {
+                                continue;
+                              }
                               Point3D v0{};
                               Point3D v1{};
                               bool cut_clipped = false;
@@ -219,8 +224,61 @@ class FastPreviewProjector final : public IProjector {
         for (auto& chunk : per_instance_z) {
           segs_z.insert(segs_z.end(), chunk.begin(), chunk.end());
         }
-        detail::buildShadedTriangles(options, hidden_set, cancel_flag, shaded_tris);
+        // Build triangles in raw projected coordinates so Z-buffer classification matches segs_z
+        detail::buildShadedTriangles(options, hidden_set, cancel_flag, shaded_tris,
+                                     false, /*apply_post_clips=*/false);
         built_shade = true;
+
+        // Add smooth marching silhouettes for curved/swept STEP faces (pipes, hoses, cylinders)
+        if (!cancel_flag.load(std::memory_order_relaxed)) {
+          std::vector<detail::SegmentWithZ> sil_segs_z;
+          detail::extractCurvedSilhouettes(options, hidden_set, cancel_flag, sil_segs_z);
+          if (!sil_segs_z.empty()) {
+            segs_z.insert(segs_z.end(), sil_segs_z.begin(), sil_segs_z.end());
+          }
+        }
+
+        // Pre-clip to a padded detail circle before Z-buffer rasterization so the full 2048x2048
+        // depth buffer focuses on the detail region instead of the whole assembly.
+        // Skip when break compression is active because detail_clip coordinates are in compressed space.
+        const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                                !options.break_view.intervals.empty());
+        if (!has_break && options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6) {
+          const double dcx = options.detail_clip.center_x_mm;
+          const double dcy = options.detail_clip.center_y_mm;
+          const double pad_r = options.detail_clip.radius_mm * 1.08;
+          const double pad_r2 = pad_r * pad_r;
+          std::vector<detail::SegmentWithZ> clipped_z;
+          clipped_z.reserve(segs_z.size() / 4 + 16);
+          for (const auto& swz : segs_z) {
+            const auto& s = swz.seg;
+            const double dx = s.x1 - s.x0;
+            const double dy = s.y1 - s.y0;
+            const double fx = s.x0 - dcx;
+            const double fy = s.y0 - dcy;
+            const double a = dx * dx + dy * dy;
+            if (a < 1e-12) continue;
+            const double b = 2.0 * (fx * dx + fy * dy);
+            const double c = fx * fx + fy * fy - pad_r2;
+            const double disc = b * b - 4.0 * a * c;
+            if (disc < 0.0) continue;
+            const double sq = std::sqrt(std::max(0.0, disc));
+            const double t0 = std::max(0.0, (-b - sq) / (2.0 * a));
+            const double t1 = std::min(1.0, (-b + sq) / (2.0 * a));
+            if (t1 <= t0 + 1e-9) continue;
+            detail::SegmentWithZ ns = swz;
+            ns.seg.x0 = s.x0 + t0 * dx;
+            ns.seg.y0 = s.y0 + t0 * dy;
+            ns.seg.x1 = s.x0 + t1 * dx;
+            ns.seg.y1 = s.y0 + t1 * dy;
+            ns.z0 = swz.z0 + t0 * (swz.z1 - swz.z0);
+            ns.z1 = swz.z0 + t1 * (swz.z1 - swz.z0);
+            clipped_z.push_back(ns);
+          }
+          segs_z.swap(clipped_z);
+          detail::clipTrianglesDetailCircle(shaded_tris, {true, dcx, dcy, pad_r});
+        }
+
         if (!cancel_flag.load(std::memory_order_relaxed) && !shaded_tris.empty()) {
           detail::classifyHiddenSegmentsWithZBuffer(segs_z, shaded_tris, all_segments);
         } else {
@@ -237,20 +295,31 @@ class FastPreviewProjector final : public IProjector {
       }
     }
 
-    detail::clipSegmentsDetailCircle(all_segments, options.detail_clip);
+    // Apply break compression BEFORE detail circular clip so detail views taken on a break view
+    // clip accurately against the break-compressed coordinates.
     detail::applyBreakViewCompression(all_segments, options.break_view);
+    detail::clipSegmentsDetailCircle(all_segments, options.detail_clip);
+    if (built_shade) {
+      detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
+      detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
+    }
 
     const auto t_end = std::chrono::steady_clock::now();
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(t_end - t_start).count();
     detail::dedupAndWriteEd2d(options.view_id, all_segments, output_ed2d_path,
                               result, elapsed_ms);
-    if (result.ok && !result.cancelled && options.live_scene != nullptr) {
-      if (built_shade) {
-        detail::writeShadedMeshFromTriangles(options.view_id, shaded_tris, output_ed2d_path);
+    if (result.ok && !result.cancelled) {
+      if (options.live_scene != nullptr) {
+        if (built_shade) {
+          detail::writeShadedMeshFromTriangles(options.view_id, shaded_tris, output_ed2d_path);
+        } else {
+          detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
+                                           cancel_flag);
+        }
       } else {
-        detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
-                                         cancel_flag);
+        std::error_code rm_ec;
+        std::filesystem::remove(output_ed2d_path.string() + ".shade", rm_ec);
       }
     }
     return result;

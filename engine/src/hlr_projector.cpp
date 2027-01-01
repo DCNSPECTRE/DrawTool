@@ -32,6 +32,8 @@ namespace {
 
 struct HlrInstanceRec {
   TopoDS_Shape shape;
+  size_t scene_inst_idx = 0;
+  bool has_curved = false;
   uint32_t node_id = 0;
   uint32_t rgba = 0xFFD0D5DDu;
   uint32_t layer_id = 0;
@@ -110,6 +112,37 @@ bool bboxesOverlap2D(const double a[4], const double b[4], double eps = 1e-2) {
            a[3] + eps < b[1] || b[3] + eps < a[1]);
 }
 
+bool detailClipOverlapsBBox2D(const DetailClipParams& clip, const double bbox[4]) {
+  if (!clip.enabled || clip.radius_mm <= 1e-6) return true;
+  const double pad = clip.radius_mm * 1.10;
+  const double db[4] = {
+      clip.center_x_mm - pad,
+      clip.center_y_mm - pad,
+      clip.center_x_mm + pad,
+      clip.center_y_mm + pad,
+  };
+  return bboxesOverlap2D(bbox, db, 1e-2);
+}
+
+bool segmentsOverlapDetailBBox(const std::vector<format::Segment2DRecord>& segs,
+                               const DetailClipParams& clip) {
+  if (!clip.enabled || clip.radius_mm <= 1e-6) return !segs.empty();
+  const double min_x = clip.center_x_mm - clip.radius_mm;
+  const double max_x = clip.center_x_mm + clip.radius_mm;
+  const double min_y = clip.center_y_mm - clip.radius_mm;
+  const double max_y = clip.center_y_mm + clip.radius_mm;
+  for (const auto& s : segs) {
+    const double sx0 = std::min(s.x0, s.x1);
+    const double sx1 = std::max(s.x0, s.x1);
+    const double sy0 = std::min(s.y0, s.y1);
+    const double sy1 = std::max(s.y0, s.y1);
+    if (sx1 >= min_x && sx0 <= max_x && sy1 >= min_y && sy0 <= max_y) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void extractCompoundSegments(const TopoDS_Shape& compound,
                              uint32_t rgba,
                              uint32_t layer_id,
@@ -117,10 +150,12 @@ void extractCompoundSegments(const TopoDS_Shape& compound,
                              uint32_t style_flags,
                              std::vector<format::Segment2DRecord>& out) {
   if (compound.IsNull()) return;
+  bool built_compound = false;
   try {
     BRepLib::BuildCurves3d(compound);
+    built_compound = true;
   } catch (const Standard_Failure&) {
-    return;
+    built_compound = false;
   }
 
   for (TopExp_Explorer exp(compound, TopAbs_EDGE); exp.More(); exp.Next()) {
@@ -128,6 +163,9 @@ void extractCompoundSegments(const TopoDS_Shape& compound,
     if (BRep_Tool::Degenerated(edge)) continue;
 
     try {
+      if (!built_compound) {
+        BRepLib::BuildCurves3d(edge);
+      }
       BRepAdaptor_Curve curve(edge);
       const GeomAbs_CurveType ctype = curve.GetType();
       if (ctype == GeomAbs_Line) {
@@ -147,11 +185,11 @@ void extractCompoundSegments(const TopoDS_Shape& compound,
         seg.style_flags = style_flags;
         out.push_back(seg);
       } else {
-        GCPnts_TangentialDeflection tess(curve, 0.2, 0.5, 2);
+        GCPnts_TangentialDeflection tess(curve, 0.12, 0.25, 2);
         const Standard_Integer npts = tess.NbPoints();
         if (npts < 2) continue;
 
-        constexpr int kMaxSegs = 32;
+        constexpr int kMaxSegs = 256;
         auto pushSeg = [&](const gp_Pnt& p0, const gp_Pnt& p1) {
           const double dx = p1.X() - p0.X();
           const double dy = p1.Y() - p0.Y();
@@ -190,6 +228,165 @@ void extractCompoundSegments(const TopoDS_Shape& compound,
       continue;
     }
   }
+}
+
+void projectFallbackCachedEdges(const CachedScene& scene,
+                                const ProjectionOptions& options,
+                                const std::unordered_set<size_t>& fallback_live_indices,
+                                std::vector<detail::SegmentWithZ>& out_segs_z) {
+  if (fallback_live_indices.empty() || options.live_scene == nullptr) return;
+  const auto& live = *options.live_scene;
+  std::unordered_set<uint32_t> fallback_node_ids;
+  fallback_node_ids.reserve(fallback_live_indices.size());
+  for (size_t idx : fallback_live_indices) {
+    if (idx < live.instances.size()) {
+      fallback_node_ids.insert(live.instances[idx].node_id);
+    }
+  }
+  if (fallback_node_ids.empty()) return;
+
+  const double* vm = options.view_matrix.data();
+  auto xform = [](const double m[16], double x, double y, double z) -> std::array<double, 3> {
+    return {
+        m[0] * x + m[1] * y + m[2] * z + m[3],
+        m[4] * x + m[5] * y + m[6] * z + m[7],
+        m[8] * x + m[9] * y + m[10] * z + m[11],
+    };
+  };
+
+  for (const auto& inst : scene.instances) {
+    if (fallback_node_ids.count(inst.node_id) == 0) continue;
+    if (inst.proto_id >= scene.protos.size()) continue;
+    const auto& proto = scene.protos[inst.proto_id];
+    const uint32_t end_edge = proto.edge_start + proto.edge_count;
+    for (uint32_t e = proto.edge_start; e < end_edge && e < scene.edges.size(); ++e) {
+      const auto& edge = scene.edges[e];
+      if ((edge.flags & format::kEdgeFlagSeam) != 0) continue;
+      auto w0 = xform(inst.matrix, edge.p0[0], edge.p0[1], edge.p0[2]);
+      auto w1 = xform(inst.matrix, edge.p1[0], edge.p1[1], edge.p1[2]);
+      bool cut_clipped = false;
+      if (options.z_cut.enabled) {
+        const double dz = w1[2] - w0[2];
+        double t0 = 0.0, t1 = 1.0;
+        if (std::abs(dz) < 1e-12) {
+          if (w0[2] < options.z_cut.z_min_mm || w0[2] > options.z_cut.z_max_mm) continue;
+        } else {
+          auto upd = [&](double p, double q) -> bool {
+            const double r = q / p;
+            if (p < 0.0) {
+              if (r > t1) return false;
+              if (r > t0) t0 = r;
+            } else {
+              if (r < t0) return false;
+              if (r < t1) t1 = r;
+            }
+            return true;
+          };
+          if (!upd(-dz, w0[2] - options.z_cut.z_min_mm) ||
+              !upd(dz, options.z_cut.z_max_mm - w0[2])) {
+            continue;
+          }
+          if (t0 > 0.0 || t1 < 1.0) {
+            cut_clipped = true;
+            const auto oa = w0, ob = w1;
+            for (int k = 0; k < 3; ++k) {
+              w0[k] = oa[k] + t0 * (ob[k] - oa[k]);
+              w1[k] = oa[k] + t1 * (ob[k] - oa[k]);
+            }
+          }
+        }
+      }
+      const auto v0 = xform(vm, w0[0], w0[1], w0[2]);
+      const auto v1 = xform(vm, w1[0], w1[1], w1[2]);
+      const double dx = v1[0] - v0[0];
+      const double dy = v1[1] - v0[1];
+      if ((dx * dx + dy * dy) < 1e-4) continue;
+      format::Segment2DRecord seg{};
+      seg.x0 = v0[0];
+      seg.y0 = v0[1];
+      seg.x1 = v1[0];
+      seg.y1 = v1[1];
+      seg.rgba = inst.rgba;
+      seg.layer_id = inst.layer_id;
+      seg.entity_id = inst.node_id;
+      seg.style_flags = (3u << format::kStyleLineweightShift) |
+                        (cut_clipped ? format::kStyleFlagSectionCut : 0u);
+      out_segs_z.push_back({seg, v0[2], v1[2], 0.0, 0.0});
+    }
+  }
+}
+
+void supplementMissingHlrGeometry(
+    const CachedScene& scene,
+    const ProjectionOptions& options,
+    const std::unordered_set<uint32_t>& hidden_set,
+    const std::unordered_set<size_t>& missing_sil_indices,
+    const std::unordered_set<size_t>& fallback_inst_indices,
+    const std::atomic<bool>& cancel_flag,
+    std::vector<detail::RawShadeTri>& shaded_tris,
+    std::vector<format::Segment2DRecord>& out_segments) {
+  if (missing_sil_indices.empty() && fallback_inst_indices.empty()) return;
+  if (cancel_flag.load(std::memory_order_relaxed)) return;
+
+  std::unordered_set<size_t> sil_targets = missing_sil_indices;
+  sil_targets.insert(fallback_inst_indices.begin(), fallback_inst_indices.end());
+
+  std::vector<detail::SegmentWithZ> supp_z;
+  detail::extractCurvedSilhouettes(options, hidden_set, cancel_flag, supp_z, &sil_targets);
+  if (!fallback_inst_indices.empty()) {
+    projectFallbackCachedEdges(scene, options, fallback_inst_indices, supp_z);
+  }
+  if (supp_z.empty() || cancel_flag.load(std::memory_order_relaxed)) return;
+
+  std::vector<detail::RawShadeTri> zbuf_tris_storage;
+  const std::vector<detail::RawShadeTri>* zbuf_tris = &shaded_tris;
+  if (options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6) {
+    const double dcx = options.detail_clip.center_x_mm;
+    const double dcy = options.detail_clip.center_y_mm;
+    const double pad_r = options.detail_clip.radius_mm * 1.08;
+    const double pad_r2 = pad_r * pad_r;
+    std::vector<detail::SegmentWithZ> clipped_z;
+    clipped_z.reserve(supp_z.size());
+    for (const auto& swz : supp_z) {
+      const auto& s = swz.seg;
+      const double dx = s.x1 - s.x0;
+      const double dy = s.y1 - s.y0;
+      const double fx = s.x0 - dcx;
+      const double fy = s.y0 - dcy;
+      const double a = dx * dx + dy * dy;
+      if (a < 1e-12) continue;
+      const double b = 2.0 * (fx * dx + fy * dy);
+      const double c = fx * fx + fy * fy - pad_r2;
+      const double disc = b * b - 4.0 * a * c;
+      if (disc < 0.0) continue;
+      const double sq = std::sqrt(std::max(0.0, disc));
+      const double t0 = std::max(0.0, (-b - sq) / (2.0 * a));
+      const double t1 = std::min(1.0, (-b + sq) / (2.0 * a));
+      if (t1 <= t0 + 1e-9) continue;
+      detail::SegmentWithZ ns = swz;
+      ns.seg.x0 = s.x0 + t0 * dx;
+      ns.seg.y0 = s.y0 + t0 * dy;
+      ns.seg.x1 = s.x0 + t1 * dx;
+      ns.seg.y1 = s.y0 + t1 * dy;
+      ns.z0 = swz.z0 + t0 * (swz.z1 - swz.z0);
+      ns.z1 = swz.z0 + t1 * (swz.z1 - swz.z0);
+      clipped_z.push_back(ns);
+    }
+    supp_z.swap(clipped_z);
+    zbuf_tris_storage = shaded_tris;
+    detail::clipTrianglesDetailCircle(zbuf_tris_storage, {true, dcx, dcy, pad_r});
+    zbuf_tris = &zbuf_tris_storage;
+  }
+
+  if (supp_z.empty()) return;
+  std::vector<format::Segment2DRecord> supp_segs;
+  if (!zbuf_tris->empty()) {
+    detail::classifyHiddenSegmentsWithZBuffer(supp_z, *zbuf_tris, supp_segs);
+  } else {
+    supp_segs.reserve(supp_z.size());
+    for (const auto& s : supp_z) supp_segs.push_back(s.seg);
+  }
+  out_segments.insert(out_segments.end(), supp_segs.begin(), supp_segs.end());
 }
 
 ProjectionResult dispatchSectionOrFallbackFast(
@@ -232,46 +429,75 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
 
   const auto hidden_set =
       detail::buildHiddenNodeSet(*options.live_scene, options.hidden_node_ids);
+  const bool large_assembly = options.live_scene->instances.size() > 300;
+  const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                          !options.break_view.intervals.empty());
+  const bool cull_detail =
+      !has_break && options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6;
 
   std::vector<HlrInstanceRec> visible_instances;
   visible_instances.reserve(options.live_scene->instances.size());
   std::unordered_set<uint32_t> unique_protos;
+  std::unordered_set<size_t> fallback_inst_indices;
+  std::unordered_set<size_t> missing_sil_indices;
 
-  for (const auto& inst : options.live_scene->instances) {
+  for (size_t idx = 0; idx < options.live_scene->instances.size(); ++idx) {
     if (cancel_flag.load(std::memory_order_relaxed)) {
       result.ok = true;
       result.cancelled = true;
       return result;
     }
+    const auto& inst = options.live_scene->instances[idx];
     if (hidden_set.count(inst.node_id) > 0) continue;
     if (inst.proto_id >= options.live_scene->protos.size()) continue;
     const auto& proto = options.live_scene->protos[inst.proto_id];
     if (proto.shape.IsNull()) continue;
     if (!instanceIntersectsZCut(proto, inst.matrix, options.z_cut)) continue;
 
-    gp_Trsf trsf;
-    if (!detail::makeInstanceTrsf(inst.matrix, trsf)) continue;
+    double inst_bbox2d[4]{0.0, 0.0, 0.0, 0.0};
+    bool inst_bbox_valid = false;
+    if (cull_detail) {
+      computeProjectedBBox2D(proto, inst.matrix, options.view_matrix, inst_bbox2d,
+                             inst_bbox_valid);
+      if (inst_bbox_valid && !detailClipOverlapsBBox2D(options.detail_clip, inst_bbox2d)) {
+        continue;
+      }
+    }
+
+    TopoDS_Shape placed;
+    if (!detail::makeLocatedOrTransformedShape(proto.shape, inst.matrix, placed)) {
+      fallback_inst_indices.insert(idx);
+      continue;
+    }
 
     HlrInstanceRec rec;
-    rec.shape = proto.shape.Located(TopLoc_Location(trsf));
+    rec.shape = std::move(placed);
+    rec.scene_inst_idx = idx;
+    rec.has_curved = detail::shapeHasCurvedFaces(proto.shape);
     rec.node_id = inst.node_id;
     rec.rgba = inst.rgba;
     rec.layer_id = inst.layer_id;
+    if (inst_bbox_valid) {
+      for (int k = 0; k < 4; ++k) rec.bbox2d[k] = inst_bbox2d[k];
+      rec.bbox_valid = true;
+    }
     visible_instances.push_back(std::move(rec));
     unique_protos.insert(inst.proto_id);
   }
 
-  if (visible_instances.empty()) {
+  if (visible_instances.empty() && fallback_inst_indices.empty()) {
     std::vector<format::Segment2DRecord> empty;
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t_start)
                                   .count();
     detail::dedupAndWriteEd2d(options.view_id, empty, output_ed2d_path, result,
                               elapsed_ms);
+    std::error_code rm_ec;
+    std::filesystem::remove(output_ed2d_path.string() + ".shade", rm_ec);
     return result;
   }
 
-  // Lazy prototype triangulation ONLY when Tier 2 HLR Poly runs
+  // Lazy curvature-aware prototype triangulation before HLRBRep_PolyAlgo
   if (options.on_progress) {
     options.on_progress(10.0f, "Triangulating visible prototypes for HLR Poly...");
   }
@@ -282,88 +508,129 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
       result.cancelled = true;
       return result;
     }
-    detail::ensurePrototypeMeshed(options.live_scene->protos[pid].shape);
+    detail::ensurePrototypeMeshed(options.live_scene->protos[pid].shape, 0.0, 0.0, large_assembly);
     ++meshed_count;
     if (options.on_progress && (meshed_count % 8 == 0 || meshed_count == unique_protos.size())) {
       const float pct = 10.0f + 25.0f * static_cast<float>(meshed_count) /
-                                    static_cast<float>(unique_protos.size());
+                                    static_cast<float>(std::max<size_t>(1, unique_protos.size()));
       options.on_progress(pct, "Triangulating visible prototypes...");
     }
   }
 
   std::vector<format::Segment2DRecord> segments;
-  try {
-    Handle(HLRBRep_PolyAlgo) poly_algo = new HLRBRep_PolyAlgo();
-    for (const auto& rec : visible_instances) {
-      poly_algo->Load(rec.shape);
-    }
-    poly_algo->Projector(buildHlrProjector(options.view_matrix));
-
-    if (options.on_progress) {
-      options.on_progress(45.0f, "Running HLRBRep_PolyAlgo hidden-line pass...");
-    }
-    poly_algo->Update();
-
-    if (cancel_flag.load(std::memory_order_relaxed)) {
-      result.ok = true;
-      result.cancelled = true;
-      return result;
-    }
-
-    HLRBRep_PolyHLRToShape hlr_to_shape;
-    hlr_to_shape.Update(poly_algo);
-    hlr_to_shape.Hide();
-
-    const size_t total = visible_instances.size();
-    for (size_t i = 0; i < total; ++i) {
-      if (cancel_flag.load(std::memory_order_relaxed)) {
-        result.ok = true;
-        result.cancelled = true;
-        return result;
+  if (!visible_instances.empty()) {
+    try {
+      Handle(HLRBRep_PolyAlgo) poly_algo = new HLRBRep_PolyAlgo();
+      std::vector<HlrInstanceRec> loaded_instances;
+      loaded_instances.reserve(visible_instances.size());
+      for (auto& rec : visible_instances) {
+        try {
+          poly_algo->Load(rec.shape);
+          loaded_instances.push_back(std::move(rec));
+        } catch (const Standard_Failure&) {
+          fallback_inst_indices.insert(rec.scene_inst_idx);
+        }
       }
-      const auto& rec = visible_instances[i];
-      extractCompoundSegments(
-          hlr_to_shape.VCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
-          3u << format::kStyleLineweightShift, segments);
-      extractCompoundSegments(
-          hlr_to_shape.Rg1LineVCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
-          2u << format::kStyleLineweightShift, segments);
-      extractCompoundSegments(
-          hlr_to_shape.OutLineVCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
-          format::kStyleFlagSilhouette | (4u << format::kStyleLineweightShift), segments);
-      extractCompoundSegments(
-          hlr_to_shape.HCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
-          format::kStyleFlagHidden | (2u << format::kStyleLineweightShift), segments);
-      extractCompoundSegments(
-          hlr_to_shape.OutLineHCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
-          format::kStyleFlagHidden | format::kStyleFlagSilhouette |
-              (2u << format::kStyleLineweightShift),
-          segments);
+      if (!loaded_instances.empty()) {
+        poly_algo->Projector(buildHlrProjector(options.view_matrix));
 
-      if (options.on_progress && (i % 16 == 0 || i + 1 == total)) {
-        const float pct = 60.0f + 35.0f * static_cast<float>(i + 1) /
-                                      static_cast<float>(total);
-        options.on_progress(pct, "Extracting HLR Poly contours...");
+        if (options.on_progress) {
+          options.on_progress(45.0f, "Running HLRBRep_PolyAlgo hidden-line pass...");
+        }
+        poly_algo->Update();
+
+        if (cancel_flag.load(std::memory_order_relaxed)) {
+          result.ok = true;
+          result.cancelled = true;
+          return result;
+        }
+
+        HLRBRep_PolyHLRToShape hlr_to_shape;
+        hlr_to_shape.Update(poly_algo);
+        hlr_to_shape.Hide();
+
+        const size_t total = loaded_instances.size();
+        for (size_t i = 0; i < total; ++i) {
+          if (cancel_flag.load(std::memory_order_relaxed)) {
+            result.ok = true;
+            result.cancelled = true;
+            return result;
+          }
+          const auto& rec = loaded_instances[i];
+          extractCompoundSegments(
+              hlr_to_shape.VCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
+              3u << format::kStyleLineweightShift, segments);
+          extractCompoundSegments(
+              hlr_to_shape.Rg1LineVCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
+              2u << format::kStyleLineweightShift, segments);
+          extractCompoundSegments(
+              hlr_to_shape.RgNLineVCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
+              2u << format::kStyleLineweightShift, segments);
+          const size_t before_out = segments.size();
+          extractCompoundSegments(
+              hlr_to_shape.OutLineVCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
+              format::kStyleFlagSilhouette | (4u << format::kStyleLineweightShift), segments);
+          extractCompoundSegments(
+              hlr_to_shape.HCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
+              format::kStyleFlagHidden | (2u << format::kStyleLineweightShift), segments);
+          extractCompoundSegments(
+              hlr_to_shape.RgNLineHCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
+              format::kStyleFlagHidden | (2u << format::kStyleLineweightShift), segments);
+          extractCompoundSegments(
+              hlr_to_shape.OutLineHCompound(rec.shape), rec.rgba, rec.layer_id, rec.node_id,
+              format::kStyleFlagHidden | format::kStyleFlagSilhouette |
+                  (2u << format::kStyleLineweightShift),
+              segments);
+          if (rec.has_curved) {
+            bool got_outline = false;
+            for (size_t k = before_out; k < segments.size(); ++k) {
+              if ((segments[k].style_flags & format::kStyleFlagSilhouette) != 0) {
+                got_outline = true;
+                break;
+              }
+            }
+            if (!got_outline) {
+              missing_sil_indices.insert(rec.scene_inst_idx);
+            }
+          }
+
+          if (options.on_progress && (i % 16 == 0 || i + 1 == total)) {
+            const float pct = 60.0f + 35.0f * static_cast<float>(i + 1) /
+                                          static_cast<float>(total);
+            options.on_progress(pct, "Extracting HLR Poly contours...");
+          }
+        }
+        if (cull_detail && !segmentsOverlapDetailBBox(segments, options.detail_clip)) {
+          for (const auto& rec : loaded_instances) {
+            fallback_inst_indices.insert(rec.scene_inst_idx);
+          }
+        }
       }
+    } catch (const Standard_Failure&) {
+      return dispatchSectionOrFallbackFast(scene, options, output_ed2d_path, cancel_flag);
     }
-  } catch (const Standard_Failure& ex) {
-    result.ok = false;
-    result.error_message = std::string("HLRBRep_PolyAlgo failed: ") +
-                           (ex.GetMessageString() ? ex.GetMessageString() : "OCCT exception");
-    return result;
   }
 
-  detail::clipSegmentsDetailCircle(segments, options.detail_clip);
+  std::vector<detail::RawShadeTri> shaded_tris;
+  if (!cancel_flag.load(std::memory_order_relaxed)) {
+    detail::buildShadedTriangles(options, hidden_set, cancel_flag, shaded_tris,
+                                 false, /*apply_post_clips=*/false);
+    supplementMissingHlrGeometry(scene, options, hidden_set, missing_sil_indices,
+                                 fallback_inst_indices, cancel_flag, shaded_tris, segments);
+  }
+
   detail::applyBreakViewCompression(segments, options.break_view);
+  detail::clipSegmentsDetailCircle(segments, options.detail_clip);
+  detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
+  detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
 
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_start)
                                 .count();
   detail::dedupAndWriteEd2d(options.view_id, segments, output_ed2d_path, result,
                             elapsed_ms);
-  if (result.ok && !result.cancelled && options.live_scene != nullptr) {
-    detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
-                                     cancel_flag);
+  if (result.ok && !result.cancelled) {
+    detail::writeShadedMeshFromTriangles(options.view_id, shaded_tris, output_ed2d_path);
   }
   return result;
 }
@@ -393,136 +660,203 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
 
   const auto hidden_set =
       detail::buildHiddenNodeSet(*options.live_scene, options.hidden_node_ids);
+  const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                          !options.break_view.intervals.empty());
+  const bool cull_detail =
+      !has_break && options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6;
 
   std::vector<HlrInstanceRec> visible_instances;
   visible_instances.reserve(options.live_scene->instances.size());
+  std::unordered_set<size_t> fallback_inst_indices;
+  std::unordered_set<size_t> missing_sil_indices;
 
-  for (const auto& inst : options.live_scene->instances) {
+  for (size_t idx = 0; idx < options.live_scene->instances.size(); ++idx) {
     if (cancel_flag.load(std::memory_order_relaxed)) {
       result.ok = true;
       result.cancelled = true;
       return result;
     }
+    const auto& inst = options.live_scene->instances[idx];
     if (hidden_set.count(inst.node_id) > 0) continue;
     if (inst.proto_id >= options.live_scene->protos.size()) continue;
     const auto& proto = options.live_scene->protos[inst.proto_id];
     if (proto.shape.IsNull()) continue;
     if (!instanceIntersectsZCut(proto, inst.matrix, options.z_cut)) continue;
 
-    gp_Trsf trsf;
-    if (!detail::makeInstanceTrsf(inst.matrix, trsf)) continue;
+    double inst_bbox2d[4]{0.0, 0.0, 0.0, 0.0};
+    bool inst_bbox_valid = false;
+    computeProjectedBBox2D(proto, inst.matrix, options.view_matrix, inst_bbox2d,
+                           inst_bbox_valid);
+    if (cull_detail && inst_bbox_valid &&
+        !detailClipOverlapsBBox2D(options.detail_clip, inst_bbox2d)) {
+      continue;
+    }
+
+    TopoDS_Shape placed;
+    if (!detail::makeLocatedOrTransformedShape(proto.shape, inst.matrix, placed)) {
+      fallback_inst_indices.insert(idx);
+      continue;
+    }
 
     HlrInstanceRec rec;
-    rec.shape = proto.shape.Located(TopLoc_Location(trsf));
+    rec.shape = std::move(placed);
+    rec.scene_inst_idx = idx;
+    rec.has_curved = detail::shapeHasCurvedFaces(proto.shape);
     rec.node_id = inst.node_id;
     rec.rgba = inst.rgba;
     rec.layer_id = inst.layer_id;
-    computeProjectedBBox2D(proto, inst.matrix, options.view_matrix, rec.bbox2d,
-                           rec.bbox_valid);
+    if (inst_bbox_valid) {
+      for (int k = 0; k < 4; ++k) rec.bbox2d[k] = inst_bbox2d[k];
+      rec.bbox_valid = true;
+    }
     visible_instances.push_back(std::move(rec));
   }
 
-  if (visible_instances.empty()) {
+  if (visible_instances.empty() && fallback_inst_indices.empty()) {
     std::vector<format::Segment2DRecord> empty;
     const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                   std::chrono::steady_clock::now() - t_start)
                                   .count();
     detail::dedupAndWriteEd2d(options.view_id, empty, output_ed2d_path, result,
                               elapsed_ms);
+    std::error_code rm_ec;
+    std::filesystem::remove(output_ed2d_path.string() + ".shade", rm_ec);
     return result;
   }
 
   std::vector<format::Segment2DRecord> segments;
-  try {
-    Handle(HLRBRep_Algo) hlr = new HLRBRep_Algo();
-    for (const auto& rec : visible_instances) {
-      hlr->Add(rec.shape);
-    }
-    hlr->Projector(buildHlrProjector(options.view_matrix));
-
-    if (options.on_progress) {
-      options.on_progress(10.0f, "Building exact analytic HLR structures...");
-    }
-    hlr->Update();
-
-    HLRBRep_HLRToShape hlr_to_shape(hlr);
-    const Standard_Integer nb = hlr->NbShapes();
-    for (Standard_Integer i = 1; i <= nb; ++i) {
-      if (cancel_flag.load(std::memory_order_relaxed)) {
-        result.ok = true;
-        result.cancelled = true;
-        return result;
-      }
-      if (options.on_progress) {
-        const float pct = 15.0f + 80.0f * static_cast<float>(i) /
-                                      static_cast<float>(std::max(nb, 1));
-        options.on_progress(pct, "Exact HLR hiding and extracting...");
-      }
-
-      try {
-        hlr->Hide(i);
-      } catch (const Standard_Failure&) {
-        continue;
-      }
-
-      const auto& rec_i = visible_instances[static_cast<size_t>(i - 1)];
-      for (Standard_Integer j = 1; j <= nb; ++j) {
-        if (i == j) continue;
-        if (cancel_flag.load(std::memory_order_relaxed)) {
-          result.ok = true;
-          result.cancelled = true;
-          return result;
-        }
-        const auto& rec_j = visible_instances[static_cast<size_t>(j - 1)];
-        if (rec_i.bbox_valid && rec_j.bbox_valid &&
-            !bboxesOverlap2D(rec_i.bbox2d, rec_j.bbox2d)) {
-          continue;
-        }
+  if (!visible_instances.empty()) {
+    try {
+      Handle(HLRBRep_Algo) hlr = new HLRBRep_Algo();
+      std::vector<HlrInstanceRec> loaded_instances;
+      loaded_instances.reserve(visible_instances.size());
+      for (auto& rec : visible_instances) {
         try {
-          hlr->Hide(i, j);
+          hlr->Add(rec.shape);
+          loaded_instances.push_back(std::move(rec));
         } catch (const Standard_Failure&) {
-          continue;
+          fallback_inst_indices.insert(rec.scene_inst_idx);
         }
       }
+      if (!loaded_instances.empty()) {
+        hlr->Projector(buildHlrProjector(options.view_matrix));
 
-      // OCCT's Hide(i)/Hide(i,j) leaves only shape i's edge visibility selection
-      // active in the internal HLR data structure, so extract compounds immediately.
-      extractCompoundSegments(
-          hlr_to_shape.VCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
-          3u << format::kStyleLineweightShift, segments);
-      extractCompoundSegments(
-          hlr_to_shape.Rg1LineVCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
-          2u << format::kStyleLineweightShift, segments);
-      extractCompoundSegments(
-          hlr_to_shape.OutLineVCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
-          format::kStyleFlagSilhouette | (4u << format::kStyleLineweightShift), segments);
-      extractCompoundSegments(
-          hlr_to_shape.HCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
-          format::kStyleFlagHidden | (2u << format::kStyleLineweightShift), segments);
-      extractCompoundSegments(
-          hlr_to_shape.OutLineHCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
-          format::kStyleFlagHidden | format::kStyleFlagSilhouette |
-              (2u << format::kStyleLineweightShift),
-          segments);
+        if (options.on_progress) {
+          options.on_progress(10.0f, "Building exact analytic HLR structures...");
+        }
+        hlr->Update();
+
+        HLRBRep_HLRToShape hlr_to_shape(hlr);
+        const Standard_Integer nb = hlr->NbShapes();
+        for (Standard_Integer i = 1; i <= nb; ++i) {
+          if (cancel_flag.load(std::memory_order_relaxed)) {
+            result.ok = true;
+            result.cancelled = true;
+            return result;
+          }
+          if (options.on_progress) {
+            const float pct = 15.0f + 80.0f * static_cast<float>(i) /
+                                          static_cast<float>(std::max(nb, 1));
+            options.on_progress(pct, "Exact HLR hiding and extracting...");
+          }
+
+          const auto& rec_i = loaded_instances[static_cast<size_t>(i - 1)];
+          try {
+            hlr->Hide(i);
+          } catch (const Standard_Failure&) {
+            fallback_inst_indices.insert(rec_i.scene_inst_idx);
+            continue;
+          }
+
+          for (Standard_Integer j = 1; j <= nb; ++j) {
+            if (i == j) continue;
+            if (cancel_flag.load(std::memory_order_relaxed)) {
+              result.ok = true;
+              result.cancelled = true;
+              return result;
+            }
+            const auto& rec_j = loaded_instances[static_cast<size_t>(j - 1)];
+            if (rec_i.bbox_valid && rec_j.bbox_valid &&
+                !bboxesOverlap2D(rec_i.bbox2d, rec_j.bbox2d)) {
+              continue;
+            }
+            try {
+              hlr->Hide(i, j);
+            } catch (const Standard_Failure&) {
+              continue;
+            }
+          }
+
+          // OCCT's Hide(i)/Hide(i,j) leaves only shape i's edge visibility selection
+          // active in the internal HLR data structure, so extract compounds immediately.
+          extractCompoundSegments(
+              hlr_to_shape.VCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
+              3u << format::kStyleLineweightShift, segments);
+          extractCompoundSegments(
+              hlr_to_shape.Rg1LineVCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
+              2u << format::kStyleLineweightShift, segments);
+          extractCompoundSegments(
+              hlr_to_shape.RgNLineVCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
+              2u << format::kStyleLineweightShift, segments);
+          const size_t before_out = segments.size();
+          extractCompoundSegments(
+              hlr_to_shape.OutLineVCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
+              format::kStyleFlagSilhouette | (4u << format::kStyleLineweightShift), segments);
+          extractCompoundSegments(
+              hlr_to_shape.HCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
+              format::kStyleFlagHidden | (2u << format::kStyleLineweightShift), segments);
+          extractCompoundSegments(
+              hlr_to_shape.RgNLineHCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
+              format::kStyleFlagHidden | (2u << format::kStyleLineweightShift), segments);
+          extractCompoundSegments(
+              hlr_to_shape.OutLineHCompound(rec_i.shape), rec_i.rgba, rec_i.layer_id, rec_i.node_id,
+              format::kStyleFlagHidden | format::kStyleFlagSilhouette |
+                  (2u << format::kStyleLineweightShift),
+              segments);
+          if (rec_i.has_curved) {
+            bool got_outline = false;
+            for (size_t k = before_out; k < segments.size(); ++k) {
+              if ((segments[k].style_flags & format::kStyleFlagSilhouette) != 0) {
+                got_outline = true;
+                break;
+              }
+            }
+            if (!got_outline) {
+              missing_sil_indices.insert(rec_i.scene_inst_idx);
+            }
+          }
+        }
+        if (cull_detail && !segmentsOverlapDetailBBox(segments, options.detail_clip)) {
+          for (const auto& rec : loaded_instances) {
+            fallback_inst_indices.insert(rec.scene_inst_idx);
+          }
+        }
+      }
+    } catch (const Standard_Failure&) {
+      return PolyHlrProjector{}.projectToBuffer(scene, options, output_ed2d_path, cancel_flag);
     }
-  } catch (const Standard_Failure& ex) {
-    result.ok = false;
-    result.error_message = std::string("HLRBRep_Algo failed: ") +
-                           (ex.GetMessageString() ? ex.GetMessageString() : "OCCT exception");
-    return result;
   }
 
-  detail::clipSegmentsDetailCircle(segments, options.detail_clip);
+  std::vector<detail::RawShadeTri> shaded_tris;
+  if (!cancel_flag.load(std::memory_order_relaxed)) {
+    detail::buildShadedTriangles(options, hidden_set, cancel_flag, shaded_tris,
+                                 false, /*apply_post_clips=*/false);
+    supplementMissingHlrGeometry(scene, options, hidden_set, missing_sil_indices,
+                                 fallback_inst_indices, cancel_flag, shaded_tris, segments);
+  }
+
   detail::applyBreakViewCompression(segments, options.break_view);
+  detail::clipSegmentsDetailCircle(segments, options.detail_clip);
+  detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
+  detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
 
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_start)
                                 .count();
   detail::dedupAndWriteEd2d(options.view_id, segments, output_ed2d_path, result,
                             elapsed_ms);
-  if (result.ok && !result.cancelled && options.live_scene != nullptr) {
-    detail::writeShadedMeshCompanion(options, hidden_set, output_ed2d_path,
-                                     cancel_flag);
+  if (result.ok && !result.cancelled) {
+    detail::writeShadedMeshFromTriangles(options.view_id, shaded_tris, output_ed2d_path);
   }
   return result;
 }

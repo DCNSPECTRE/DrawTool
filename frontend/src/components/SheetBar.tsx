@@ -143,7 +143,7 @@ export function SheetBar({ onOpenTitleBlockModal }: SheetBarProps) {
             </select>
             {onOpenTitleBlockModal && (
               <button className="sheet-tab" onClick={onOpenTitleBlockModal}>
-                Title Block…
+                Title Block Studio…
               </button>
             )}
           </>

@@ -1,14 +1,18 @@
 #include "cad_engine/cache_io.hpp"
 
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepAdaptor_Surface.hxx>
 #include <BRep_Tool.hxx>
 #include <GCPnts_TangentialDeflection.hxx>
 #include <GeomAbs_CurveType.hxx>
+#include <GeomAbs_SurfaceType.hxx>
 #include <Standard_Failure.hxx>
 #include <TopExp.hxx>
+#include <TopTools_IndexedDataMapOfShapeListOfShape.hxx>
 #include <TopTools_IndexedMapOfShape.hxx>
 #include <TopoDS.hxx>
 #include <TopoDS_Edge.hxx>
+#include <TopoDS_Face.hxx>
 #include <gp_Circ.hxx>
 #include <gp_Dir.hxx>
 #include <gp_Pnt.hxx>
@@ -28,7 +32,9 @@
 namespace drawtool {
 namespace {
 
-inline format::Edge3DRecord makeEdgeRecord(const gp_Pnt& p0, const gp_Pnt& p1) {
+inline format::Edge3DRecord makeEdgeRecord(const gp_Pnt& p0,
+                                           const gp_Pnt& p1,
+                                           uint32_t flags = 0) {
   format::Edge3DRecord rec{};
   rec.p0[0] = p0.X();
   rec.p0[1] = p0.Y();
@@ -36,7 +42,7 @@ inline format::Edge3DRecord makeEdgeRecord(const gp_Pnt& p0, const gp_Pnt& p1) {
   rec.p1[0] = p1.X();
   rec.p1[1] = p1.Y();
   rec.p1[2] = p1.Z();
-  rec.flags = 0;
+  rec.flags = flags;
   rec.reserved = 0;
   return rec;
 }
@@ -56,12 +62,19 @@ void extractPrototypeGeometry(ShapeProtoData& proto,
   }
 
   const double lin_def = std::clamp(
-      std::max(options.linear_deflection, proto_diag * 0.002), 0.5, 5.0);
-  const double ang_def = std::max(options.angular_deflection, 0.35);
+      std::max(options.linear_deflection, proto_diag * 0.001), 0.25, 2.5);
+  const double ang_def = std::clamp(options.angular_deflection, 0.20, 0.35);
 
-  // Deduplicate shared edges per B-Rep solid prototype
+  // Deduplicate shared edges per B-Rep solid prototype and tag UV seams on curved faces
   TopTools_IndexedMapOfShape unique_edges;
   TopExp::MapShapes(proto.shape, TopAbs_EDGE, unique_edges);
+
+  TopTools_IndexedDataMapOfShapeListOfShape edge_faces;
+  try {
+    TopExp::MapShapesAndAncestors(proto.shape, TopAbs_EDGE, TopAbs_FACE, edge_faces);
+  } catch (const Standard_Failure&) {
+    // Proceed without seam tagging if topology map fails
+  }
 
   proto.edges.clear();
   proto.edges.reserve(static_cast<size_t>(unique_edges.Extent()) * 2);
@@ -69,6 +82,32 @@ void extractPrototypeGeometry(ShapeProtoData& proto,
   for (Standard_Integer idx = 1; idx <= unique_edges.Extent(); ++idx) {
     const TopoDS_Edge& edge = TopoDS::Edge(unique_edges(idx));
     if (BRep_Tool::Degenerated(edge)) continue;
+
+    bool is_seam = false;
+    try {
+      if (edge_faces.Contains(edge)) {
+        const auto& faces = edge_faces.FindFromKey(edge);
+        if (!faces.IsEmpty()) {
+          const TopoDS_Face first_face = TopoDS::Face(faces.First());
+          bool single_face = true;
+          for (auto it = faces.cbegin(); it != faces.cend(); ++it) {
+            if (!it->IsSame(first_face)) {
+              single_face = false;
+              break;
+            }
+          }
+          if (single_face && BRep_Tool::IsClosed(edge, first_face)) {
+            BRepAdaptor_Surface surf(first_face, Standard_False);
+            if (surf.GetType() != GeomAbs_Plane) {
+              is_seam = true;
+            }
+          }
+        }
+      }
+    } catch (const Standard_Failure&) {
+      is_seam = false;
+    }
+    const uint32_t eflags = is_seam ? format::kEdgeFlagSeam : 0u;
 
     try {
       BRepAdaptor_Curve curve(edge);
@@ -81,7 +120,7 @@ void extractPrototypeGeometry(ShapeProtoData& proto,
         const double dy = p1.Y() - p0.Y();
         const double dz = p1.Z() - p0.Z();
         if ((dx * dx + dy * dy + dz * dz) < 1e-4) continue;
-        proto.edges.push_back(makeEdgeRecord(p0, p1));
+        proto.edges.push_back(makeEdgeRecord(p0, p1, eflags));
       } else if (curve_type == GeomAbs_Circle) {
         const gp_Circ circ = curve.Circle();
         const double radius = circ.Radius();
@@ -90,7 +129,7 @@ void extractPrototypeGeometry(ShapeProtoData& proto,
         const double span = std::abs(last - first);
         if (span < 1e-6 || radius < 1e-3) continue;
 
-        const int max_segs = radius < 2.0 ? 8 : 24;
+        const int max_segs = radius < 2.0 ? 8 : (radius < 20.0 ? 24 : 48);
         const int segs = std::clamp(static_cast<int>(std::ceil(span / ang_def)), 2, max_segs);
         const gp_Pnt center = circ.Location();
         const gp_Dir xdir = circ.XAxis().Direction();
@@ -111,7 +150,7 @@ void extractPrototypeGeometry(ShapeProtoData& proto,
               center.X() + radius * (ct * xdir.X() + st * ydir.X()),
               center.Y() + radius * (ct * xdir.Y() + st * ydir.Y()),
               center.Z() + radius * (ct * xdir.Z() + st * ydir.Z()));
-          proto.edges.push_back(makeEdgeRecord(prev, curr));
+          proto.edges.push_back(makeEdgeRecord(prev, curr, eflags));
           prev = curr;
         }
       } else {
@@ -119,10 +158,10 @@ void extractPrototypeGeometry(ShapeProtoData& proto,
         const Standard_Integer npts = tess.NbPoints();
         if (npts < 2) continue;
 
-        constexpr int kMaxSegs = 32;
+        constexpr int kMaxSegs = 256;
         if (npts <= kMaxSegs + 1) {
           for (Standard_Integer j = 1; j < npts; ++j) {
-            proto.edges.push_back(makeEdgeRecord(tess.Value(j), tess.Value(j + 1)));
+            proto.edges.push_back(makeEdgeRecord(tess.Value(j), tess.Value(j + 1), eflags));
           }
         } else {
           gp_Pnt prev = tess.Value(1);
@@ -133,7 +172,7 @@ void extractPrototypeGeometry(ShapeProtoData& proto,
                     : (1 + static_cast<Standard_Integer>(
                                (static_cast<int64_t>(s) * (npts - 1)) / kMaxSegs));
             const gp_Pnt curr = tess.Value(pt_idx);
-            proto.edges.push_back(makeEdgeRecord(prev, curr));
+            proto.edges.push_back(makeEdgeRecord(prev, curr, eflags));
             prev = curr;
           }
         }

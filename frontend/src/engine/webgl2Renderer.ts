@@ -517,6 +517,7 @@ export interface SheetViewportTransform {
   originMm: Point2DMm;
   scale: number;
   rotationDeg?: number;
+  rotCenterMm?: Point2DMm;
   displayStyle?: ViewDisplayStyle;
   clipRectMm?: [number, number, number, number];
   clipCircleMm?: [number, number, number];
@@ -1230,11 +1231,15 @@ export class WebGL2CadRenderer {
       const sx1 = Math.ceil((Math.max(x0, x1) - cameraCenterXMm) * pxPerMm + viewportWidthPx * 0.5);
       const sy0 = Math.floor((Math.min(y0, y1) - cameraCenterYMm) * pxPerMm + viewportHeightPx * 0.5);
       const sy1 = Math.ceil((Math.max(y0, y1) - cameraCenterYMm) * pxPerMm + viewportHeightPx * 0.5);
-      const cw = Math.max(0, sx1 - sx0);
-      const ch = Math.max(0, sy1 - sy0);
+      const cx0 = Math.max(0, sx0);
+      const cy0 = Math.max(0, sy0);
+      const cx1 = Math.min(viewportWidthPx, sx1);
+      const cy1 = Math.min(viewportHeightPx, sy1);
+      const cw = cx1 - cx0;
+      const ch = cy1 - cy0;
       if (cw <= 0 || ch <= 0) return;
       gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(Math.max(0, sx0), Math.max(0, sy0), cw, ch);
+      gl.scissor(cx0, cy0, cw, ch);
       scissored = true;
     }
 
@@ -1245,8 +1250,12 @@ export class WebGL2CadRenderer {
     const clipR = clipCircle ? clipCircle[2] : 0;
 
     // Shared 2D rotation pivot for BOTH shaded faces and wireframe edges
-    const cx = 0.5 * (snapshot.bbox2d[0] + snapshot.bbox2d[2]);
-    const cy = 0.5 * (snapshot.bbox2d[1] + snapshot.bbox2d[3]);
+    const cx = vt?.rotCenterMm
+      ? vt.rotCenterMm.x
+      : 0.5 * (snapshot.bbox2d[0] + snapshot.bbox2d[2]);
+    const cy = vt?.rotCenterMm
+      ? vt.rotCenterMm.y
+      : 0.5 * (snapshot.bbox2d[1] + snapshot.bbox2d[3]);
 
     // Clear depth per view pass so overlapping views never fight each other in Z
     gl.depthMask(true);

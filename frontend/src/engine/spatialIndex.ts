@@ -476,3 +476,46 @@ export class SpatialIndex {
 }
 
 export const spatialIndex = new SpatialIndex();
+const emptySpatialIndex = new SpatialIndex();
+
+interface CachedViewSpatialIndex {
+  revision: number;
+  segmentCount: number;
+  index: SpatialIndex;
+}
+
+const viewSpatialIndexes = new Map<number, CachedViewSpatialIndex>();
+
+export function getSpatialIndexForView(
+  viewId: number,
+  snapshot: GeometryStoreSnapshot | undefined
+): SpatialIndex {
+  if (!snapshot || snapshot.segmentCount === 0) {
+    viewSpatialIndexes.delete(viewId);
+    return emptySpatialIndex;
+  }
+  const existing = viewSpatialIndexes.get(viewId);
+  if (
+    existing &&
+    existing.revision === snapshot.revision &&
+    existing.segmentCount === snapshot.segmentCount
+  ) {
+    return existing.index;
+  }
+  const index = new SpatialIndex();
+  index.rebuild(snapshot);
+  viewSpatialIndexes.set(viewId, {
+    revision: snapshot.revision,
+    segmentCount: snapshot.segmentCount,
+    index,
+  });
+  return index;
+}
+
+export function deleteSpatialIndexForView(viewId: number): void {
+  viewSpatialIndexes.delete(viewId);
+}
+
+export function clearSpatialIndexCache(): void {
+  viewSpatialIndexes.clear();
+}

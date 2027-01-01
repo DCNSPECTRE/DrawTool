@@ -202,6 +202,10 @@ export interface DrawingView {
   rotationDeg?: number;
   showLabel?: boolean;
   showBorder?: boolean;
+  /** Optional sheet-space offset (mm) for the view's 2-line caption relative to its default anchor */
+  labelOffsetMm?: Point2DMm;
+  /** Optional sheet-space offset (mm) for the derived view's callout label on its parent view */
+  calloutLabelOffsetMm?: Point2DMm;
   cropRectMm?: { x: number; y: number; width: number; height: number };
   suppressed?: boolean;
   detailRadiusMm?: number;
@@ -263,6 +267,9 @@ export interface DimensionEntity {
   italic?: boolean;
   textColorRgba?: number;
   textStylePresetId?: string;
+  textOrientation?: "aligned" | "horizontal" | "vertical";
+  textFlipped?: boolean;
+  textRotationOffsetDeg?: number;
 }
 
 export type GdtCharacteristic =
@@ -524,6 +531,7 @@ export interface BomTable {
   title?: string;
   columnWidthsMm?: number[];
   columns?: BomTableColumn[];
+  rowHeightMm?: number;
   isCustom?: boolean;
   originMm: Point2DMm;
   rows: BomRow[];
@@ -572,6 +580,8 @@ export interface RevisionTable {
   sheetId: string;
   originMm: Point2DMm;
   rows: RevisionRow[];
+  colWidthsMm?: number[];
+  rowHeightMm?: number;
   fontFamily?: string;
   fontSizeMm?: number;
   bold?: boolean;
@@ -594,6 +604,8 @@ export interface HoleTable {
   viewId: number;
   originMm: Point2DMm;
   rows: HoleTableRow[];
+  colWidthsMm?: number[];
+  rowHeightMm?: number;
   fontFamily?: string;
   fontSizeMm?: number;
   bold?: boolean;
@@ -786,6 +798,23 @@ export interface TitleBlockImageLogo {
   preserveAspect?: boolean;
 }
 
+export interface TitleBlockColumnSection {
+  id: string;
+  title: string;
+  bodyText?: string;
+  heightWeight: number;
+  showHeader?: boolean;
+  headerHeightMm?: number;
+  visible?: boolean;
+}
+
+export interface TitleBlockRightColumnConfig {
+  enabled: boolean;
+  widthMm: number;
+  bottomOffsetMm: number;
+  sections: TitleBlockColumnSection[];
+}
+
 export interface TitleBlockTemplate {
   id: string;
   name: string;
@@ -794,11 +823,17 @@ export interface TitleBlockTemplate {
   zoneRows: number;
   reverseZoneColumns?: boolean;
   bottomToTopZoneRows?: boolean;
+  zoneGridOuterFrame?: boolean;
+  anchorMode?: "bottom_right" | "full_width";
+  omitOuterRect?: boolean;
+  viewportBottomReserveMm?: number;
   vectorLogoPaths: string[];
   fields: TitleBlockField[];
   defaultFontFamily?: string;
   widthMm?: number;
   heightMm?: number;
+  offsetXMm?: number;
+  offsetYMm?: number;
   marginLeftMm?: number;
   marginRightMm?: number;
   marginTopMm?: number;
@@ -811,7 +846,12 @@ export interface TitleBlockTemplate {
   logoBox?: { xMm: number; yMm: number; widthMm: number; heightMm: number };
   logoViewBox?: [number, number, number, number];
   logoImage?: TitleBlockImageLogo;
+  secondaryLogoBox?: { xMm: number; yMm: number; widthMm: number; heightMm: number };
+  secondaryLogoImage?: TitleBlockImageLogo;
+  rightColumn?: TitleBlockRightColumnConfig;
   paperStandard?: PaperStandard;
+  sheetWidthMm?: number;
+  sheetHeightMm?: number;
   projectionStandard?: ProjectionAngleStandard;
   displayUnits?: DisplayUnits;
   sourceFormat?: "builtin" | "custom" | "dxf" | "svg" | "edtb";
@@ -829,6 +869,7 @@ export interface DrawingSheet {
 
 export interface TitleBlockTokenContext {
   projectName: string;
+  projectNumber?: string;
   sheetNumber: string;
   sheetName: string;
   scaleLabel: string;
@@ -843,17 +884,26 @@ export interface TitleBlockTokenContext {
   approvedBy?: string;
 }
 
+function formatShortPaperSize(raw: string | undefined): string {
+  const s = (raw ?? "ISO_A1").trim();
+  const stripped = s.replace(/^(ISO_|ANSI_|ARCH_)/i, "");
+  return stripped || s;
+}
+
 export function resolveTitleBlockTokens(
   template: string,
   ctx: TitleBlockTokenContext
 ): string {
+  const paperSize = ctx.paperSize ?? "ISO_A1";
   const map: Record<string, string> = {
     "{{sheet.number}}": ctx.sheetNumber,
     "{{sheet.name}}": ctx.sheetName,
     "{{sheet.total}}": String(ctx.sheetTotal ?? 1),
-    "{{paper.size}}": ctx.paperSize ?? "ISO_A1",
+    "{{paper.size}}": paperSize,
+    "{{paper.short}}": formatShortPaperSize(paperSize),
     "{{drawing.number}}": ctx.drawingNumber ?? ctx.sheetNumber,
     "{{project.name}}": ctx.projectName,
+    "{{project.number}}": ctx.projectNumber ?? "PRJ-0001",
     "{{scale}}": ctx.scaleLabel,
     "{{date}}": ctx.dateIso,
     "{{author}}": ctx.author ?? "DrawTool",
@@ -882,6 +932,7 @@ export interface VectorExportViewTransform {
   originMm: [number, number];
   scale: number;
   rotationDeg?: number;
+  rotCenterMm?: [number, number];
   displayStyle?: ViewDisplayStyle;
   clipRectMm?: [number, number, number, number];
   clipCircleMm?: [number, number, number];
@@ -977,12 +1028,34 @@ export interface VectorExportText {
   italic?: boolean;
 }
 
+export type PdfExportQuality = "draft" | "standard" | "high" | "maximum";
+
+export interface VectorExportPdfOptions {
+  quality: PdfExportQuality;
+  compress?: boolean;
+  includeShading?: boolean;
+  coordDecimals?: number;
+  minSegmentLengthMm?: number;
+  maxShadedTriangles?: number;
+  minShadedTriAreaMm2?: number;
+}
+
+export type DxfExportVersion = "R2010" | "R12";
+export type DxfExportProfile = "autocad" | "microstation";
+
+export interface VectorExportDxfOptions {
+  version?: DxfExportVersion;
+  profile?: DxfExportProfile;
+}
+
 export interface VectorExportOverlayPayload {
   schemaVersion: 1;
   mode: "sheet" | "model";
   sheet?: VectorExportSheetConfig;
   viewTransform?: VectorExportViewTransform;
   extraViews?: VectorExportExtraView[];
+  pdfOptions?: VectorExportPdfOptions;
+  dxfOptions?: VectorExportDxfOptions;
   layers: VectorExportLayerConfig[];
   hiddenNodeIds: number[];
   nodeLayerOverrides?: Record<string, number>;
