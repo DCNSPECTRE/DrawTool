@@ -210,6 +210,7 @@ export function buildExportOverlayPayload(
     }));
 
   const hiddenNodeIds = expandHiddenNodesTransitively(doc.xcafNodes, doc.hiddenNodeIds);
+  const generalFont = resolveEntityTextStyle(doc.textSettings, "general").fontFamily;
 
   const lines: VectorExportLine[] = [];
   const polylines: VectorExportPolyline[] = [];
@@ -594,16 +595,27 @@ export function buildExportOverlayPayload(
         if (sec.headerText) {
           texts.push({
             x: sec.headerText.x,
-            y: sec.headerText.y - sec.headerText.heightMm * 0.35,
+            y: sec.headerText.y,
             text: sec.headerText.text,
             heightMm: sec.headerText.heightMm,
             rotationDeg: 0,
             align: sec.headerText.align,
+            vAlign: "middle",
             rgba: colRgba,
             layerId: sheetLayerId,
             fontFamily: sec.headerText.fontFamily ?? colStyle.fontFamily,
             bold: true,
             italic: colStyle.italic,
+            ...(sec.headerRect
+              ? {
+                  clipRectMm: [
+                    sec.headerRect.x,
+                    sec.headerRect.y,
+                    sec.headerRect.width,
+                    sec.headerRect.height,
+                  ] as [number, number, number, number],
+                }
+              : {}),
           });
         }
         for (const bl of sec.bodyLines) {
@@ -619,6 +631,12 @@ export function buildExportOverlayPayload(
             fontFamily: bl.fontFamily ?? colStyle.fontFamily,
             bold: colStyle.bold,
             italic: colStyle.italic,
+            clipRectMm: [
+              sec.box.x + 1,
+              sec.box.y + 1,
+              Math.max(1, sec.box.width - 2),
+              Math.max(1, sec.box.height - 2),
+            ],
           });
         }
       }
@@ -723,8 +741,11 @@ export function buildExportOverlayPayload(
         });
       }
       let cx = x0;
-      const bomHeaderH = Math.max((table.fontSizeMm ?? bomStyle.fontSizeMm) * 1.1, 1.5);
+      const bomHeaderH = table.fontSizeMm
+        ? table.fontSizeMm * 1.09
+        : Math.max(2.35, bomStyle.fontSizeMm * 1.07);
       for (let ci = 0; ci < cols.length; ci++) {
+        const colW = cols[ci].widthMm;
         if (ci > 0) {
           lines.push({
             x0: cx,
@@ -749,8 +770,9 @@ export function buildExportOverlayPayload(
           fontFamily: bomStyle.fontFamily,
           bold: true,
           italic: bomStyle.italic,
+          clipRectMm: [cx + 0.5, yTop - rowH, Math.max(1, colW - 1), rowH],
         });
-        cx += cols[ci].widthMm;
+        cx += colW;
       }
       table.rows.forEach((row, ri) => {
         const y = yTop - (ri + 1.65) * rowH;
@@ -776,6 +798,7 @@ export function buildExportOverlayPayload(
             fontFamily: bomStyle.fontFamily,
             bold: bomStyle.bold,
             italic: bomStyle.italic,
+            clipRectMm: [colX + 0.5, yTop - (ri + 2) * rowH, Math.max(1, col.widthMm - 1), rowH],
           });
           colX += col.widthMm;
         });
@@ -831,16 +854,18 @@ export function buildExportOverlayPayload(
         });
         texts.push({
           x: x0 + tbl.totalWidthMm * 0.5,
-          y: tbl.yTopMm - tbl.titleHeightMm * 0.65,
+          y: tbl.yTopMm - tbl.titleHeightMm * 0.5,
           text: table.title,
-          heightMm: Math.min(3.4, tbl.fontSizeMm * 1.2),
+          heightMm: tbl.fontSizeMm * 1.18,
           rotationDeg: 0,
           align: "center",
+          vAlign: "middle",
           rgba: tblRgba,
           layerId: tblLayer,
           fontFamily: tblStyle.fontFamily,
           bold: true,
           italic: tblStyle.italic,
+          clipRectMm: [x0, tbl.headerYTopMm, tbl.totalWidthMm, tbl.titleHeightMm],
         });
       }
       // Header bottom divider (strong rule separating header block from body)
@@ -875,6 +900,12 @@ export function buildExportOverlayPayload(
         const topBase = cell.centered
           ? cell.yTopMm - Math.max(padV, (cell.heightMm - totalTextH) * 0.5) - tbl.fontSizeMm * 0.85
           : cell.yTopMm - padV - tbl.fontSizeMm * 0.85;
+        const hdrClip: [number, number, number, number] = [
+          cell.xMm + 0.4,
+          cell.yTopMm - cell.heightMm,
+          Math.max(1, cell.widthMm - 0.8),
+          cell.heightMm,
+        ];
         cell.lines.forEach((ln, li) => {
           if (!ln) return;
           texts.push({
@@ -889,6 +920,7 @@ export function buildExportOverlayPayload(
             fontFamily: tblStyle.fontFamily,
             bold: true,
             italic: tblStyle.italic,
+            clipRectMm: hdrClip,
           });
         });
       }
@@ -902,6 +934,12 @@ export function buildExportOverlayPayload(
           lineweightMm: 0.18,
           linetype: "Continuous",
         });
+        const bodyClip: [number, number, number, number] = [
+          cell.xMm + 0.4,
+          cell.yTopMm - cell.heightMm,
+          Math.max(1, cell.widthMm - 0.8),
+          cell.heightMm,
+        ];
         cell.lines.forEach((ln, li) => {
           if (!ln) return;
           texts.push({
@@ -916,6 +954,7 @@ export function buildExportOverlayPayload(
             fontFamily: tblStyle.fontFamily,
             bold: tblStyle.bold,
             italic: tblStyle.italic,
+            clipRectMm: bodyClip,
           });
         });
       }
@@ -1060,6 +1099,7 @@ export function buildExportOverlayPayload(
           vAlign: "middle",
           rgba: COLOR_DARK,
           layerId: sheetLayerId,
+          fontFamily: generalFont,
           bold: t.bold,
         });
       }
@@ -1112,6 +1152,7 @@ export function buildExportOverlayPayload(
           vAlign: "middle",
           rgba: COLOR_DARK,
           layerId: sheetLayerId,
+          fontFamily: generalFont,
           bold: t.bold,
         });
       }
@@ -1419,10 +1460,10 @@ export function buildExportOverlayPayload(
     }
     const [txX, txY] = dTx({ x: prim.text.x, y: prim.text.y });
     const dimFontH =
-      dim.fontSizeMm !== undefined
+      mode === "sheet"
+        ? dim.fontSizeMm ?? dimStyle.fontSizeMm
+        : dim.fontSizeMm !== undefined
         ? dim.fontSizeMm
-        : dimStyle.fontSizeMm !== undefined
-        ? dimStyle.fontSizeMm
         : textHFor(dim.viewId, prim.text.heightMm);
     const dimRotDeg = resolveDimensionTextAngleDeg(prim.text.rotationDeg, viewRotDeg, dim);
     if (mode === "sheet") {
@@ -1535,7 +1576,10 @@ export function buildExportOverlayPayload(
         linetype: "Continuous",
       });
     }
-    const balFontH = b.fontSizeMm ?? balStyle.fontSizeMm ?? balloonRadiusOut * 0.72;
+    const balFontH =
+      mode === "sheet"
+        ? b.fontSizeMm ?? balStyle.fontSizeMm ?? balloonRadiusOut * 0.72
+        : b.fontSizeMm ?? balloonRadiusOut * 0.72;
     if (b.shape === "split_circle") {
       lines.push({
         x0: bx - balloonRadiusOut,
@@ -1655,6 +1699,7 @@ export function buildExportOverlayPayload(
           vAlign: "middle",
           rgba: calloutSectionCol,
           layerId: 0,
+          fontFamily: generalFont,
           bold: true,
         });
       }
@@ -1701,6 +1746,7 @@ export function buildExportOverlayPayload(
         vAlign: "middle",
         rgba: calloutDetailCol,
         layerId: 0,
+        fontFamily: generalFont,
         bold: true,
       });
     }
@@ -1859,8 +1905,11 @@ export function buildExportOverlayPayload(
       });
     }
     let cx = grid.x0;
-    const gridHeaderH = Math.max((textOverride?.fontSizeMm ?? tblStyle.fontSizeMm) * 1.1, 1.5);
+    const gridHeaderH = textOverride?.fontSizeMm
+      ? textOverride.fontSizeMm * 1.09
+      : Math.max(2.35, tblStyle.fontSizeMm * 1.07);
     grid.headers.forEach((h, ci) => {
+      const colW = grid.colWidths[ci] ?? 20;
       if (ci > 0) {
         lines.push({
           x0: cx,
@@ -1885,13 +1934,15 @@ export function buildExportOverlayPayload(
         fontFamily: tblStyle.fontFamily,
         bold: true,
         italic: tblStyle.italic,
+        clipRectMm: [cx + 0.5, yTop - grid.rowHeight, Math.max(1, colW - 1), grid.rowHeight],
       });
-      cx += grid.colWidths[ci] ?? 20;
+      cx += colW;
     });
     grid.rows.forEach((cells, ri) => {
       const y = yTop - (ri + 1.65) * grid.rowHeight;
       let rx = grid.x0;
       cells.forEach((val, ci) => {
+        const colW = grid.colWidths[ci] ?? 20;
         texts.push({
           x: rx + 1.4,
           y,
@@ -1904,8 +1955,14 @@ export function buildExportOverlayPayload(
           fontFamily: tblStyle.fontFamily,
           bold: tblStyle.bold,
           italic: tblStyle.italic,
+          clipRectMm: [
+            rx + 0.5,
+            yTop - (ri + 2) * grid.rowHeight,
+            Math.max(1, colW - 1),
+            grid.rowHeight,
+          ],
         });
-        rx += grid.colWidths[ci] ?? 20;
+        rx += colW;
       });
     });
   };
@@ -1941,7 +1998,7 @@ export function buildExportOverlayPayload(
         polylines.push({ points: pg.points.map((p) => [p.x, p.y]), closed: true, rgba: COLOR_DARK, layerId: 0, lineweightMm: 0.35, linetype: "Continuous" });
       }
       for (const t of prims.texts) {
-        texts.push({ x: t.x, y: t.y, text: t.text, heightMm: t.heightMm, rotationDeg: 0, align: t.align, rgba: COLOR_DARK, layerId: 0, bold: t.bold });
+        texts.push({ x: t.x, y: t.y, text: t.text, heightMm: t.heightMm, rotationDeg: 0, align: t.align, rgba: COLOR_DARK, layerId: 0, fontFamily: generalFont, bold: t.bold });
       }
     }
     for (const note of doc.textNotes ?? []) {
@@ -2085,6 +2142,7 @@ export function buildExportOverlayPayload(
           align: "left",
           rgba,
           layerId: rc.layerId,
+          fontFamily: generalFont,
           bold: true,
         });
       }

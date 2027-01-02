@@ -70,6 +70,7 @@ add_library(cad_engine_core STATIC
   src/fast_preview_projector.cpp
   src/hlr_projector.cpp
   src/dxf_svg_pdf_exporter.cpp
+  src/pdf_font_embedder.cpp
   src/ipc_server.cpp
 )
 
@@ -100,6 +101,12 @@ target_link_libraries(cad_engine_core
     nlohmann_json::nlohmann_json
     ${FLATBUFFERS_LINK_TARGET}
 )
+
+if(APPLE)
+  target_link_libraries(cad_engine_core PUBLIC "-framework CoreText" "-framework CoreFoundation")
+elseif(WIN32)
+  target_link_libraries(cad_engine_core PUBLIC gdi32)
+endif()
 
 add_executable(cad-engine src/main.cpp)
 target_link_libraries(cad-engine PRIVATE cad_engine_core)

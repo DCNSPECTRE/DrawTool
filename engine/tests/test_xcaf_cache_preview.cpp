@@ -1802,6 +1802,61 @@ int main() {
     CHECK(large_scene.protos[1].curved_checked);
     CHECK(!large_scene.protos[1].has_curved_faces);
     CHECK(large_scene.protos[1].meshed_lin_defl >= 2.0);
+
+    // Embedded subsetted TrueType Type0/CIDFontType2 font & clipRectMm verification
+    nlohmann::json font_ov = {
+        {"mode", "sheet"},
+        {"sheet", {{"widthMm", 297.0}, {"heightMm", 210.0}}},
+        {"layers", nlohmann::json::array({
+            {{"id", 0}, {"name", "Default"}, {"visible", true}, {"lineweightMm", 0.25}, {"linetype", "Continuous"}, {"opacity", 1.0}},
+        })},
+        {"texts", nlohmann::json::array({
+            {{"x", 20.0}, {"y", 180.0}, {"text", "Sans Reg \xC3\x98" "25 \xC2\xB1" "0.1 \xE2\x89\xA4 0.5 \xCE\xA9 \xE2\x8C\x96"}, {"heightMm", 4.0}, {"fontFamily", "Liberation Sans"}, {"bold", false}, {"italic", false}, {"vAlign", "middle"}, {"rgba", 0xFF000000u}, {"clipRectMm", nlohmann::json::array({10.0, 10.0, 50.0, 10.0})}},
+            {{"x", 20.0}, {"y", 165.0}, {"text", "Serif Bold"}, {"heightMm", 4.5}, {"fontFamily", "Liberation Serif"}, {"bold", true}, {"italic", false}, {"rgba", 0xFF000000u}},
+            {{"x", 20.0}, {"y", 150.0}, {"text", "Mono Italic"}, {"heightMm", 4.0}, {"fontFamily", "Liberation Mono"}, {"bold", false}, {"italic", true}, {"rgba", 0xFF000000u}},
+            {{"x", 20.0}, {"y", 135.0}, {"text", "DejaVu BoldItalic"}, {"heightMm", 4.0}, {"fontFamily", "DejaVu Sans"}, {"bold", true}, {"italic", true}, {"rgba", 0xFF000000u}},
+        })},
+        {"pdfOptions", {{"quality", "high"}, {"compress", false}, {"includeShading", false}}},
+    };
+    const auto p11_fonts_pdf = work_dir / "phase11_fonts.pdf";
+    auto pf_res = drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Pdf, p11_fonts_pdf, font_ov.dump());
+    CHECK(pf_res.ok);
+    const std::string pf_text = slurp11(p11_fonts_pdf);
+    CHECK(pf_text.find("/Subtype /Type0") != std::string::npos);
+    CHECK(pf_text.find("/Subtype /CIDFontType2") != std::string::npos);
+    CHECK(pf_text.find("/Encoding /Identity-H") != std::string::npos);
+    CHECK(pf_text.find("/CIDToGIDMap /Identity") != std::string::npos);
+    CHECK(pf_text.find("/FontFile2") != std::string::npos);
+    CHECK(pf_text.find("/ToUnicode") != std::string::npos);
+    CHECK(pf_text.find("/W [") != std::string::npos);
+    CHECK(pf_text.find("re W n") != std::string::npos);
+    CHECK(pf_text.find("LiberationSans") != std::string::npos);
+    CHECK(pf_text.find("LiberationSerif") != std::string::npos);
+    CHECK(pf_text.find("LiberationMono") != std::string::npos);
+    CHECK(pf_text.find("DejaVuSans") != std::string::npos);
+
+    // Validate every non-free xref entry points directly to "<obj_num> 0 obj "
+    const size_t xref_pos = pf_text.rfind("xref\n0 ");
+    CHECK(xref_pos != std::string::npos);
+    std::istringstream xss(pf_text.substr(xref_pos));
+    std::string kw;
+    int first_obj = 0, obj_count = 0;
+    xss >> kw >> first_obj >> obj_count;
+    CHECK(kw == "xref" && first_obj == 0 && obj_count >= 38);
+    for (int oi = 0; oi < obj_count; ++oi) {
+      size_t off = 0;
+      int gen = 0;
+      std::string flag;
+      xss >> off >> gen >> flag;
+      if (oi == 0) {
+        CHECK(flag == "f");
+      } else {
+        CHECK(flag == "n");
+        const std::string hdr = std::to_string(oi) + " 0 obj ";
+        CHECK(off + hdr.size() <= pf_text.size());
+        CHECK(pf_text.compare(off, hdr.size(), hdr) == 0);
+      }
+    }
   }
 
   std::cout << "test_xcaf_cache_preview PASSED: protos=" << reloaded.scene.protos.size()

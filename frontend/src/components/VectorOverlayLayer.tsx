@@ -346,6 +346,7 @@ export function VectorOverlayLayer({
   const isSheet = workspaceMode === "sheet" && !!activeSheet;
   isSheetRef.current = isSheet;
   const displayUnits = doc.displayUnits ?? "mm";
+  const generalFontFamily = resolveEntityTextStyle(doc.textSettings, "general").fontFamily;
 
   const toSx = (xMm: number) => (xMm - cameraCenterXMm) * pxPerMm + widthPx * 0.5;
   const toSy = (yMm: number) => heightPx * 0.5 - (yMm - cameraCenterYMm) * pxPerMm;
@@ -1815,10 +1816,11 @@ export function VectorOverlayLayer({
                     : dimStyle.colorRgba !== undefined
                     ? rgbaToCss(dimStyle.colorRgba)
                     : color;
-                  const dimFs =
-                    dim.fontSizeMm !== undefined
-                      ? Math.max(7, dim.fontSizeMm * pxPerMm)
-                      : Math.max(8.5, Math.min(18, prim.text.heightMm * mPx));
+                  const dimFs = isSheet
+                    ? Math.max(4, (dim.fontSizeMm ?? dimStyle.fontSizeMm) * pxPerMm)
+                    : dim.fontSizeMm !== undefined
+                    ? Math.max(4, dim.fontSizeMm * pxPerMm)
+                    : Math.max(4, Math.min(18, prim.text.heightMm * mPx));
                   const tp = mPt(prim.text.x, prim.text.y);
                   const totalRotDeg = resolveDimensionTextAngleDeg(
                     prim.text.rotationDeg,
@@ -1969,10 +1971,11 @@ export function VectorOverlayLayer({
                     : balStyle.colorRgba !== undefined
                     ? rgbaToCss(balStyle.colorRgba)
                     : color;
-                  const balFs =
-                    b.fontSizeMm !== undefined
-                      ? Math.max(7, b.fontSizeMm * pxPerMm)
-                      : Math.max(8, Math.min(13, r * 0.88));
+                  const balFs = isSheet
+                    ? Math.max(4, (b.fontSizeMm ?? balStyle.fontSizeMm) * pxPerMm)
+                    : b.fontSizeMm !== undefined
+                    ? Math.max(4, b.fontSizeMm * pxPerMm)
+                    : Math.max(4, Math.min(13, r * 0.88));
                   return (
                     <>
                       <text
@@ -2089,7 +2092,7 @@ export function VectorOverlayLayer({
                           fontSize={11}
                           fontWeight={700}
                           textAnchor="middle"
-                          fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                          fontFamily={generalFontFamily}
                           pointerEvents={canSelectSvg ? "auto" : "none"}
                           style={{ cursor: isDraggingCallout ? "grabbing" : canSelectSvg ? "move" : "default" }}
                           onPointerDown={startCalloutLabelDrag}
@@ -2143,7 +2146,7 @@ export function VectorOverlayLayer({
                       paintOrder={isSheet ? "stroke" : undefined}
                       fontSize={10.5}
                       fontWeight={700}
-                      fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                      fontFamily={generalFontFamily}
                       pointerEvents={canSelectSvg ? "auto" : "none"}
                       style={{ cursor: isDraggingCallout ? "grabbing" : canSelectSvg ? "move" : "default" }}
                       onPointerDown={startCalloutLabelDrag}
@@ -2527,7 +2530,9 @@ export function VectorOverlayLayer({
             const anchor =
               tt.align === "center" ? "middle" : tt.align === "right" ? "end" : "start";
             const tbStyle = resolveEntityTextStyle(doc.textSettings, "titleBlock", {
+              textStylePresetId: tt.textStylePresetId,
               fontFamily: tt.fontFamily ?? tb.defaultFontFamily,
+              bold: tt.bold,
               italic: tt.italic,
             });
             const fs = Math.max(1.2, tt.heightMm * pxPerMm);
@@ -2565,7 +2570,7 @@ export function VectorOverlayLayer({
                       fontSize={fs}
                       textAnchor={anchor}
                       fontFamily={tbStyle.fontFamily}
-                      fontWeight={tt.bold || tbStyle.bold ? 700 : 400}
+                      fontWeight={tbStyle.bold ? 700 : 400}
                       fontStyle={tbStyle.italic ? "italic" : undefined}
                     >
                       {ln}
@@ -3031,9 +3036,9 @@ export function VectorOverlayLayer({
           const capYMm = (isCircularDetail ? cySheet - rSheet - 5.0 : vr.y - 5.0) + labelOffY;
           const capX = toSx(capXMm);
           const capY = toSy(capYMm);
-          const line1Fs = Math.max(9, Math.min(13, 3.2 * pxPerMm));
-          const line2Fs = Math.max(7.5, Math.min(11, 2.4 * pxPerMm));
-          const line2Dy = Math.max(8, 3.8 * pxPerMm);
+          const line1Fs = Math.max(4.5, 3.2 * pxPerMm);
+          const line2Fs = Math.max(4, 2.4 * pxPerMm);
+          const line2Dy = Math.max(5.5, 3.8 * pxPerMm);
           const hitW = Math.max(
             44,
             Math.max(captionLine1.length * line1Fs * 0.62, captionLine2.length * line2Fs * 0.56) + 12
@@ -3171,7 +3176,7 @@ export function VectorOverlayLayer({
                     fontSize={line1Fs}
                     fontWeight={700}
                     textAnchor="middle"
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontFamily={generalFontFamily}
                   >
                     {captionLine1}
                   </text>
@@ -3182,7 +3187,7 @@ export function VectorOverlayLayer({
                     fontSize={line2Fs}
                     fontWeight={500}
                     textAnchor="middle"
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontFamily={generalFontFamily}
                   >
                     {captionLine2}
                   </text>
@@ -3417,7 +3422,7 @@ export function VectorOverlayLayer({
                     fontSize={Math.max(4.5, Math.min(11, t.heightMm * pxPerMm))}
                     fontWeight={700}
                     textAnchor="middle"
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontFamily={generalFontFamily}
                   >
                     {t.text}
                   </text>
@@ -3441,7 +3446,10 @@ export function VectorOverlayLayer({
               : tnStyle.colorRgba !== undefined
               ? rgbaToCss(tnStyle.colorRgba)
               : "#0f172a";
-            const fs = Math.max(8, (tn.fontSizeMm ?? tnStyle.fontSizeMm) * pxPerMm);
+            const fs = Math.max(4, (tn.fontSizeMm ?? tnStyle.fontSizeMm) * pxPerMm);
+            const noteLines = tn.text.replace(/\r\n/g, "\n").split("\n");
+            const lineStepPx = fs * 1.45;
+            const maxLineLen = Math.max(4, ...noteLines.map((ln) => ln.length));
             return (
               <g
                 key={tn.id}
@@ -3457,8 +3465,8 @@ export function VectorOverlayLayer({
                   <rect
                     x={toSx(x) - 4}
                     y={toSy(y) - fs - 2}
-                    width={Math.max(24, tn.text.length * fs * 0.62 + 8)}
-                    height={fs + 7}
+                    width={Math.max(24, maxLineLen * fs * 0.62 + 8)}
+                    height={noteLines.length * lineStepPx + 5}
                     fill="rgba(255,255,255,0.9)"
                     stroke={isSel ? accentStroke : "#0f172a"}
                     strokeWidth={isSel ? 1.5 : 0.9}
@@ -3474,7 +3482,11 @@ export function VectorOverlayLayer({
                   textAnchor={tn.align === "center" ? "middle" : tn.align === "right" ? "end" : "start"}
                   fontFamily={tnStyle.fontFamily}
                 >
-                  {tn.text}
+                  {noteLines.map((ln, li) => (
+                    <tspan key={li} x={toSx(x)} dy={li === 0 ? 0 : lineStepPx}>
+                      {ln || "\u00a0"}
+                    </tspan>
+                  ))}
                 </text>
               </g>
             );
@@ -3503,7 +3515,7 @@ export function VectorOverlayLayer({
               : col;
             const strokeOp = isSel ? 1 : (ln.opacity ?? 1);
             const dash = linetypeDash(ln.linetype ?? "Continuous");
-            const fs = Math.max(8, (ln.fontSizeMm ?? lnStyle.fontSizeMm) * pxPerMm);
+            const fs = Math.max(4, (ln.fontSizeMm ?? lnStyle.fontSizeMm) * pxPerMm);
             const sxTip = toSx(moved.arrowTipMm.x);
             const syTip = toSy(moved.arrowTipMm.y);
             return (
@@ -3655,7 +3667,7 @@ export function VectorOverlayLayer({
                     fill={col}
                     fontSize={Math.max(9, 3.2 * pxPerMm)}
                     fontWeight={700}
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontFamily={generalFontFamily}
                   >
                     {moved.label}
                   </text>

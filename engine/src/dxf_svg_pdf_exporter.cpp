@@ -1,5 +1,6 @@
 #include "cad_engine/vector_exporter.hpp"
 #include "edrawcache_format.hpp"
+#include "pdf_font_embedder.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -182,6 +183,8 @@ struct OverlayText {
   std::string font_family;
   bool bold = false;
   bool italic = false;
+  bool has_clip_rect = false;
+  std::array<double, 4> clip_rect{0.0, 0.0, 0.0, 0.0};
 };
 
 struct OverlayImage {
@@ -626,7 +629,7 @@ bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) 
     if (doc.contains("texts") && doc["texts"].is_array()) {
       for (const auto& item : doc["texts"]) {
         if (!item.is_object()) continue;
-        out.texts.push_back({
+        OverlayText t{
             jsonVal<double>(item, "x", 0.0),
             jsonVal<double>(item, "y", 0.0),
             jsonVal<std::string>(item, "text", ""),
@@ -639,7 +642,20 @@ bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) 
             jsonVal<std::string>(item, "fontFamily", ""),
             jsonVal<bool>(item, "bold", false),
             jsonVal<bool>(item, "italic", false),
-        });
+        };
+        if (item.contains("clipRectMm") && item["clipRectMm"].is_array() &&
+            item["clipRectMm"].size() >= 4) {
+          const auto& cr = item["clipRectMm"];
+          if (cr[0].is_number() && cr[1].is_number() && cr[2].is_number() && cr[3].is_number()) {
+            const double cw = cr[2].get<double>();
+            const double ch = cr[3].get<double>();
+            if (cw > 1e-4 && ch > 1e-4) {
+              t.has_clip_rect = true;
+              t.clip_rect = {cr[0].get<double>(), cr[1].get<double>(), cw, ch};
+            }
+          }
+        }
+        out.texts.push_back(std::move(t));
       }
     }
 
@@ -3287,9 +3303,91 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
     return {"/F1", 0};
   };
 
+  pdf_fonts::PdfFontSession font_session;
+  auto appendHex16 = [](std::string& dst, uint16_t v) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    dst.push_back(kHex[(v >> 12u) & 0xFu]);
+    dst.push_back(kHex[(v >> 8u) & 0xFu]);
+    dst.push_back(kHex[(v >> 4u) & 0xFu]);
+    dst.push_back(kHex[v & 0xFu]);
+  };
+  auto appendUtf8Cp = [](std::string& dst, uint32_t cp) {
+    if (cp < 0x80u) {
+      dst.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800u) {
+      dst.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+      dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp < 0x10000u) {
+      dst.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+      dst.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+      dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0x10FFFFu) {
+      dst.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+      dst.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+      dst.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+      dst.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+  };
+  auto buildToUnicodeCMap = [&](const std::vector<std::pair<uint16_t, uint32_t>>& pairs) -> std::string {
+    std::string cmap;
+    cmap += "/CIDInit /ProcSet findresource begin\n"
+            "12 dict begin\n"
+            "begincmap\n"
+            "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+            "/CMapName /Adobe-Identity-UCS def\n"
+            "/CMapType 2 def\n"
+            "1 begincodespacerange\n"
+            "<0000> <FFFF>\n"
+            "endcodespacerange\n";
+    for (size_t i = 0; i < pairs.size(); i += 100u) {
+      const size_t chunk = std::min<size_t>(100u, pairs.size() - i);
+      cmap += std::to_string(chunk) + " beginbfchar\n";
+      for (size_t k = 0; k < chunk; ++k) {
+        const auto& kv = pairs[i + k];
+        cmap.push_back('<');
+        appendHex16(cmap, kv.first);
+        cmap += "> <";
+        if (kv.second <= 0xFFFFu) {
+          appendHex16(cmap, static_cast<uint16_t>(kv.second));
+        } else {
+          const uint32_t u = kv.second - 0x10000u;
+          const uint16_t hi = static_cast<uint16_t>(0xD800u | (u >> 10u));
+          const uint16_t lo = static_cast<uint16_t>(0xDC00u | (u & 0x3FFu));
+          appendHex16(cmap, hi);
+          appendHex16(cmap, lo);
+        }
+        cmap += ">\n";
+      }
+      cmap += "endbfchar\n";
+    }
+    cmap += "endcmap\n"
+            "CMapName currentdict /CMap defineresource pop\n"
+            "end\n"
+            "end\n";
+    return cmap;
+  };
+  auto buildWidthsArray = [](const std::vector<std::pair<uint16_t, int>>& pairs) -> std::string {
+    std::string out = "[ ";
+    size_t i = 0;
+    while (i < pairs.size()) {
+      const uint16_t start_gid = pairs[i].first;
+      out += std::to_string(start_gid) + " [";
+      size_t j = i;
+      while (j < pairs.size() && pairs[j].first == static_cast<uint16_t>(start_gid + (j - i))) {
+        if (j > i) out.push_back(' ');
+        out += std::to_string(pairs[j].second);
+        ++j;
+      }
+      out += "] ";
+      i = j;
+    }
+    out.push_back(']');
+    return out;
+  };
+
   for (const auto& t : overlay.texts) {
     if (t.text.empty() || t.rgba == 0u) continue;
-    applyAlphaState(stream, t.rgba);
+    const auto ef = font_session.resolve(t.font_family, t.bold, t.italic);
     const PdfFontSelection fsel = selectPdfFont(t.font_family, t.bold, t.italic);
     const double h_pt = std::max(2.0, sheet_mode ? (t.height_mm * kMmToPt) : (t.height_mm * fit_scale));
     const double rot = t.rotation_deg * kPi / 180.0;
@@ -3298,12 +3396,47 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
     double x_pt = toPtX(t.x);
     double y_pt = toPtY(t.y);
     if (t.v_align == "middle" || t.v_align == "central") {
-      // Shift alphabetic baseline down along local up vector (-sin, cos)
-      const double dy = -0.33 * h_pt;
+      // Center cap height along local up vector (-sin, cos)
+      const double cap_em = (ef.slot >= 0) ? ef.cap_height_em : 0.71;
+      const double dy = -0.5 * cap_em * h_pt;
       x_pt += dy * (-s);
       y_pt += dy * c;
     }
-    const double est_w = pdfEstimateTextWidthPt(t.text, h_pt, fsel.family_idx, t.bold);
+
+    const auto cps = decodeUtf8Codepoints(t.text);
+    struct GlyphStep {
+      uint32_t cp = 0;
+      uint16_t gid = 0;
+      bool is_gdt = false;
+      bool is_embedded = false;
+      double adv_pt = 0.0;
+    };
+    std::vector<GlyphStep> steps;
+    steps.reserve(cps.size());
+    double est_w = 0.0;
+    for (uint32_t cp : cps) {
+      GlyphStep gs;
+      gs.cp = cp;
+      if (isGdtGlyphCodepoint(cp)) {
+        gs.is_gdt = true;
+        gs.adv_pt = h_pt;
+      } else if (ef.slot >= 0) {
+        const uint16_t gid = font_session.lookupGid(ef.slot, cp);
+        if (gid != 0u) {
+          gs.is_embedded = true;
+          gs.gid = gid;
+          gs.adv_pt = font_session.glyphWidthEm(ef.slot, gid) * h_pt;
+          font_session.markGlyphUsed(ef.slot, gid, cp);
+        } else {
+          gs.adv_pt = pdfCharWidthEm(cp, fsel.family_idx, t.bold) * h_pt;
+        }
+      } else {
+        gs.adv_pt = pdfCharWidthEm(cp, fsel.family_idx, t.bold) * h_pt;
+      }
+      est_w += gs.adv_pt;
+      steps.push_back(gs);
+    }
+
     if (t.align == "center") {
       x_pt -= 0.5 * est_w * c;
       y_pt -= 0.5 * est_w * s;
@@ -3312,68 +3445,111 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       y_pt -= est_w * s;
     }
 
-    const auto cps = decodeUtf8Codepoints(t.text);
-    bool has_gdt = false;
-    for (uint32_t cp : cps) {
-      if (isGdtGlyphCodepoint(cp)) { has_gdt = true; break; }
+    if (t.has_clip_rect) {
+      stream << "q " << toPtX(t.clip_rect[0]) << " " << toPtY(t.clip_rect[1]) << " "
+             << toPtR(t.clip_rect[2]) << " " << toPtR(t.clip_rect[3]) << " re W n\n";
+      invalidateStateCache();
     }
+    applyAlphaState(stream, t.rgba);
 
-    if (!has_gdt) {
+    double advance = 0.0;
+    std::string run_hex;
+    std::string run_utf8;
+    double run_adv_emb = 0.0;
+    double run_adv_fb = 0.0;
+
+    auto flushEmbeddedRun = [&]() {
+      if (run_hex.empty()) return;
+      const double rx = x_pt + run_adv_emb * c;
+      const double ry = y_pt + run_adv_emb * s;
+      const double k = ef.synthetic_italic ? 0.2126 : 0.0;
+      stream << "BT " << ef.pdf_key << " " << h_pt << " Tf ";
+      applyFillColor(stream, t.rgba);
+      if (ef.synthetic_bold) {
+        const uint32_t rgb = t.rgba & 0x00FFFFFFu;
+        const double rf = static_cast<double>(rgb & 0xFFu) / 255.0;
+        const double gf = static_cast<double>((rgb >> 8u) & 0xFFu) / 255.0;
+        const double bf = static_cast<double>((rgb >> 16u) & 0xFFu) / 255.0;
+        const double bold_lw = std::max(0.15, h_pt * 0.028);
+        stream << rf << " " << gf << " " << bf << " RG " << bold_lw << " w 2 Tr ";
+        has_stroke_rgb = false;
+        cur_lw_pt = -1.0;
+      }
+      stream << c << " " << s << " " << (k * c - s) << " " << (k * s + c) << " "
+             << rx << " " << ry << " Tm <" << run_hex << "> Tj";
+      if (ef.synthetic_bold) {
+        stream << " 0 Tr";
+      }
+      stream << " ET\n";
+      run_hex.clear();
+    };
+
+    auto flushFallbackRun = [&]() {
+      if (run_utf8.empty()) return;
+      const double rx = x_pt + run_adv_fb * c;
+      const double ry = y_pt + run_adv_fb * s;
       stream << "BT " << fsel.key << " " << h_pt << " Tf ";
       applyFillColor(stream, t.rgba);
-      stream << c << " " << s << " " << -s << " " << c << " " << x_pt << " "
-             << y_pt << " Tm (" << pdfEscapeText(t.text) << ") Tj ET\n";
-    } else {
-      // Mixed text + GD&T vector stroke glyphs
-      double advance = 0.0;
-      std::string run_utf8;
-      auto flushRun = [&](double run_start_adv) {
-        if (run_utf8.empty()) return;
-        const double rx = x_pt + run_start_adv * c;
-        const double ry = y_pt + run_start_adv * s;
-        stream << "BT " << fsel.key << " " << h_pt << " Tf ";
-        applyFillColor(stream, t.rgba);
-        stream << c << " " << s << " " << -s << " " << c << " " << rx << " "
-               << ry << " Tm (" << pdfEscapeText(run_utf8) << ") Tj ET\n";
-        run_utf8.clear();
-      };
-      double run_adv = 0.0;
-      for (uint32_t cp : cps) {
-        const double cw = pdfCharWidthEm(cp, fsel.family_idx, t.bold) * h_pt;
-        if (isGdtGlyphCodepoint(cp)) {
-          flushRun(run_adv);
-          const double gcx = x_pt + (advance + 0.5 * cw) * c - (0.35 * h_pt) * s;
-          const double gcy = y_pt + (advance + 0.5 * cw) * s + (0.35 * h_pt) * c;
-          const uint32_t srgb = normalizeStrokeRgb(t.rgba);
-          const double rf = static_cast<double>(srgb & 0xFFu) / 255.0;
-          const double gf = static_cast<double>((srgb >> 8u) & 0xFFu) / 255.0;
-          const double bf = static_cast<double>((srgb >> 16u) & 0xFFu) / 255.0;
-          stream << rf << " " << gf << " " << bf << " RG ";
-          has_stroke_rgb = true;
-          cur_stroke_rgb = srgb;
-          cur_lw_pt = -1.0;
-          cur_dash.clear();
-          drawPdfGdtGlyph(stream, cp, gcx, gcy, h_pt, c, s);
-          stream << "\n";
-          advance += cw;
-          run_adv = advance;
-        } else {
-          if (run_utf8.empty()) run_adv = advance;
-          if (cp < 0x80u) {
-            run_utf8.push_back(static_cast<char>(cp));
-          } else if (cp < 0x800u) {
-            run_utf8.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
-            run_utf8.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-          } else if (cp < 0x10000u) {
-            run_utf8.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
-            run_utf8.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
-            run_utf8.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
-          }
-          advance += cw;
-        }
+      stream << c << " " << s << " " << -s << " " << c << " " << rx << " "
+             << ry << " Tm (" << pdfEscapeText(run_utf8) << ") Tj ET\n";
+      run_utf8.clear();
+    };
+
+    for (const auto& st : steps) {
+      if (st.is_gdt) {
+        flushEmbeddedRun();
+        flushFallbackRun();
+        const double gcx = x_pt + (advance + 0.5 * st.adv_pt) * c - (0.35 * h_pt) * s;
+        const double gcy = y_pt + (advance + 0.5 * st.adv_pt) * s + (0.35 * h_pt) * c;
+        const uint32_t srgb = normalizeStrokeRgb(t.rgba);
+        const double rf = static_cast<double>(srgb & 0xFFu) / 255.0;
+        const double gf = static_cast<double>((srgb >> 8u) & 0xFFu) / 255.0;
+        const double bf = static_cast<double>((srgb >> 16u) & 0xFFu) / 255.0;
+        stream << rf << " " << gf << " " << bf << " RG ";
+        has_stroke_rgb = true;
+        cur_stroke_rgb = srgb;
+        cur_lw_pt = -1.0;
+        cur_dash.clear();
+        drawPdfGdtGlyph(stream, st.cp, gcx, gcy, h_pt, c, s);
+        stream << "\n";
+      } else if (st.is_embedded) {
+        flushFallbackRun();
+        if (run_hex.empty()) run_adv_emb = advance;
+        appendHex16(run_hex, st.gid);
+      } else {
+        flushEmbeddedRun();
+        if (run_utf8.empty()) run_adv_fb = advance;
+        appendUtf8Cp(run_utf8, st.cp);
       }
-      flushRun(run_adv);
+      advance += st.adv_pt;
     }
+    flushEmbeddedRun();
+    flushFallbackRun();
+
+    if (t.has_clip_rect) {
+      stream << "Q\n";
+      invalidateStateCache();
+    }
+  }
+
+  const auto built_fonts = font_session.buildUsedFonts();
+  struct EmbeddedFontObjNums {
+    int fontfile_obj = 0;
+    int desc_obj = 0;
+    int cid_obj = 0;
+    int tounicode_obj = 0;
+    int type0_obj = 0;
+  };
+  std::vector<EmbeddedFontObjNums> font_obj_nums;
+  font_obj_nums.reserve(built_fonts.size());
+  for (size_t i = 0; i < built_fonts.size(); ++i) {
+    EmbeddedFontObjNums nums;
+    nums.fontfile_obj = next_obj_num++;
+    nums.desc_obj = next_obj_num++;
+    nums.cid_obj = next_obj_num++;
+    nums.tounicode_obj = next_obj_num++;
+    nums.type0_obj = next_obj_num++;
+    font_obj_nums.push_back(nums);
   }
 
   const std::string raw_stream = stream.str();
@@ -3431,7 +3607,7 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
   };
 
   std::string pdf;
-  pdf.reserve(final_stream.size() + 8192);
+  pdf.reserve(final_stream.size() + 8192 + built_fonts.size() * 16384);
   std::vector<size_t> offsets;
   offsets.reserve(static_cast<size_t>(next_obj_num));
 
@@ -3453,6 +3629,9 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
     page_obj << " /Resources << /Font << ";
     for (int i = 0; i < kFontCount; ++i) {
       page_obj << "/F" << (i + 1) << " " << (kFirstFontObj + i) << " 0 R ";
+    }
+    for (size_t i = 0; i < built_fonts.size(); ++i) {
+      page_obj << built_fonts[i].pdf_key << " " << font_obj_nums[i].type0_obj << " 0 R ";
     }
     page_obj << ">>" << ext_gs_res << xobj_res
              << " >> /Contents 4 0 R >> endobj\n";
@@ -3501,6 +3680,71 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
     pdf += " /Length " + std::to_string(im.stream_bytes.size()) + " >> stream\n";
     pdf.append(im.stream_bytes);
     pdf += "\nendstream endobj\n";
+  }
+
+  // Emit embedded subsetted TrueType font objects (5 consecutive objects per font)
+  for (size_t i = 0; i < built_fonts.size(); ++i) {
+    const auto& bf = built_fonts[i];
+    const auto& nums = font_obj_nums[i];
+    const std::string raw_ttf(reinterpret_cast<const char*>(bf.subset_ttf_raw.data()),
+                              bf.subset_ttf_raw.size());
+    const std::string comp_ttf = use_flate ? zlibCompressFlate(raw_ttf) : raw_ttf;
+
+    // 1) FontFile2 stream
+    offsets.push_back(pdf.size());
+    pdf += std::to_string(nums.fontfile_obj) + " 0 obj << ";
+    if (use_flate) pdf += "/Filter /FlateDecode ";
+    pdf += "/Length " + std::to_string(comp_ttf.size()) +
+           " /Length1 " + std::to_string(raw_ttf.size()) + " >> stream\n";
+    pdf.append(comp_ttf);
+    pdf += "\nendstream endobj\n";
+
+    // 2) FontDescriptor
+    const int flags = 32 | (bf.metrics.is_fixed_pitch ? 1 : 0) | (bf.metrics.is_italic ? 64 : 0);
+    const int stem_v = bf.metrics.is_bold ? 140 : 80;
+    std::ostringstream desc;
+    desc.imbue(std::locale::classic());
+    desc << std::fixed << std::setprecision(1)
+         << nums.desc_obj << " 0 obj << /Type /FontDescriptor /FontName /" << bf.subset_base_font
+         << " /Flags " << flags
+         << " /FontBBox [" << bf.metrics.toPdf1000(bf.metrics.bbox[0]) << " "
+         << bf.metrics.toPdf1000(bf.metrics.bbox[1]) << " "
+         << bf.metrics.toPdf1000(bf.metrics.bbox[2]) << " "
+         << bf.metrics.toPdf1000(bf.metrics.bbox[3]) << "]"
+         << " /ItalicAngle " << bf.metrics.italic_angle
+         << " /Ascent " << bf.metrics.toPdf1000(bf.metrics.ascent)
+         << " /Descent " << bf.metrics.toPdf1000(bf.metrics.descent)
+         << " /CapHeight " << bf.metrics.toPdf1000(bf.metrics.cap_height)
+         << " /StemV " << stem_v
+         << " /FontFile2 " << nums.fontfile_obj << " 0 R >> endobj\n";
+    offsets.push_back(pdf.size());
+    pdf += desc.str();
+
+    // 3) CIDFontType2 descendant
+    offsets.push_back(pdf.size());
+    pdf += std::to_string(nums.cid_obj) +
+           " 0 obj << /Type /Font /Subtype /CIDFontType2 /BaseFont /" + bf.subset_base_font +
+           " /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>"
+           " /FontDescriptor " + std::to_string(nums.desc_obj) + " 0 R"
+           " /DW 1000 /W " + buildWidthsArray(bf.gid_widths_1000) +
+           " /CIDToGIDMap /Identity >> endobj\n";
+
+    // 4) ToUnicode CMap stream
+    const std::string cmap_raw = buildToUnicodeCMap(bf.gid_to_unicode);
+    const std::string cmap_comp = use_flate ? zlibCompressFlate(cmap_raw) : cmap_raw;
+    offsets.push_back(pdf.size());
+    pdf += std::to_string(nums.tounicode_obj) + " 0 obj << ";
+    if (use_flate) pdf += "/Filter /FlateDecode ";
+    pdf += "/Length " + std::to_string(cmap_comp.size()) + " >> stream\n";
+    pdf.append(cmap_comp);
+    pdf += "\nendstream endobj\n";
+
+    // 5) Type0 font dictionary
+    offsets.push_back(pdf.size());
+    pdf += std::to_string(nums.type0_obj) +
+           " 0 obj << /Type /Font /Subtype /Type0 /BaseFont /" + bf.subset_base_font +
+           " /Encoding /Identity-H /DescendantFonts [" + std::to_string(nums.cid_obj) +
+           " 0 R] /ToUnicode " + std::to_string(nums.tounicode_obj) + " 0 R >> endobj\n";
   }
 
   const size_t xref_offset = pdf.size();

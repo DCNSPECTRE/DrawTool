@@ -5,6 +5,10 @@ import { geometryStore } from "@/engine/geometryStore";
 import { buildEdrawSavePayload } from "@/engine/projectSerializer";
 import { decodeShadeBuffer, encodeShadeBuffer, type ShadedMesh2D } from "@/engine/shadeDecoder";
 import {
+  parseTitleBlockTemplate,
+  serializeTitleBlockTemplate,
+} from "@/engine/titleBlockEngine";
+import {
   clearSpatialIndexCache,
   deleteSpatialIndexForView,
   getSpatialIndexForView,
@@ -359,5 +363,221 @@ describe("Phase 11 — PDF export, Hatch geometry/routing & 250MB Perf Sweep", (
       message: "Meshing…",
     });
     expect(useViewportStore.getState().activeProjectionJobId).toBe(77);
+  });
+
+  it("emits clipRectMm, propagates titleBlock bold default & generalFont, unclamps custom table title, and scales model-mode dimensions", () => {
+    const store = useDocumentStore.getState();
+    store.resetForTests();
+    const generalFont = "'Times New Roman', Georgia, serif";
+    store.updateTextStyleDefault("general", { fontFamily: generalFont });
+    store.updateTextStyleDefault("titleBlock", { bold: true });
+
+    const baseDoc = useDocumentStore.getState().doc;
+    const sheet = baseDoc.sheets[0];
+    const baseView = baseDoc.views[0];
+
+    // Round-trip title block template with field omitting bold so default bold:true propagates
+    const sanitizedTb = parseTitleBlockTemplate(
+      serializeTitleBlockTemplate({
+        ...sheet.titleBlock,
+        fields: [
+          {
+            key: "tb_inherit_bold",
+            templateText: "INHERIT BOLD TEST",
+            xMm: 10,
+            yMm: 10,
+            fontSizeMm: 4,
+            align: "left",
+          },
+        ],
+        rightColumn: {
+          enabled: true,
+          widthMm: 80,
+          bottomOffsetMm: 60,
+          sections: [
+            {
+              id: "rcol-sec-1",
+              title: "NOTES HEADER",
+              bodyText: "BODY LINE ONE",
+              heightWeight: 1,
+              visible: true,
+              showHeader: true,
+            },
+          ],
+        },
+      })
+    );
+    expect(sanitizedTb.fields[0].bold).toBeUndefined();
+
+    const docWithAll = {
+      ...baseDoc,
+      sheets: [{ ...sheet, titleBlock: sanitizedTb }],
+      bomTables: [
+        {
+          id: "bom-p11",
+          sheetId: sheet.id,
+          originMm: { x: 20, y: 20 },
+          rows: [
+            {
+              itemNumber: 1,
+              xcafNodeId: 1,
+              partNumber: "PN-100",
+              description: "Bracket",
+              material: "Steel",
+              quantity: 2,
+              massKg: 1.5,
+              customProperties: {},
+            },
+          ],
+        },
+      ],
+      customTables: [
+        {
+          id: "ct-p11",
+          sheetId: sheet.id,
+          title: "CUSTOM TITLE BANNER",
+          originMm: { x: 120, y: 20 },
+          fontSizeMm: 4.0,
+          columns: [
+            { id: "c1", header: "COL A", widthMm: 30 },
+            { id: "c2", header: "COL B", widthMm: 30 },
+          ],
+          rows: [["Val A", "Val B"]],
+        },
+      ],
+      scaleBars: [
+        {
+          id: "sb-p11",
+          sheetId: sheet.id,
+          originMm: { x: 20, y: 120 },
+          widthMm: 60,
+          heightMm: 5,
+          divisions: 4,
+          units: "mm" as const,
+          style: "alternating" as const,
+        },
+      ],
+      compasses: [
+        {
+          id: "cmp-p11",
+          sheetId: sheet.id,
+          originMm: { x: 90, y: 120 },
+          radiusMm: 10,
+          rotationDeg: 0,
+          style: "north_arrow" as const,
+          label: "N",
+        },
+      ],
+      projectionSymbols: [
+        {
+          id: "ps-p11",
+          sheetId: sheet.id,
+          standard: "third_angle" as const,
+          positionMm: { x: 140, y: 120 },
+          sizeMm: 12,
+          showLabel: true,
+        },
+      ],
+      revisionClouds: [
+        {
+          id: "rc-p11",
+          sheetId: sheet.id,
+          layerId: 0,
+          p0: { x: 20, y: 160 },
+          p1: { x: 60, y: 190 },
+          label: "REV A",
+        },
+      ],
+      views: [
+        ...baseDoc.views,
+        {
+          ...baseView,
+          id: 901,
+          parentViewId: baseView.id,
+          kind: "section_full" as const,
+          label: "A",
+          name: "Section A-A",
+          cuttingPlanePolyline: [
+            { x: 0, y: 0 },
+            { x: 1000, y: 0 },
+          ],
+        },
+        {
+          ...baseView,
+          id: 902,
+          parentViewId: baseView.id,
+          kind: "detail" as const,
+          label: "B",
+          name: "Detail B",
+          detailCenterMm: { x: 500, y: 500 },
+          detailRadiusMm: 200,
+        },
+      ],
+      dimensions: [
+        {
+          id: "dim-model-p11",
+          viewId: baseView.id,
+          sheetId: sheet.id,
+          layerId: 0,
+          kind: "linear" as const,
+          anchorsMm: [
+            { x: 0, y: 0 },
+            { x: 1000, y: 0 },
+          ],
+          textPositionMm: { x: 500, y: 100 },
+          measuredValueMm: 1000,
+        },
+      ],
+    };
+
+    const sheetPayload = buildExportOverlayPayload(docWithAll, {
+      mode: "sheet",
+      activeSheetId: sheet.id,
+      activeViewId: baseView.id,
+      modelBbox2d: [0, 0, 5000, 3000],
+    });
+
+    const tbText = sheetPayload.texts.find((t) => t.text === "INHERIT BOLD TEST");
+    expect(tbText?.bold).toBe(true);
+
+    const rcolHdr = sheetPayload.texts.find((t) => t.text === "NOTES HEADER");
+    const rcolBody = sheetPayload.texts.find((t) => t.text === "BODY LINE ONE");
+    expect(rcolHdr?.vAlign).toBe("middle");
+    expect(rcolHdr?.clipRectMm).toBeDefined();
+    expect(rcolBody?.clipRectMm).toBeDefined();
+
+    const bomCell = sheetPayload.texts.find((t) => t.text === "PN-100");
+    expect(bomCell?.clipRectMm).toBeDefined();
+
+    const ctTitle = sheetPayload.texts.find((t) => t.text === "CUSTOM TITLE BANNER");
+    const ctCell = sheetPayload.texts.find((t) => t.text === "Val A");
+    expect(ctTitle?.vAlign).toBe("middle");
+    expect(ctTitle?.heightMm).toBeCloseTo(4.0 * 1.18, 4);
+    expect(ctTitle?.clipRectMm).toBeDefined();
+    expect(ctCell?.clipRectMm).toBeDefined();
+
+    // Scale bar, compass, projection symbol, revision cloud, and callouts inherit generalFont
+    expect(sheetPayload.texts.find((t) => t.text === "N")?.fontFamily).toBe(generalFont);
+    expect(sheetPayload.texts.find((t) => t.text === "REV A")?.fontFamily).toBe(generalFont);
+    expect(sheetPayload.texts.some((t) => t.text.includes("A") && t.fontFamily === generalFont)).toBe(true);
+    expect(sheetPayload.texts.some((t) => t.text.includes("B") && t.fontFamily === generalFont)).toBe(true);
+    expect(
+      sheetPayload.texts.some(
+        (t) => (t.text.includes("ANGLE") || t.text.includes("3RD")) && t.fontFamily === generalFont
+      )
+    ).toBe(true);
+    expect(
+      sheetPayload.texts.some((t) => t.text === "0" && t.fontFamily === generalFont)
+    ).toBe(true);
+
+    // Model-mode dimensions use proportional model height instead of raw sheet 2.5 mm
+    const modelPayload = buildExportOverlayPayload(docWithAll, {
+      mode: "model",
+      activeViewId: baseView.id,
+      modelBbox2d: [0, 0, 5000, 3000],
+    });
+    const modelDimText = modelPayload.texts.find((t) => t.text.includes("1000"));
+    expect(modelDimText).toBeDefined();
+    expect((modelDimText?.heightMm ?? 0) > 10).toBe(true);
   });
 });

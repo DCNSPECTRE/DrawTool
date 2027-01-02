@@ -1033,6 +1033,7 @@ export interface VectorExportText {
   fontFamily?: string;
   bold?: boolean;
   italic?: boolean;
+  clipRectMm?: [number, number, number, number];
 }
 
 export interface VectorExportImage {
