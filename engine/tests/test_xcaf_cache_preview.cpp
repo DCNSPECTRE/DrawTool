@@ -1811,10 +1811,10 @@ int main() {
             {{"id", 0}, {"name", "Default"}, {"visible", true}, {"lineweightMm", 0.25}, {"linetype", "Continuous"}, {"opacity", 1.0}},
         })},
         {"texts", nlohmann::json::array({
-            {{"x", 20.0}, {"y", 180.0}, {"text", "Sans Reg \xC3\x98" "25 \xC2\xB1" "0.1 \xE2\x89\xA4 0.5 \xCE\xA9 \xE2\x8C\x96"}, {"heightMm", 4.0}, {"fontFamily", "Liberation Sans"}, {"bold", false}, {"italic", false}, {"vAlign", "middle"}, {"rgba", 0xFF000000u}, {"clipRectMm", nlohmann::json::array({10.0, 10.0, 50.0, 10.0})}},
-            {{"x", 20.0}, {"y", 165.0}, {"text", "Serif Bold"}, {"heightMm", 4.5}, {"fontFamily", "Liberation Serif"}, {"bold", true}, {"italic", false}, {"rgba", 0xFF000000u}},
-            {{"x", 20.0}, {"y", 150.0}, {"text", "Mono Italic"}, {"heightMm", 4.0}, {"fontFamily", "Liberation Mono"}, {"bold", false}, {"italic", true}, {"rgba", 0xFF000000u}},
-            {{"x", 20.0}, {"y", 135.0}, {"text", "DejaVu BoldItalic"}, {"heightMm", 4.0}, {"fontFamily", "DejaVu Sans"}, {"bold", true}, {"italic", true}, {"rgba", 0xFF000000u}},
+            {{"x", 20.0}, {"y", 180.0}, {"text", "Sans Reg \xC3\x98" "25 \xC2\xB1" "0.1 \xE2\x89\xA4 0.5 \xCE\xA9 \xE2\x8C\x96"}, {"heightMm", 4.0}, {"fontFamily", "Arial, Helvetica, sans-serif"}, {"bold", false}, {"italic", false}, {"vAlign", "middle"}, {"rgba", 0xFF000000u}, {"clipRectMm", nlohmann::json::array({10.0, 10.0, 50.0, 10.0})}},
+            {{"x", 20.0}, {"y", 165.0}, {"text", "Serif Bold"}, {"heightMm", 4.5}, {"fontFamily", "'Times New Roman', Georgia, serif"}, {"bold", true}, {"italic", false}, {"rgba", 0xFF000000u}},
+            {{"x", 20.0}, {"y", 150.0}, {"text", "Mono Italic"}, {"heightMm", 4.0}, {"fontFamily", "'Courier New', Courier, monospace"}, {"bold", false}, {"italic", true}, {"rgba", 0xFF000000u}},
+            {{"x", 20.0}, {"y", 135.0}, {"text", "Alt BoldItalic"}, {"heightMm", 4.0}, {"fontFamily", "DejaVu Sans, Georgia, sans-serif"}, {"bold", true}, {"italic", true}, {"rgba", 0xFF000000u}},
         })},
         {"pdfOptions", {{"quality", "high"}, {"compress", false}, {"includeShading", false}}},
     };
@@ -1830,10 +1830,16 @@ int main() {
     CHECK(pf_text.find("/ToUnicode") != std::string::npos);
     CHECK(pf_text.find("/W [") != std::string::npos);
     CHECK(pf_text.find("re W n") != std::string::npos);
+    CHECK(pf_text.find("/E1 ") != std::string::npos);
+    CHECK(pf_text.find("/E2 ") != std::string::npos);
+    CHECK(pf_text.find("/E3 ") != std::string::npos);
+    CHECK(pf_text.find("/E4 ") != std::string::npos);
+#if !defined(__APPLE__) && !defined(_WIN32)
     CHECK(pf_text.find("LiberationSans") != std::string::npos);
     CHECK(pf_text.find("LiberationSerif") != std::string::npos);
     CHECK(pf_text.find("LiberationMono") != std::string::npos);
     CHECK(pf_text.find("DejaVuSans") != std::string::npos);
+#endif
 
     // Validate every non-free xref entry points directly to "<obj_num> 0 obj "
     const size_t xref_pos = pf_text.rfind("xref\n0 ");

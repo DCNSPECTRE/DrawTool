@@ -1059,20 +1059,21 @@ bool findSystemTrueType(const std::string& family_name,
 
   bool found = false;
   if (toLowerTrim(actual_utf8) == toLowerTrim(family_name)) {
-    const DWORD sz = GetFontData(hdc, 0, 0, nullptr, 0);
-    if (sz != GDI_ERROR && sz >= 12u && sz <= kMaxFontFileBytes) {
+    auto tryReadTable = [&](DWORD table_tag) -> bool {
+      const DWORD sz = GetFontData(hdc, table_tag, 0, nullptr, 0);
+      if (sz == GDI_ERROR || sz < 12u || sz > kMaxFontFileBytes) return false;
       std::vector<uint8_t> raw(sz);
-      const DWORD got = GetFontData(hdc, 0, 0, raw.data(), sz);
-      if (got == sz) {
-        auto ttf = extractTtfFromBuffer(raw, "", family_name, want_bold, want_italic);
-        if (!ttf.empty()) {
-          out.cache_key = "win:" + toLowerTrim(actual_utf8) +
-                          (want_bold ? ":b" : ":r") + (want_italic ? "i" : "n");
-          out.ttf = std::move(ttf);
-          found = true;
-        }
-      }
-    }
+      const DWORD got = GetFontData(hdc, table_tag, 0, raw.data(), sz);
+      if (got != sz) return false;
+      auto ttf = extractTtfFromBuffer(raw, "", family_name, want_bold, want_italic);
+      if (ttf.empty()) return false;
+      out.cache_key = "win:" + toLowerTrim(actual_utf8) +
+                      (want_bold ? ":b" : ":r") + (want_italic ? "i" : "n");
+      out.ttf = std::move(ttf);
+      return true;
+    };
+    // Try standalone TTF first (0), then full TTC collection ('ttcf' little-endian DWORD)
+    found = tryReadTable(0) || tryReadTable(0x66637474u);
   }
 
   SelectObject(hdc, old_obj);
