@@ -15,8 +15,11 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <cerrno>
+#include <csignal>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -24,6 +27,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -37,11 +41,24 @@ namespace drawtool {
 namespace {
 
 struct EngineState {
+  static constexpr size_t kMaxResidentModels = 2;
   ImporterRegistry registry;
   std::unordered_map<std::string, CachedScene> loaded_caches;
   std::unordered_map<std::string, std::shared_ptr<XcafScene>> live_scenes;
+  std::list<std::string> lru_order;
   std::atomic<bool> cancel_flag{false};
   std::atomic<uint64_t> active_job_id{0};
+
+  void touchLru(const std::string& key) {
+    lru_order.remove(key);
+    lru_order.push_front(key);
+    while (lru_order.size() > kMaxResidentModels) {
+      const std::string victim = std::move(lru_order.back());
+      lru_order.pop_back();
+      live_scenes.erase(victim);
+      loaded_caches.erase(victim);
+    }
+  }
 };
 
 class LocalTransport {
@@ -90,8 +107,12 @@ class LocalTransport {
     }
     return true;
 #else
-    client_fd_ = ::accept(listen_fd_, nullptr, nullptr);
-    return client_fd_ >= 0;
+    for (;;) {
+      client_fd_ = ::accept(listen_fd_, nullptr, nullptr);
+      if (client_fd_ >= 0) return true;
+      if (errno == EINTR) continue;
+      return false;
+    }
 #endif
   }
 
@@ -112,6 +133,7 @@ class LocalTransport {
       done += chunk;
 #else
       ssize_t n = ::recv(client_fd_, dst + done, len - done, 0);
+      if (n < 0 && errno == EINTR) continue;
       if (n <= 0) return false;
       done += static_cast<size_t>(n);
 #endif
@@ -132,6 +154,7 @@ class LocalTransport {
       done += chunk;
 #else
       ssize_t n = ::send(client_fd_, src + done, len - done, 0);
+      if (n < 0 && errno == EINTR) continue;
       if (n <= 0) return false;
       done += static_cast<size_t>(n);
 #endif
@@ -269,6 +292,9 @@ void sendProgress(LocalTransport& transport,
 }  // namespace
 
 int runIpcServer(const std::string& endpoint) {
+#ifndef _WIN32
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
   const std::string ctl_endpoint = endpoint + "-ctl";
   EngineState state;
   std::atomic<bool> ctl_stop{false};
@@ -366,9 +392,14 @@ int runIpcServer(const std::string& endpoint) {
           break;
         }
 
+        state.active_job_id.store(req_id, std::memory_order_relaxed);
+        state.cancel_flag.store(false, std::memory_order_relaxed);
+        sendProgress(transport, req_id, "import", 0.0f, "Hashing model file...");
+
         std::array<uint8_t, 32> sha_bytes{};
         std::string sha_hex;
         if (!computeFileSha256(opts.source_path, sha_bytes, sha_hex)) {
+          state.active_job_id.store(0, std::memory_order_relaxed);
           sendError(transport, req_id, -3, "Failed to hash input model file");
           break;
         }
@@ -405,6 +436,8 @@ int runIpcServer(const std::string& endpoint) {
 
         if (auto it = state.loaded_caches.find(cache_path_str);
             it != state.loaded_caches.end()) {
+          state.touchLru(cache_path_str);
+          state.active_job_id.store(0, std::memory_order_relaxed);
           sendLoadedFromCached(it->second);
           break;
         }
@@ -414,6 +447,8 @@ int runIpcServer(const std::string& endpoint) {
           if (cached.ok) {
             auto [it, _] =
                 state.loaded_caches.insert_or_assign(cache_path_str, std::move(cached.scene));
+            state.touchLru(cache_path_str);
+            state.active_job_id.store(0, std::memory_order_relaxed);
             sendLoadedFromCached(it->second);
             break;
           }
@@ -421,9 +456,24 @@ int runIpcServer(const std::string& endpoint) {
 
         opts.precomputed_sha256 = sha_bytes;
         opts.precomputed_sha256_hex = sha_hex;
+        auto last_imp_time = std::chrono::steady_clock::now();
+        float last_imp_pct = -10.0f;
+        opts.on_progress = [&](float pct, const std::string& pmsg) {
+          const auto now = std::chrono::steady_clock::now();
+          const auto dt_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now - last_imp_time)
+                  .count();
+          if (dt_ms >= 100 || (pct - last_imp_pct) >= 5.0f || pct >= 99.0f) {
+            last_imp_time = now;
+            last_imp_pct = pct;
+            sendProgress(transport, req_id, "import", pct, pmsg);
+          }
+        };
 
         auto imported = state.registry.importFile(opts);
         if (!imported.ok) {
+          state.active_job_id.store(0, std::memory_order_relaxed);
           sendError(transport, req_id, -3, imported.error_message);
           break;
         }
@@ -435,6 +485,7 @@ int runIpcServer(const std::string& endpoint) {
         CachedScene cached_scene;
         auto written = writeSceneCache(imported.scene, cache_path, cw, &cached_scene);
         if (!written.ok) {
+          state.active_job_id.store(0, std::memory_order_relaxed);
           sendError(transport, req_id, -4, written.error_message);
           break;
         }
@@ -445,6 +496,8 @@ int runIpcServer(const std::string& endpoint) {
 
         auto [it, _] =
             state.loaded_caches.insert_or_assign(cache_path_str, std::move(cached_scene));
+        state.touchLru(cache_path_str);
+        state.active_job_id.store(0, std::memory_order_relaxed);
         sendLoadedFromCached(it->second);
         break;
       }
@@ -469,6 +522,7 @@ int runIpcServer(const std::string& endpoint) {
         const uint32_t ic = h.instance_count;
         const uint32_t ec = h.edge_count;
         state.loaded_caches[cache_path_str] = std::move(cached.scene);
+        state.touchLru(cache_path_str);
 
         flatbuffers::FlatBufferBuilder fbb(1024);
         auto loaded = ipc::CreateModelLoadedResponseDirect(
@@ -498,9 +552,12 @@ int runIpcServer(const std::string& endpoint) {
                    .emplace(cache_path_str, std::move(cached.scene))
                    .first;
         }
+        state.touchLru(cache_path_str);
 
         state.active_job_id.store(req_id, std::memory_order_relaxed);
         state.cancel_flag.store(false, std::memory_order_relaxed);
+        // Emit immediate 0% ProgressEvent with real req_id so frontend cancel targets the active job
+        sendProgress(transport, req_id, "project", 0.0f, "Starting projection...");
 
         ProjectionOptions popts;
         popts.view_id = req->view_id();
@@ -582,6 +639,19 @@ int runIpcServer(const std::string& endpoint) {
           if (!popts.meta_json_path.empty()) {
             re_opts.meta_json_path = popts.meta_json_path;
           }
+          std::array<uint8_t, 32> hdr_sha{};
+          std::copy(std::begin(it->second.header.source_sha256),
+                    std::end(it->second.header.source_sha256),
+                    hdr_sha.begin());
+          static const char kHex[] = "0123456789abcdef";
+          std::string hdr_hex;
+          hdr_hex.reserve(64);
+          for (uint8_t b : hdr_sha) {
+            hdr_hex.push_back(kHex[(b >> 4) & 0xF]);
+            hdr_hex.push_back(kHex[b & 0xF]);
+          }
+          re_opts.precomputed_sha256 = hdr_sha;
+          re_opts.precomputed_sha256_hex = std::move(hdr_hex);
           auto re = state.registry.importFile(re_opts);
           if (re.ok) {
             live_scene_ptr = std::make_shared<XcafScene>(std::move(re.scene));

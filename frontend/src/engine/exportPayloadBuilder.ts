@@ -8,6 +8,7 @@ import type {
   VectorExportArc,
   VectorExportCircle,
   VectorExportDxfOptions,
+  VectorExportImage,
   VectorExportLayerConfig,
   VectorExportLine,
   VectorExportOverlayPayload,
@@ -37,7 +38,7 @@ import {
 } from "./annotationSymbols";
 import { buildLeaderNoteGeometry, buildRevisionCloudGeometry } from "./annotationGeometry";
 import { buildBreakLinesGeometry, buildDetailCalloutGeometry, buildSectionCalloutGeometry } from "./derivedViewGeometry";
-import { buildDimensionGeometry, resolveDimensionTextAngleDeg } from "./dimensionGeometry";
+import { buildDimensionGeometry, formatDimensionLabel, resolveDimensionTextAngleDeg } from "./dimensionGeometry";
 import { generateHatchLines } from "./hatchGeometry";
 import { buildCompassGeometry, buildScaleBarGeometry } from "./sheetAnnotationsGeometry";
 import {
@@ -51,7 +52,7 @@ import {
   type SheetRectMm,
 } from "./sheetLayout";
 import { computeWrappedCustomTableLayout } from "./tableClipboard";
-import { svgPathToPolylines } from "./titleBlockEngine";
+import { svgPathToStyledPolylines } from "./titleBlockEngine";
 import { formatScaleRatio } from "./viewPresets";
 
 export interface BuildExportOverlayOptions {
@@ -62,14 +63,47 @@ export interface BuildExportOverlayOptions {
   viewBboxes?: Map<number, [number, number, number, number]>;
   pdfOptions?: VectorExportPdfOptions;
   dxfOptions?: VectorExportDxfOptions;
+  images?: VectorExportImage[];
 }
 
-const COLOR_DARK = 0xff0f172a;
-const COLOR_MUTED = 0xff334155;
-const COLOR_ACCENT = 0xff0369a1;
+const COLOR_DARK = 0xff2a170f;   // #0f172a in ABGR packed RGBA
+const COLOR_MUTED = 0xff554133;  // #334155 in ABGR packed RGBA
+const COLOR_ACCENT = 0xffa16903; // #0369a1 in ABGR packed RGBA
+const COLOR_WHITE = 0xffffffff;
 const COLOR_SECTION = 0xff1673f9; // #f97316 in ABGR packed RGBA
 const COLOR_DETAIL = 0xfff755a8;  // #a855f7 in ABGR packed RGBA
 const COLOR_BREAK = 0xff08b3ea;   // #eab308 in ABGR packed RGBA
+const MONO_FONT_STACK = "ui-monospace, SFMono-Regular, Menlo, monospace";
+
+function sampleCatmullRom(pts: readonly Point2DMm[], segmentsPerSpan = 8): Point2DMm[] {
+  if (pts.length < 3) return [...pts];
+  const out: Point2DMm[] = [pts[0]];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    for (let s = 1; s <= segmentsPerSpan; s++) {
+      const t = s / segmentsPerSpan;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const x =
+        0.5 *
+        (2 * p1.x +
+          (-p0.x + p2.x) * t +
+          (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 +
+          (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3);
+      const y =
+        0.5 *
+        (2 * p1.y +
+          (-p0.y + p2.y) * t +
+          (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 +
+          (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3);
+      out.push({ x, y });
+    }
+  }
+  return out;
+}
 
 function expandHiddenNodesTransitively(
   nodes: readonly XcafTreeNode[],
@@ -138,7 +172,7 @@ function rectToPolyline(x: number, y: number, w: number, h: number): Array<[numb
 function buildViewCaptionLine1(kind: string, name: string, label?: string): string {
   const lbl = (label ?? "").trim();
   if (kind === "detail") return lbl ? `DETAIL ${lbl}` : (name || "DETAIL").toUpperCase();
-  if (kind.startsWith("section")) return lbl ? `SECTION ${lbl}-${lbl}` : (name || "SECTION").toUpperCase();
+  if (kind.startsWith("section")) return `SECTION ${lbl || "A"}-${lbl || "A"}`;
   return (name || lbl || "VIEW").toUpperCase();
 }
 
@@ -150,9 +184,16 @@ export function buildExportOverlayPayload(
   const activeSheet =
     doc.sheets.find((s) => s.id === (options?.activeSheetId ?? doc.activeSheetId)) ??
     doc.sheets[0];
+  const sheetViews =
+    mode === "sheet" && activeSheet
+      ? doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed)
+      : [];
+  const requestedViewId = options?.activeViewId ?? doc.activeViewId;
   const activeView =
-    doc.views.find((v) => v.id === (options?.activeViewId ?? doc.activeViewId)) ??
-    doc.views[0];
+    mode === "sheet" && activeSheet
+      ? sheetViews.find((v) => v.id === requestedViewId) ?? sheetViews[0]
+      : doc.views.find((v) => v.id === requestedViewId) ?? doc.views[0];
+  const activeSheetViewIds = new Set<number>(sheetViews.map((v) => v.id));
 
   const layers: VectorExportLayerConfig[] = Object.values(doc.layers)
     .sort((a, b) => a.id - b.id)
@@ -181,6 +222,7 @@ export function buildExportOverlayPayload(
   let sheetLayout: SheetLayoutGeometry | undefined;
   let viewTransform: VectorExportViewTransform | undefined;
   const extraViews: NonNullable<VectorExportOverlayPayload["extraViews"]> = [];
+  const viewClipIndexMap = new Map<number, number>();
   const viewTransformMap = new Map<
     number,
     {
@@ -196,16 +238,43 @@ export function buildExportOverlayPayload(
   let originY = 0;
   let scale = 1;
 
+  const pushTextHalo = (
+    cx: number,
+    cy: number,
+    textStr: string,
+    heightMm: number,
+    rotDeg: number,
+    align: "left" | "center" | "right",
+    layerId: number
+  ) => {
+    const w = Math.max(heightMm * 0.8, textStr.length * heightMm * 0.62) + heightMm * 0.5;
+    const h = heightMm * 1.25;
+    const x0 = align === "center" ? -w * 0.5 : align === "right" ? -w : -heightMm * 0.2;
+    const x1 = x0 + w;
+    const y0 = -h * 0.5;
+    const y1 = h * 0.5;
+    const rad = (rotDeg * Math.PI) / 180;
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const rpt = (lx: number, ly: number): [number, number] => [cx + lx * c - ly * s, cy + lx * s + ly * c];
+    polygons.push({
+      points: [rpt(x0, y0), rpt(x1, y0), rpt(x1, y1), rpt(x0, y1)],
+      fillRgba: COLOR_WHITE,
+      strokeRgba: null,
+      layerId,
+    });
+  };
+
   const buildViewExportTransform = (
     v: (typeof doc.views)[number],
     vtOrigin: Point2DMm,
     vtScale: number,
-    clipRectMm: [number, number, number, number],
-    vr: SheetRectMm,
-    pivotMm: Point2DMm
+    clipRectMm: [number, number, number, number] | undefined,
+    vr: SheetRectMm | undefined,
+    pivotMm: Point2DMm | undefined
   ): VectorExportViewTransform => {
-    const isCircularDetail = v.kind === "detail" && v.detailBoundaryStyle !== "rectangle";
-    const clipCircleMm: [number, number, number] | undefined = isCircularDetail
+    const isCircularDetail = vr !== undefined && v.kind === "detail" && v.detailBoundaryStyle !== "rectangle";
+    const clipCircleMm: [number, number, number] | undefined = isCircularDetail && vr
       ? [vr.x + vr.width * 0.5, vr.y + vr.height * 0.5, Math.min(vr.width, vr.height) * 0.5]
       : undefined;
     const perViewHidden =
@@ -224,9 +293,9 @@ export function buildExportOverlayPayload(
       originMm: [vtOrigin.x, vtOrigin.y],
       scale: vtScale,
       rotationDeg: v.rotationDeg ?? 0,
-      rotCenterMm: [pivotMm.x, pivotMm.y],
+      ...(pivotMm ? { rotCenterMm: [pivotMm.x, pivotMm.y] } : {}),
       displayStyle: v.displayStyle ?? "wireframe_color",
-      clipRectMm,
+      ...(clipRectMm ? { clipRectMm } : {}),
       ...(clipCircleMm ? { clipCircleMm } : {}),
       ...(perViewHidden && perViewHidden.length > 0 ? { hiddenNodeIds: perViewHidden } : {}),
       ...(nLayer ? { nodeLayerOverrides: nLayer } : {}),
@@ -238,6 +307,20 @@ export function buildExportOverlayPayload(
       ...(nDisplay ? { nodeDisplayStyleOverrides: nDisplay } : {}),
     };
   };
+
+  if (mode === "model" && activeView) {
+    const modelBbox = options?.viewBboxes?.get(activeView.id) ?? options?.modelBbox2d;
+    const pivotMm = modelBbox ? getViewPivotMm(activeView, modelBbox) : undefined;
+    viewTransform = buildViewExportTransform(
+      activeView,
+      { x: 0, y: 0 },
+      1.0,
+      undefined,
+      undefined,
+      pivotMm
+    );
+    viewClipIndexMap.set(activeView.id, 0);
+  }
 
   if (mode === "sheet" && activeSheet) {
     const layout = computeSheetLayout(activeSheet, doc, activeView);
@@ -254,27 +337,25 @@ export function buildExportOverlayPayload(
       sheetName: activeSheet.name,
     };
 
-    const sheetViews = doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
-    const viewRects = computeViewSheetRects(
-      layout,
-      sheetViews.length > 0 ? sheetViews : activeView ? [activeView] : []
-    );
+    const viewRects = computeViewSheetRects(layout, sheetViews);
     const vr = (activeView ? viewRects.get(activeView.id) : undefined) ?? layout.viewportRect;
-    const vt = computeSheetViewportTransform(layout, activeView, options?.modelBbox2d, vr);
+    const primaryBbox = activeView ? (options?.viewBboxes?.get(activeView.id) ?? options?.modelBbox2d) : options?.modelBbox2d;
+    const vt = computeSheetViewportTransform(layout, activeView, primaryBbox, vr);
     originX = vt.originMm.x;
     originY = vt.originMm.y;
     scale = vt.scale;
 
     if (activeView) {
-      const pivotMm = getViewPivotMm(activeView, options?.modelBbox2d);
+      const pivotMm = primaryBbox ? getViewPivotMm(activeView, primaryBbox) : undefined;
       viewTransform = buildViewExportTransform(activeView, vt.originMm, vt.scale, vt.clipRectMm, vr, pivotMm);
+      viewClipIndexMap.set(activeView.id, 0);
       viewTransformMap.set(activeView.id, {
         originX,
         originY,
         scale,
         rect: vr,
         rotationDeg: activeView.rotationDeg ?? 0,
-        pivotMm,
+        pivotMm: pivotMm ?? getViewPivotMm(activeView, primaryBbox),
       });
     } else {
       viewTransform = {
@@ -290,7 +371,7 @@ export function buildExportOverlayPayload(
       const svRect = viewRects.get(sv.id) ?? layout.viewportRect;
       const svBbox = options?.viewBboxes?.get(sv.id);
       const svVt = computeSheetViewportTransform(layout, sv, svBbox, svRect);
-      const svPivot = getViewPivotMm(sv, svBbox);
+      const svPivot = svBbox ? getViewPivotMm(sv, svBbox) : undefined;
       if (!activeView || sv.id !== activeView.id) {
         viewTransformMap.set(sv.id, {
           originX: svVt.originMm.x,
@@ -298,9 +379,10 @@ export function buildExportOverlayPayload(
           scale: svVt.scale,
           rect: svRect,
           rotationDeg: sv.rotationDeg ?? 0,
-          pivotMm: svPivot,
+          pivotMm: svPivot ?? getViewPivotMm(sv, svBbox),
         });
         if (sv.ed2dPath) {
+          viewClipIndexMap.set(sv.id, 1 + extraViews.length);
           extraViews.push({
             ed2dPath: sv.ed2dPath,
             viewTransform: buildViewExportTransform(sv, svVt.originMm, svVt.scale, svVt.clipRectMm, svRect, svPivot),
@@ -310,7 +392,7 @@ export function buildExportOverlayPayload(
     }
 
     const sheetLayerId = 0;
-    // Border (viewport boundary is hover-only and NOT permanently drawn on export; clipRectMm still clips model geometry)
+    // Border (viewport boundary is hover-only unless sv.showBorder is true; clipRectMm still clips model geometry)
     polylines.push({
       points: rectToPolyline(
         layout.borderRect.x,
@@ -321,7 +403,7 @@ export function buildExportOverlayPayload(
       closed: true,
       rgba: COLOR_DARK,
       layerId: sheetLayerId,
-      lineweightMm: 0.5,
+      lineweightMm: layout.outerBorderLineweightMm,
       linetype: "Continuous",
     });
     if (layout.zoneOuterFrameRect) {
@@ -335,7 +417,7 @@ export function buildExportOverlayPayload(
         closed: true,
         rgba: COLOR_DARK,
         layerId: sheetLayerId,
-        lineweightMm: 0.5,
+        lineweightMm: layout.outerBorderLineweightMm,
         linetype: "Continuous",
       });
     }
@@ -359,8 +441,10 @@ export function buildExportOverlayPayload(
         heightMm: zt.heightMm,
         rotationDeg: 0,
         align: zt.align,
+        vAlign: "middle",
         rgba: COLOR_MUTED,
         layerId: sheetLayerId,
+        fontFamily: MONO_FONT_STACK,
       });
     }
     // Centering marks (ISO 5457) & corner crop marks
@@ -377,6 +461,17 @@ export function buildExportOverlayPayload(
       });
     }
     if (!layout.omitTitleBlockOuterRect) {
+      polygons.push({
+        points: rectToPolyline(
+          layout.titleBlockRect.x,
+          layout.titleBlockRect.y,
+          layout.titleBlockRect.width,
+          layout.titleBlockRect.height
+        ),
+        fillRgba: COLOR_WHITE,
+        strokeRgba: null,
+        layerId: sheetLayerId,
+      });
       polylines.push({
         points: rectToPolyline(
           layout.titleBlockRect.x,
@@ -392,14 +487,12 @@ export function buildExportOverlayPayload(
       });
     }
     for (const tr of layout.titleBlockRects) {
-      if (tr.fillRgba !== undefined) {
-        polygons.push({
-          points: rectToPolyline(tr.x, tr.y, tr.width, tr.height),
-          fillRgba: tr.fillRgba,
-          strokeRgba: null,
-          layerId: sheetLayerId,
-        });
-      }
+      polygons.push({
+        points: rectToPolyline(tr.x, tr.y, tr.width, tr.height),
+        fillRgba: tr.fillRgba ?? COLOR_WHITE,
+        strokeRgba: null,
+        layerId: sheetLayerId,
+      });
       polylines.push({
         points: rectToPolyline(tr.x, tr.y, tr.width, tr.height),
         closed: true,
@@ -423,20 +516,30 @@ export function buildExportOverlayPayload(
     }
     if (layout.titleBlockLogo) {
       for (const pathD of layout.titleBlockLogo.paths) {
-        const logoPolys = svgPathToPolylines(
+        const logoPolys = svgPathToStyledPolylines(
           pathD,
           layout.titleBlockLogo.box,
           layout.titleBlockLogo.viewBox
         );
         for (const lp of logoPolys) {
-          polylines.push({
-            points: lp,
-            closed: false,
-            rgba: COLOR_DARK,
-            layerId: sheetLayerId,
-            lineweightMm: 0.25,
-            linetype: "Continuous",
-          });
+          if (lp.closed && lp.points.length >= 3) {
+            polygons.push({
+              points: lp.points,
+              fillRgba: COLOR_DARK,
+              strokeRgba: COLOR_DARK,
+              layerId: sheetLayerId,
+              lineweightMm: 0.18,
+            });
+          } else {
+            polylines.push({
+              points: lp.points,
+              closed: lp.closed,
+              rgba: COLOR_DARK,
+              layerId: sheetLayerId,
+              lineweightMm: 0.25,
+              linetype: "Continuous",
+            });
+          }
         }
       }
     }
@@ -446,10 +549,11 @@ export function buildExportOverlayPayload(
       const colStyle = resolveText("titleBlock", {
         fontFamily: activeSheet.titleBlock.defaultFontFamily,
       });
+      const colRgba = colStyle.colorRgba ?? COLOR_DARK;
       for (const sec of layout.rightColumnSections) {
         polygons.push({
           points: rectToPolyline(sec.box.x, sec.box.y, sec.box.width, sec.box.height),
-          fillRgba: 0xffffffff,
+          fillRgba: COLOR_WHITE,
           strokeRgba: null,
           layerId: sheetLayerId,
         });
@@ -495,10 +599,11 @@ export function buildExportOverlayPayload(
             heightMm: sec.headerText.heightMm,
             rotationDeg: 0,
             align: sec.headerText.align,
-            rgba: COLOR_DARK,
+            rgba: colRgba,
             layerId: sheetLayerId,
             fontFamily: sec.headerText.fontFamily ?? colStyle.fontFamily,
             bold: true,
+            italic: colStyle.italic,
           });
         }
         for (const bl of sec.bodyLines) {
@@ -509,22 +614,27 @@ export function buildExportOverlayPayload(
             heightMm: bl.heightMm,
             rotationDeg: 0,
             align: bl.align,
-            rgba: COLOR_DARK,
+            rgba: colRgba,
             layerId: sheetLayerId,
             fontFamily: bl.fontFamily ?? colStyle.fontFamily,
+            bold: colStyle.bold,
+            italic: colStyle.italic,
           });
         }
       }
     }
     for (const tt of layout.titleBlockTexts) {
       const ttStyle = resolveText("titleBlock", {
+        textStylePresetId: tt.textStylePresetId,
         fontFamily: tt.fontFamily ?? activeSheet.titleBlock.defaultFontFamily,
+        bold: tt.bold,
         italic: tt.italic,
       });
+      const fieldH = tt.heightMm || ttStyle.fontSizeMm;
       if (tt.label) {
         texts.push({
           x: tt.x,
-          y: tt.y + tt.heightMm + 1.0,
+          y: tt.y + fieldH + 1.0,
           text: tt.label,
           heightMm: Math.max(1.2, 1.5),
           rotationDeg: 0,
@@ -536,20 +646,20 @@ export function buildExportOverlayPayload(
         });
       }
       const splitLines = tt.text.replace(/\r\n/g, "\n").split("\n");
-      const stepMm = tt.heightMm * 1.55;
+      const stepMm = fieldH * 1.55;
       splitLines.forEach((ln, li) => {
         if (!ln.trim()) return;
         texts.push({
           x: tt.x,
           y: tt.y - li * stepMm,
           text: ln,
-          heightMm: tt.heightMm,
+          heightMm: fieldH,
           rotationDeg: 0,
           align: tt.align,
           rgba: tt.rgba ?? ttStyle.colorRgba ?? COLOR_DARK,
           layerId: sheetLayerId,
           fontFamily: ttStyle.fontFamily,
-          bold: tt.bold || ttStyle.bold,
+          bold: ttStyle.bold,
           italic: ttStyle.italic,
         });
       });
@@ -578,6 +688,19 @@ export function buildExportOverlayPayload(
       const x0 = bomGrid.x0;
       const yTop = bomGrid.yBottom + totalRows * rowH;
 
+      // White table backing + subtle header band fill
+      polygons.push({
+        points: rectToPolyline(x0, table.originMm.y, totalW, totalRows * rowH),
+        fillRgba: COLOR_WHITE,
+        strokeRgba: null,
+        layerId: sheetLayerId,
+      });
+      polygons.push({
+        points: rectToPolyline(x0, yTop - rowH, totalW, rowH),
+        fillRgba: 0xfffcfaf8,
+        strokeRgba: null,
+        layerId: sheetLayerId,
+      });
       polylines.push({
         points: rectToPolyline(x0, table.originMm.y, totalW, totalRows * rowH),
         closed: true,
@@ -593,13 +716,14 @@ export function buildExportOverlayPayload(
           y0: y,
           x1: x0 + totalW,
           y1: y,
-          rgba: COLOR_MUTED,
+          rgba: ri === 1 ? COLOR_DARK : COLOR_MUTED,
           layerId: sheetLayerId,
-          lineweightMm: 0.18,
+          lineweightMm: ri === 1 ? 0.30 : 0.18,
           linetype: "Continuous",
         });
       }
       let cx = x0;
+      const bomHeaderH = Math.max((table.fontSizeMm ?? bomStyle.fontSizeMm) * 1.1, 1.5);
       for (let ci = 0; ci < cols.length; ci++) {
         if (ci > 0) {
           lines.push({
@@ -617,7 +741,7 @@ export function buildExportOverlayPayload(
           x: cx + 1.5,
           y: yTop - rowH * 0.65,
           text: cols[ci].header,
-          heightMm: Math.max(table.fontSizeMm ? table.fontSizeMm * 1.1 : 2.6, 1.5),
+          heightMm: bomHeaderH,
           rotationDeg: 0,
           align: "left",
           rgba: bomRgba,
@@ -661,16 +785,31 @@ export function buildExportOverlayPayload(
     // On-sheet Custom Tables (shared wrapped multi-line layout)
     for (const table of doc.customTables) {
       if (table.sheetId !== activeSheet.id) continue;
+      const tblLayer = table.layerId ?? sheetLayerId;
+      if (!isLayerExportable(doc.layers[tblLayer])) continue;
       const tblStyle = resolveText("table", table);
       const tblRgba = tblStyle.colorRgba ?? COLOR_DARK;
       const tbl = computeWrappedCustomTableLayout({
         ...table,
         fontSizeMm: table.fontSizeMm ?? tblStyle.fontSizeMm,
       });
-      const tblLayer = table.layerId ?? sheetLayerId;
       const x0 = tbl.x0Mm;
       const padV = Math.max(1.1, tbl.fontSizeMm * 0.55);
 
+      polygons.push({
+        points: rectToPolyline(x0, tbl.yBottomMm, tbl.totalWidthMm, tbl.totalHeightMm),
+        fillRgba: COLOR_WHITE,
+        strokeRgba: null,
+        layerId: tblLayer,
+      });
+      if (tbl.showTitle && table.title) {
+        polygons.push({
+          points: rectToPolyline(x0, tbl.headerYTopMm, tbl.totalWidthMm, tbl.titleHeightMm),
+          fillRgba: 0xfff9f5f1, // #f1f5f9 in ABGR
+          strokeRgba: null,
+          layerId: tblLayer,
+        });
+      }
       polylines.push({
         points: rectToPolyline(x0, tbl.yBottomMm, tbl.totalWidthMm, tbl.totalHeightMm),
         closed: true,
@@ -718,6 +857,12 @@ export function buildExportOverlayPayload(
       });
       // Header cells (supports multi-row & merged headings)
       for (const cell of tbl.headerCells) {
+        polygons.push({
+          points: rectToPolyline(cell.xMm, cell.yTopMm - cell.heightMm, cell.widthMm, cell.heightMm),
+          fillRgba: cell.centered ? 0xfff7f2ee : 0xfffcfaf8, // #eef2f7 / #f8fafc in ABGR
+          strokeRgba: null,
+          layerId: tblLayer,
+        });
         polylines.push({
           points: rectToPolyline(cell.xMm, cell.yTopMm - cell.heightMm, cell.widthMm, cell.heightMm),
           closed: true,
@@ -776,7 +921,7 @@ export function buildExportOverlayPayload(
       }
     }
 
-    // Circular Detail borders & 2-line Inventor view captions with zone cross-references
+    // Circular Detail borders, optional rectangular view borders & 2-line Inventor view captions with zone cross-references
     const tb = activeSheet.titleBlock;
     for (const sv of sheetViews) {
       const svT = viewTransformMap.get(sv.id);
@@ -796,12 +941,21 @@ export function buildExportOverlayPayload(
           lineweightMm: 0.35,
           linetype: "Continuous",
         });
+      } else if (sv.showBorder === true) {
+        polylines.push({
+          points: rectToPolyline(vr.x, vr.y, vr.width, vr.height),
+          closed: true,
+          rgba: COLOR_MUTED,
+          layerId: sheetLayerId,
+          lineweightMm: 0.25,
+          linetype: "Continuous",
+        });
       }
       if (sv.showLabel !== false) {
         const labelOffX = sv.labelOffsetMm?.x ?? 0;
         const labelOffY = sv.labelOffsetMm?.y ?? 0;
         const capX = cx + labelOffX;
-        const capY = (isCircularDetail ? cy - r - 4.2 : vr.y - 4.2) + labelOffY;
+        const capY = (isCircularDetail ? cy - r - 5.0 : vr.y - 5.0) + labelOffY;
         const line1 = buildViewCaptionLine1(sv.kind, sv.name, sv.label);
         let zoneSuffix = "";
         if (sv.showZoneRef !== false && sv.parentViewId !== undefined) {
@@ -842,6 +996,7 @@ export function buildExportOverlayPayload(
             if (zRef) zoneSuffix = ` / ${zRef}`;
           }
         }
+        const capStyle = resolveText("general");
         texts.push({
           x: capX,
           y: capY,
@@ -851,16 +1006,19 @@ export function buildExportOverlayPayload(
           align: "center",
           rgba: COLOR_DARK,
           layerId: sheetLayerId,
+          fontFamily: capStyle.fontFamily,
+          bold: true,
         });
         texts.push({
           x: capX,
-          y: capY - 3.6,
+          y: capY - 3.8,
           text: `SCALE ${formatScaleRatio(sv.scale).replace(":", "/")}${zoneSuffix}`,
           heightMm: 2.4,
           rotationDeg: 0,
           align: "center",
           rgba: COLOR_MUTED,
           layerId: sheetLayerId,
+          fontFamily: capStyle.fontFamily,
         });
       }
     }
@@ -868,13 +1026,15 @@ export function buildExportOverlayPayload(
     // On-sheet Scale Bars
     for (const bar of doc.scaleBars) {
       if (bar.sheetId !== activeSheet.id) continue;
-      const geom = buildScaleBarGeometry(bar, activeView?.scale ?? 0.01);
+      const barView = bar.viewId !== undefined ? doc.views.find((v) => v.id === bar.viewId) : undefined;
+      const geom = buildScaleBarGeometry(bar, barView?.scale ?? activeView?.scale ?? 0.01);
       for (const r of geom.rects) {
         polygons.push({
           points: rectToPolyline(r.x, r.y, r.width, r.height),
-          fillRgba: r.filled ? COLOR_DARK : null,
+          fillRgba: r.filled ? COLOR_DARK : COLOR_WHITE,
           strokeRgba: COLOR_DARK,
           layerId: sheetLayerId,
+          lineweightMm: 0.25,
         });
       }
       for (const l of geom.lines) {
@@ -897,8 +1057,10 @@ export function buildExportOverlayPayload(
           heightMm: t.heightMm,
           rotationDeg: 0,
           align: t.align,
+          vAlign: "middle",
           rgba: COLOR_DARK,
           layerId: sheetLayerId,
+          bold: t.bold,
         });
       }
     }
@@ -933,9 +1095,10 @@ export function buildExportOverlayPayload(
       for (const pg of geom.polygons) {
         polygons.push({
           points: pg.points.map((p) => [p.x, p.y]),
-          fillRgba: pg.filled ? COLOR_DARK : null,
+          fillRgba: pg.filled ? COLOR_DARK : COLOR_WHITE,
           strokeRgba: COLOR_DARK,
           layerId: sheetLayerId,
+          lineweightMm: 0.25,
         });
       }
       for (const t of geom.texts) {
@@ -946,12 +1109,24 @@ export function buildExportOverlayPayload(
           heightMm: t.heightMm,
           rotationDeg: 0,
           align: t.align,
+          vAlign: "middle",
           rgba: COLOR_DARK,
           layerId: sheetLayerId,
+          bold: t.bold,
         });
       }
     }
   }
+
+  const belongsToExport = (viewId?: number, sheetId?: string): boolean => {
+    if (mode === "sheet" && activeSheet) {
+      if (sheetId && sheetId !== activeSheet.id) return false;
+      if (viewId !== undefined) return activeSheetViewIds.has(viewId);
+      return activeView !== undefined || sheetId === activeSheet.id;
+    }
+    if (viewId !== undefined && activeView) return viewId === activeView.id;
+    return true;
+  };
 
   // Transform model-space coordinates into output coordinates (sheet mm or model mm)
   const getVt = (viewId?: number) => {
@@ -972,7 +1147,17 @@ export function buildExportOverlayPayload(
   const txFor = (viewId?: number) => {
     const vt = getVt(viewId);
     return (p: Point2DMm): [number, number] => {
-      if (mode !== "sheet") return [vt.originX + p.x * vt.scale, vt.originY + p.y * vt.scale];
+      if (mode !== "sheet") {
+        const rad = (vt.rotationDeg * Math.PI) / 180;
+        if (Math.abs(rad) > 1e-6) {
+          const c = Math.cos(rad);
+          const s = Math.sin(rad);
+          const rx = p.x - vt.pivotMm.x;
+          const ry = p.y - vt.pivotMm.y;
+          return [vt.pivotMm.x + rx * c - ry * s, vt.pivotMm.y + rx * s + ry * c];
+        }
+        return [vt.originX + p.x * vt.scale, vt.originY + p.y * vt.scale];
+      }
       const out = modelToSheetPoint(
         p,
         { originMm: { x: vt.originX, y: vt.originY }, scale: vt.scale },
@@ -990,31 +1175,49 @@ export function buildExportOverlayPayload(
     const s = getVt(viewId).scale;
     return mode === "sheet" ? Math.max(2.0, rawMm * s) : Math.max(1.5, rawMm);
   };
+  const globalHiddenSet = new Set<number>(hiddenNodeIds);
 
   // Section cut-fill loops on all active sheet views (or active view in model mode)
   const cutTargetViews =
     mode === "sheet" && activeSheet
-      ? doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed)
+      ? sheetViews
       : activeView
       ? [activeView]
       : [];
   for (const cv of cutTargetViews) {
     if (!cv.cutLoops || cv.cutLoops.length === 0) continue;
     const cvTx = txFor(cv.id);
+    const cvClipIdx = viewClipIndexMap.get(cv.id);
     const cvScale = Math.max(getVt(cv.id).scale, 1e-4);
-    const hatchScale = mode === "sheet" ? Math.max(0.5, 2.5 / (3.5 * cvScale)) : 20.0;
+    const cvBbox = options?.viewBboxes?.get(cv.id) ?? options?.modelBbox2d;
+    const cvDiag = cvBbox ? Math.hypot(cvBbox[2] - cvBbox[0], cvBbox[3] - cvBbox[1]) : 3600;
+    const hatchScale =
+      mode === "sheet"
+        ? Math.max(0.05, 2.5 / (3.5 * cvScale))
+        : Math.max(0.15, cvDiag / 180);
     const pat =
       cv.zCut.cutFillHatchPattern === "CROSS"
         ? "ANSI32"
         : cv.zCut.cutFillHatchPattern;
+    const viewHiddenSet =
+      cv.hiddenNodeIds && cv.hiddenNodeIds.length > 0
+        ? new Set<number>(expandHiddenNodesTransitively(doc.xcafNodes, cv.hiddenNodeIds))
+        : null;
     for (const loop of cv.cutLoops) {
+      if (globalHiddenSet.has(loop.nodeId) || viewHiddenSet?.has(loop.nodeId)) continue;
       const boundary = loop.points.map(([x, y]) => ({ x, y }));
-      const rgba = cv.zCut.cutFillRgba || loop.rgba;
+      const baseRgba = cv.zCut.cutFillRgba || loop.rgba;
+      const fillRgba =
+        pat === "SOLID"
+          ? applyRgbaOpacity(baseRgba, 0.35)
+          : applyRgbaOpacity(baseRgba, 0.12);
       polygons.push({
         points: boundary.map(cvTx),
-        fillRgba: pat === "SOLID" ? rgba : null,
-        strokeRgba: rgba,
+        fillRgba,
+        strokeRgba: baseRgba,
         layerId: 0,
+        lineweightMm: 0.18,
+        ...(cvClipIdx !== undefined ? { clipViewIndex: cvClipIdx } : {}),
       });
       if (pat !== "SOLID") {
         const segs = generateHatchLines(boundary, pat, hatchScale, 45);
@@ -1026,27 +1229,40 @@ export function buildExportOverlayPayload(
             y0,
             x1,
             y1,
-            rgba,
+            rgba: baseRgba,
             layerId: 0,
             lineweightMm: 0.18,
             linetype: "Continuous",
+            ...(cvClipIdx !== undefined ? { clipViewIndex: cvClipIdx } : {}),
           });
         }
       }
     }
   }
 
-  // User 2D hatches
+  // User 2D hatches (supports both model-space view hatches and sheet-space hatches)
   for (const h of doc.hatches) {
     const layer = doc.layers[h.layerId];
     if (!isLayerExportable(layer)) continue;
-    const hTx = txFor(h.viewId);
-    const rgba = layer?.colorOverrideRgba ?? h.rgba;
+    const isSheetSpace = h.space === "sheet";
+    if (isSheetSpace) {
+      if (mode !== "sheet" || !activeSheet || h.sheetId !== activeSheet.id) continue;
+    } else if (!belongsToExport(h.viewId, h.sheetId)) {
+      continue;
+    }
+    const hTx = isSheetSpace ? ((p: Point2DMm): [number, number] => [p.x, p.y]) : txFor(h.viewId);
+    const baseRgba = layer?.colorOverrideRgba ?? h.rgba;
+    const strokeRgba = applyRgbaOpacity(baseRgba, h.opacity ?? layer?.opacity);
+    const fillRgba =
+      h.pattern === "SOLID"
+        ? applyRgbaOpacity(baseRgba, (h.opacity ?? 0.35) * (layer?.opacity ?? 1.0))
+        : applyRgbaOpacity(baseRgba, 0.08 * (h.opacity ?? 1.0) * (layer?.opacity ?? 1.0));
     polygons.push({
       points: h.boundary.map(hTx),
-      fillRgba: h.pattern === "SOLID" ? rgba : null,
-      strokeRgba: rgba,
+      fillRgba,
+      strokeRgba,
       layerId: h.layerId,
+      lineweightMm: 0.18,
     });
     if (h.pattern !== "SOLID") {
       const segs = generateHatchLines(h.boundary, h.pattern, h.scale, h.angleDeg);
@@ -1058,7 +1274,7 @@ export function buildExportOverlayPayload(
           y0,
           x1,
           y1,
-          rgba,
+          rgba: strokeRgba,
           layerId: h.layerId,
           lineweightMm: 0.18,
           linetype: "Continuous",
@@ -1069,10 +1285,12 @@ export function buildExportOverlayPayload(
 
   // 2D sketch entities
   for (const sk of doc.sketchEntities) {
+    if (!belongsToExport(sk.viewId, sk.sheetId)) continue;
     const layer = doc.layers[sk.layerId];
     if (!isLayerExportable(layer)) continue;
     const sTx = txFor(sk.viewId);
     const sTs = tsFor(sk.viewId);
+    const viewRotDeg = (doc.views.find((v) => v.id === sk.viewId) ?? activeView)?.rotationDeg ?? 0;
     const baseRgba = layer?.colorOverrideRgba ?? COLOR_DARK;
     const rgba = applyRgbaOpacity(baseRgba, sk.opacity ?? layer?.opacity);
     const lw = layer?.lineweightMm ?? 0.25;
@@ -1125,8 +1343,8 @@ export function buildExportOverlayPayload(
         cx,
         cy,
         radius: Math.max(0.05, sTs(sk.radiusMm)),
-        startDeg: (sk.startAngleRad * 180) / Math.PI,
-        endDeg: (sk.endAngleRad * 180) / Math.PI,
+        startDeg: (sk.startAngleRad * 180) / Math.PI + viewRotDeg,
+        endDeg: (sk.endAngleRad * 180) / Math.PI + viewRotDeg,
         rgba,
         layerId: sk.layerId,
         lineweightMm: lw,
@@ -1134,7 +1352,7 @@ export function buildExportOverlayPayload(
       });
     } else if (sk.kind === "spline" && sk.controlPoints.length >= 2) {
       polylines.push({
-        points: sk.controlPoints.map(sTx),
+        points: sampleCatmullRom(sk.controlPoints).map(sTx),
         closed: false,
         rgba,
         layerId: sk.layerId,
@@ -1144,18 +1362,24 @@ export function buildExportOverlayPayload(
     }
   }
 
-  // Dimensions (crisp black ink on sheet mode)
+  // Dimensions (crisp black ink on sheet mode, honoring displayUnits & text styles)
   for (const dim of doc.dimensions) {
+    if (!belongsToExport(dim.viewId)) continue;
     const layer = doc.layers[dim.layerId];
     if (!isLayerExportable(layer)) continue;
     const ownerView = doc.views.find((v) => v.id === dim.viewId) ?? activeView;
     const dTx = txFor(dim.viewId);
     const dTs = tsFor(dim.viewId);
     const prim = buildDimensionGeometry(dim, ownerView);
+    const dimLabel = formatDimensionLabel(dim, doc.displayUnits ?? "mm");
     const viewRotDeg = ownerView?.rotationDeg ?? 0;
     const dimStyle = resolveEntityTextStyle(doc.textSettings, "dimension", dim);
-    const rgba = layer?.colorOverrideRgba ?? (mode === "sheet" ? COLOR_DARK : COLOR_ACCENT);
-    const dimTextRgba = dimStyle.colorRgba ?? rgba;
+    const rgba = applyRgbaOpacity(
+      layer?.colorOverrideRgba ?? (mode === "sheet" ? COLOR_DARK : COLOR_ACCENT),
+      layer?.opacity
+    );
+    const dimTextRgba = applyRgbaOpacity(dimStyle.colorRgba ?? rgba, layer?.opacity);
+    const dimLw = layer?.lineweightMm ?? 0.18;
     for (const l of prim.lines) {
       const [x0, y0] = dTx(l.p0);
       const [x1, y1] = dTx(l.p1);
@@ -1166,7 +1390,7 @@ export function buildExportOverlayPayload(
         y1,
         rgba,
         layerId: dim.layerId,
-        lineweightMm: 0.18,
+        lineweightMm: dimLw,
         linetype: l.dashed ? "Hidden" : "Continuous",
       });
     }
@@ -1180,7 +1404,7 @@ export function buildExportOverlayPayload(
         endDeg: a.endDeg + viewRotDeg,
         rgba,
         layerId: dim.layerId,
-        lineweightMm: 0.18,
+        lineweightMm: dimLw,
         linetype: "Continuous",
       });
     }
@@ -1190,19 +1414,28 @@ export function buildExportOverlayPayload(
         fillRgba: rgba,
         strokeRgba: rgba,
         layerId: dim.layerId,
+        lineweightMm: dimLw,
       });
     }
     const [txX, txY] = dTx({ x: prim.text.x, y: prim.text.y });
+    const dimFontH =
+      dim.fontSizeMm !== undefined
+        ? dim.fontSizeMm
+        : dimStyle.fontSizeMm !== undefined
+        ? dimStyle.fontSizeMm
+        : textHFor(dim.viewId, prim.text.heightMm);
+    const dimRotDeg = resolveDimensionTextAngleDeg(prim.text.rotationDeg, viewRotDeg, dim);
+    if (mode === "sheet") {
+      pushTextHalo(txX, txY, dimLabel, dimFontH, dimRotDeg, prim.text.align, dim.layerId);
+    }
     texts.push({
       x: txX,
       y: txY,
-      text: prim.text.value,
-      heightMm:
-        dim.fontSizeMm !== undefined
-          ? dim.fontSizeMm
-          : textHFor(dim.viewId, prim.text.heightMm),
-      rotationDeg: resolveDimensionTextAngleDeg(prim.text.rotationDeg, viewRotDeg, dim),
+      text: dimLabel,
+      heightMm: dimFontH,
+      rotationDeg: dimRotDeg,
       align: prim.text.align,
+      vAlign: "middle",
       rgba: dimTextRgba,
       layerId: dim.layerId,
       fontFamily: dimStyle.fontFamily,
@@ -1211,16 +1444,17 @@ export function buildExportOverlayPayload(
     });
   }
 
-  // Balloons (filled arrowhead / dot leaders matching Inventor)
+  // Balloons (filled arrowhead / dot leaders + opaque white bubble fill matching Inventor)
   const balloonRadiusOut = mode === "sheet" ? 4.2 : 120;
   for (const b of doc.balloons) {
+    if (!belongsToExport(b.viewId)) continue;
     const layerId = b.layerId ?? 0;
     const layer = doc.layers[layerId];
     if (!isLayerExportable(layer)) continue;
     const bTx = txFor(b.viewId);
     const balStyle = resolveEntityTextStyle(doc.textSettings, "balloon", b);
-    const rgba = COLOR_DARK;
-    const balTextRgba = balStyle.colorRgba ?? rgba;
+    const rgba = applyRgbaOpacity(layer?.colorOverrideRgba ?? COLOR_DARK, layer?.opacity);
+    const balTextRgba = applyRgbaOpacity(balStyle.colorRgba ?? rgba, layer?.opacity);
     const [lx, ly] = bTx(b.leaderTargetMm);
     const [bx, by] = bTx(b.bubbleCenterMm);
     const dx = bx - lx;
@@ -1243,14 +1477,17 @@ export function buildExportOverlayPayload(
     });
 
     if (b.leaderStyle === "dot") {
-      circles.push({
-        cx: lx,
-        cy: ly,
-        radius: mode === "sheet" ? 0.9 : 24,
-        rgba,
+      const dr = mode === "sheet" ? 0.9 : 24;
+      const dotPts: Array<[number, number]> = Array.from({ length: 12 }, (_, i) => {
+        const ang = (Math.PI * 2 * i) / 12;
+        return [lx + dr * Math.cos(ang), ly + dr * Math.sin(ang)];
+      });
+      polygons.push({
+        points: dotPts,
+        fillRgba: rgba,
+        strokeRgba: rgba,
         layerId,
-        lineweightMm: 0.5,
-        linetype: "Continuous",
+        lineweightMm: 0.18,
       });
     } else if (b.leaderStyle !== "none" && dist > 1e-3) {
       const ah = mode === "sheet" ? 3.2 : 85;
@@ -1270,34 +1507,24 @@ export function buildExportOverlayPayload(
     }
 
     if (b.shape === "triangle") {
-      polylines.push({
-        points: [
-          [bx, by + balloonRadiusOut * 1.15],
-          [bx - balloonRadiusOut * 1.05, by - balloonRadiusOut * 0.8],
-          [bx + balloonRadiusOut * 1.05, by - balloonRadiusOut * 0.8],
-        ],
-        closed: true,
-        rgba,
-        layerId,
-        lineweightMm: 0.35,
-        linetype: "Continuous",
-      });
+      const triPts: Array<[number, number]> = [
+        [bx, by + balloonRadiusOut * 1.15],
+        [bx - balloonRadiusOut * 1.05, by - balloonRadiusOut * 0.8],
+        [bx + balloonRadiusOut * 1.05, by - balloonRadiusOut * 0.8],
+      ];
+      polygons.push({ points: triPts, fillRgba: COLOR_WHITE, strokeRgba: rgba, layerId, lineweightMm: 0.35 });
     } else if (b.shape === "hexagon") {
-      polylines.push({
-        points: Array.from({ length: 6 }, (_, i) => {
-          const ang = (Math.PI / 3) * i;
-          return [
-            bx + balloonRadiusOut * Math.cos(ang),
-            by + balloonRadiusOut * Math.sin(ang),
-          ] as [number, number];
-        }),
-        closed: true,
-        rgba,
-        layerId,
-        lineweightMm: 0.35,
-        linetype: "Continuous",
+      const hexPts: Array<[number, number]> = Array.from({ length: 6 }, (_, i) => {
+        const ang = (Math.PI / 3) * i;
+        return [bx + balloonRadiusOut * Math.cos(ang), by + balloonRadiusOut * Math.sin(ang)];
       });
+      polygons.push({ points: hexPts, fillRgba: COLOR_WHITE, strokeRgba: rgba, layerId, lineweightMm: 0.35 });
     } else {
+      const circPts: Array<[number, number]> = Array.from({ length: 24 }, (_, i) => {
+        const ang = (Math.PI * 2 * i) / 24;
+        return [bx + balloonRadiusOut * Math.cos(ang), by + balloonRadiusOut * Math.sin(ang)];
+      });
+      polygons.push({ points: circPts, fillRgba: COLOR_WHITE, strokeRgba: null, layerId });
       circles.push({
         cx: bx,
         cy: by,
@@ -1308,6 +1535,7 @@ export function buildExportOverlayPayload(
         linetype: "Continuous",
       });
     }
+    const balFontH = b.fontSizeMm ?? balStyle.fontSizeMm ?? balloonRadiusOut * 0.72;
     if (b.shape === "split_circle") {
       lines.push({
         x0: bx - balloonRadiusOut,
@@ -1321,11 +1549,12 @@ export function buildExportOverlayPayload(
       });
       texts.push({
         x: bx,
-        y: by - balloonRadiusOut * 0.52,
+        y: by - balloonRadiusOut * 0.45,
         text: String(b.quantity ?? 1),
-        heightMm: b.fontSizeMm ? b.fontSizeMm * 0.78 : balloonRadiusOut * 0.55,
+        heightMm: balFontH * 0.78,
         rotationDeg: 0,
         align: "center",
+        vAlign: "middle",
         rgba: balTextRgba,
         layerId,
         fontFamily: balStyle.fontFamily,
@@ -1335,11 +1564,12 @@ export function buildExportOverlayPayload(
     }
     texts.push({
       x: bx,
-      y: b.shape === "split_circle" ? by + balloonRadiusOut * 0.25 : by - balloonRadiusOut * 0.22,
+      y: b.shape === "split_circle" ? by + balloonRadiusOut * 0.45 : by,
       text: b.customLabel ?? String(b.itemNumber),
-      heightMm: b.fontSizeMm ?? balloonRadiusOut * 0.72,
+      heightMm: balFontH,
       rotationDeg: 0,
       align: "center",
+      vAlign: "middle",
       rgba: balTextRgba,
       layerId,
       fontFamily: balStyle.fontFamily,
@@ -1410,15 +1640,22 @@ export function buildExportOverlayPayload(
       }
       for (const lb of g.labels) {
         const [lx, ly] = pTx({ x: lb.x, y: lb.y });
+        const lblText = childZoneRef ? `${lb.text} / ${childZoneRef}` : lb.text;
+        const lblH = mode === "sheet" ? 3.5 : 120;
+        if (mode === "sheet") {
+          pushTextHalo(lx + calloutOffX, ly + calloutOffY, lblText, lblH, 0, "center", 0);
+        }
         texts.push({
           x: lx + calloutOffX,
           y: ly + calloutOffY,
-          text: childZoneRef ? `${lb.text} / ${childZoneRef}` : lb.text,
-          heightMm: mode === "sheet" ? 3.5 : 120,
+          text: lblText,
+          heightMm: lblH,
           rotationDeg: 0,
           align: "center",
+          vAlign: "middle",
           rgba: calloutSectionCol,
           layerId: 0,
+          bold: true,
         });
       }
     }
@@ -1450,15 +1687,21 @@ export function buildExportOverlayPayload(
       const detText = mode === "sheet"
         ? (childZoneRef ? `${cv.label ?? "B"} / ${childZoneRef}` : (cv.label ?? "B"))
         : d.label.text;
+      const detH = mode === "sheet" ? 3.4 : 100;
+      if (mode === "sheet") {
+        pushTextHalo(lx + calloutOffX, ly + calloutOffY, detText, detH, 0, "left", 0);
+      }
       texts.push({
         x: lx + calloutOffX,
         y: ly + calloutOffY,
         text: detText,
-        heightMm: mode === "sheet" ? 3.4 : 100,
+        heightMm: detH,
         rotationDeg: 0,
         align: "left",
+        vAlign: "middle",
         rgba: calloutDetailCol,
         layerId: 0,
+        bold: true,
       });
     }
   }
@@ -1472,6 +1715,7 @@ export function buildExportOverlayPayload(
       (bv.id === activeView?.id ? options?.modelBbox2d : undefined);
     if (!bvBbox) continue;
     const bvTx = txFor(bv.id);
+    const bvClipIdx = viewClipIndexMap.get(bv.id);
     const brk = buildBreakLinesGeometry(
       bvBbox,
       bv.breakAxis,
@@ -1486,14 +1730,20 @@ export function buildExportOverlayPayload(
         layerId: 0,
         lineweightMm: 0.35,
         linetype: "Continuous",
+        ...(bvClipIdx !== undefined ? { clipViewIndex: bvClipIdx } : {}),
       });
     }
   }
 
   // Helper for emitting Phase 3 manufacturing symbols
   const emitSymbol = (prims: SymbolPrimitives, layerId = 0, viewId?: number) => {
+    if (!belongsToExport(viewId)) return;
+    const layer = doc.layers[layerId];
+    if (!isLayerExportable(layer)) return;
     const sTx = txFor(viewId);
     const sTs = tsFor(viewId);
+    const viewRotDeg = (doc.views.find((v) => v.id === viewId) ?? activeView)?.rotationDeg ?? 0;
+    const symRgba = applyRgbaOpacity(layer?.colorOverrideRgba ?? COLOR_DARK, layer?.opacity);
     for (const l of prims.lines) {
       const [x0, y0] = sTx(l.p0);
       const [x1, y1] = sTx(l.p1);
@@ -1502,30 +1752,45 @@ export function buildExportOverlayPayload(
         y0,
         x1,
         y1,
-        rgba: COLOR_DARK,
+        rgba: symRgba,
         layerId,
-        lineweightMm: 0.25,
+        lineweightMm: l.lineweightMm ?? layer?.lineweightMm ?? 0.25,
         linetype: "Continuous",
       });
     }
     for (const c of prims.circles) {
       const [cx, cy] = sTx(c.center);
-      circles.push({
-        cx,
-        cy,
-        radius: Math.max(0.4, sTs(c.radiusMm)),
-        rgba: COLOR_DARK,
-        layerId,
-        lineweightMm: 0.25,
-        linetype: "Continuous",
-      });
+      const r = Math.max(0.4, sTs(c.radiusMm));
+      if (c.filled) {
+        polygons.push({
+          points: Array.from({ length: 16 }, (_, i) => {
+            const ang = (Math.PI * 2 * i) / 16;
+            return [cx + r * Math.cos(ang), cy + r * Math.sin(ang)] as [number, number];
+          }),
+          fillRgba: symRgba,
+          strokeRgba: symRgba,
+          layerId,
+          lineweightMm: 0.18,
+        });
+      } else {
+        circles.push({
+          cx,
+          cy,
+          radius: r,
+          rgba: symRgba,
+          layerId,
+          lineweightMm: 0.25,
+          linetype: "Continuous",
+        });
+      }
     }
     for (const pg of prims.polygons) {
       polygons.push({
         points: pg.points.map(sTx),
-        fillRgba: pg.filled ? COLOR_DARK : null,
-        strokeRgba: COLOR_DARK,
+        fillRgba: pg.filled ? symRgba : COLOR_WHITE,
+        strokeRgba: symRgba,
         layerId,
+        lineweightMm: 0.25,
       });
     }
     for (const t of prims.texts) {
@@ -1535,10 +1800,13 @@ export function buildExportOverlayPayload(
         y: txY,
         text: t.text,
         heightMm: textHFor(viewId, t.heightMm),
-        rotationDeg: 0,
+        rotationDeg: viewRotDeg,
         align: t.align,
-        rgba: COLOR_DARK,
+        vAlign: "middle",
+        rgba: symRgba,
         layerId,
+        fontFamily: MONO_FONT_STACK,
+        bold: t.bold,
       });
     }
   };
@@ -1557,6 +1825,18 @@ export function buildExportOverlayPayload(
     const tblStyle = resolveEntityTextStyle(doc.textSettings, "table", textOverride);
     const tblRgba = tblStyle.colorRgba ?? COLOR_DARK;
     const yTop = grid.yBottom + grid.height;
+    polygons.push({
+      points: rectToPolyline(grid.x0, grid.yBottom, grid.width, grid.height),
+      fillRgba: COLOR_WHITE,
+      strokeRgba: null,
+      layerId: 0,
+    });
+    polygons.push({
+      points: rectToPolyline(grid.x0, yTop - grid.rowHeight, grid.width, grid.rowHeight),
+      fillRgba: 0xfffcfaf8,
+      strokeRgba: null,
+      layerId: 0,
+    });
     polylines.push({
       points: rectToPolyline(grid.x0, grid.yBottom, grid.width, grid.height),
       closed: true,
@@ -1572,13 +1852,14 @@ export function buildExportOverlayPayload(
         y0: y,
         x1: grid.x0 + grid.width,
         y1: y,
-        rgba: COLOR_MUTED,
+        rgba: ri === 1 ? COLOR_DARK : COLOR_MUTED,
         layerId: 0,
-        lineweightMm: 0.18,
+        lineweightMm: ri === 1 ? 0.30 : 0.18,
         linetype: "Continuous",
       });
     }
     let cx = grid.x0;
+    const gridHeaderH = Math.max((textOverride?.fontSizeMm ?? tblStyle.fontSizeMm) * 1.1, 1.5);
     grid.headers.forEach((h, ci) => {
       if (ci > 0) {
         lines.push({
@@ -1596,7 +1877,7 @@ export function buildExportOverlayPayload(
         x: cx + 1.4,
         y: yTop - grid.rowHeight * 0.65,
         text: h,
-        heightMm: textOverride?.fontSizeMm ? textOverride.fontSizeMm * 1.1 : 2.5,
+        heightMm: gridHeaderH,
         rotationDeg: 0,
         align: "left",
         rgba: tblRgba,
@@ -1633,7 +1914,7 @@ export function buildExportOverlayPayload(
       if (rt.sheetId === activeSheet.id) emitGridTable(buildRevisionTableGrid(rt), rt);
     }
     for (const ht of doc.holeTables ?? []) {
-      emitGridTable(buildHoleTableGrid(ht), ht);
+      if (activeSheetViewIds.has(ht.viewId)) emitGridTable(buildHoleTableGrid(ht), ht);
     }
     for (const gt of doc.generalTables ?? []) {
       if (gt.sheetId === activeSheet.id) emitGridTable(buildGeneralTableGrid(gt), gt);
@@ -1642,7 +1923,16 @@ export function buildExportOverlayPayload(
       if (sym.sheetId !== activeSheet.id) continue;
       const prims = buildProjectionAngleSymbolPrimitives(sym);
       for (const l of prims.lines) {
-        lines.push({ x0: l.p0.x, y0: l.p0.y, x1: l.p1.x, y1: l.p1.y, rgba: COLOR_DARK, layerId: 0, lineweightMm: l.lineweightMm ?? 0.25, linetype: "Continuous" });
+        lines.push({
+          x0: l.p0.x,
+          y0: l.p0.y,
+          x1: l.p1.x,
+          y1: l.p1.y,
+          rgba: COLOR_DARK,
+          layerId: 0,
+          lineweightMm: l.lineweightMm ?? 0.25,
+          linetype: "Center",
+        });
       }
       for (const c of prims.circles) {
         circles.push({ cx: c.center.x, cy: c.center.y, radius: c.radiusMm, rgba: COLOR_DARK, layerId: 0, lineweightMm: 0.35, linetype: "Continuous" });
@@ -1651,24 +1941,55 @@ export function buildExportOverlayPayload(
         polylines.push({ points: pg.points.map((p) => [p.x, p.y]), closed: true, rgba: COLOR_DARK, layerId: 0, lineweightMm: 0.35, linetype: "Continuous" });
       }
       for (const t of prims.texts) {
-        texts.push({ x: t.x, y: t.y, text: t.text, heightMm: t.heightMm, rotationDeg: 0, align: t.align, rgba: COLOR_DARK, layerId: 0 });
+        texts.push({ x: t.x, y: t.y, text: t.text, heightMm: t.heightMm, rotationDeg: 0, align: t.align, rgba: COLOR_DARK, layerId: 0, bold: t.bold });
       }
     }
     for (const note of doc.textNotes ?? []) {
       if (note.sheetId !== activeSheet.id) continue;
+      const layer = doc.layers[note.layerId];
+      if (!isLayerExportable(layer)) continue;
       const noteStyle = resolveEntityTextStyle(doc.textSettings, "general", note);
-      texts.push({
-        x: note.positionMm.x,
-        y: note.positionMm.y,
-        text: note.text,
-        heightMm: note.fontSizeMm ?? noteStyle.fontSizeMm,
-        rotationDeg: note.rotationDeg ?? 0,
-        align: note.align ?? "left",
-        rgba: noteStyle.colorRgba ?? COLOR_DARK,
-        layerId: note.layerId,
-        fontFamily: noteStyle.fontFamily,
-        bold: noteStyle.bold,
-        italic: noteStyle.italic,
+      const noteH = note.fontSizeMm ?? noteStyle.fontSizeMm;
+      const noteRgba = applyRgbaOpacity(noteStyle.colorRgba ?? COLOR_DARK, layer?.opacity);
+      const noteLines = note.text.replace(/\r\n/g, "\n").split("\n");
+      const lineStep = noteH * 1.45;
+      if (note.boxed) {
+        const maxLen = Math.max(4, ...noteLines.map((ln) => ln.length));
+        const bw = maxLen * noteH * 0.62 + noteH * 1.2;
+        const bh = noteLines.length * lineStep + noteH * 0.8;
+        const bx =
+          note.align === "center"
+            ? note.positionMm.x - bw * 0.5
+            : note.align === "right"
+            ? note.positionMm.x - bw + noteH * 0.4
+            : note.positionMm.x - noteH * 0.6;
+        const by = note.positionMm.y - (noteLines.length - 1) * lineStep - noteH * 0.5;
+        polygons.push({
+          points: rectToPolyline(bx, by, bw, bh),
+          fillRgba: COLOR_WHITE,
+          strokeRgba: noteRgba,
+          layerId: note.layerId,
+          lineweightMm: 0.25,
+        });
+      }
+      const rotRad = ((note.rotationDeg ?? 0) * Math.PI) / 180;
+      const dxDown = Math.sin(rotRad);
+      const dyDown = -Math.cos(rotRad);
+      noteLines.forEach((ln, li) => {
+        if (!ln.length && noteLines.length > 1) return;
+        texts.push({
+          x: note.positionMm.x + li * lineStep * dxDown,
+          y: note.positionMm.y + li * lineStep * dyDown,
+          text: ln,
+          heightMm: noteH,
+          rotationDeg: note.rotationDeg ?? 0,
+          align: note.align ?? "left",
+          rgba: noteRgba,
+          layerId: note.layerId,
+          fontFamily: noteStyle.fontFamily,
+          bold: noteStyle.bold,
+          italic: noteStyle.italic,
+        });
       });
     }
     for (const ldr of doc.leaderNotes ?? []) {
@@ -1676,16 +1997,17 @@ export function buildExportOverlayPayload(
       const layer = doc.layers[ldr.layerId];
       if (!isLayerExportable(layer)) continue;
       const ldrStyle = resolveEntityTextStyle(doc.textSettings, "leader", ldr);
+      const effFontSize = ldr.fontSizeMm ?? ldrStyle.fontSizeMm;
       const baseRgba = ldr.rgba ?? layer?.colorOverrideRgba ?? COLOR_DARK;
       const rgba = applyRgbaOpacity(baseRgba, ldr.opacity ?? layer?.opacity);
       const textRgba = applyRgbaOpacity(ldrStyle.colorRgba ?? baseRgba, ldr.opacity ?? layer?.opacity);
-      const lt: LinetypeId = ldr.linetype ?? "Continuous";
-      const geom = buildLeaderNoteGeometry(ldr);
+      const lt: LinetypeId = ldr.linetype ?? layer?.linetype ?? "Continuous";
+      const geom = buildLeaderNoteGeometry({ ...ldr, fontSizeMm: effFontSize });
       for (const l of geom.leaderLines) {
         lines.push({
           x0: l.p0.x, y0: l.p0.y,
           x1: l.p1.x, y1: l.p1.y,
-          rgba, layerId: ldr.layerId, lineweightMm: 0.25, linetype: lt,
+          rgba, layerId: ldr.layerId, lineweightMm: layer?.lineweightMm ?? 0.25, linetype: lt,
         });
       }
       if (geom.arrowPolygon) {
@@ -1700,18 +2022,20 @@ export function buildExportOverlayPayload(
         lines.push({
           x0: l.p0.x, y0: l.p0.y,
           x1: l.p1.x, y1: l.p1.y,
-          rgba, layerId: ldr.layerId, lineweightMm: 0.25, linetype: "Continuous",
+          rgba, layerId: ldr.layerId, lineweightMm: layer?.lineweightMm ?? 0.25, linetype: "Continuous",
         });
       }
       if (geom.arrowDot) {
-        circles.push({
-          cx: geom.arrowDot.cx,
-          cy: geom.arrowDot.cy,
-          radius: geom.arrowDot.radius,
-          rgba,
+        const dr = geom.arrowDot.radius;
+        polygons.push({
+          points: Array.from({ length: 12 }, (_, i) => {
+            const ang = (Math.PI * 2 * i) / 12;
+            return [geom.arrowDot!.cx + dr * Math.cos(ang), geom.arrowDot!.cy + dr * Math.sin(ang)] as [number, number];
+          }),
+          fillRgba: rgba,
+          strokeRgba: rgba,
           layerId: ldr.layerId,
-          lineweightMm: 0.35,
-          linetype: "Continuous",
+          lineweightMm: 0.18,
         });
       }
       geom.lines.forEach((lineStr, idx) => {
@@ -1719,7 +2043,7 @@ export function buildExportOverlayPayload(
           x: geom.textAnchor.x,
           y: geom.textAnchor.y - idx * geom.lineHeightMm,
           text: lineStr,
-          heightMm: ldr.fontSizeMm ?? ldrStyle.fontSizeMm,
+          heightMm: effFontSize,
           rotationDeg: 0,
           align: geom.textAlign,
           rgba: textRgba,
@@ -1736,7 +2060,7 @@ export function buildExportOverlayPayload(
       if (!isLayerExportable(layer)) continue;
       const baseRgba = rc.rgba ?? layer?.colorOverrideRgba ?? (rc.inverted ? 0xff4444ef : 0xff2626dc);
       const rgba = applyRgbaOpacity(baseRgba, rc.opacity ?? layer?.opacity);
-      const lt: LinetypeId = rc.linetype ?? "Continuous";
+      const lt: LinetypeId = rc.linetype ?? layer?.linetype ?? "Continuous";
       const geom = buildRevisionCloudGeometry(rc);
       if (geom.sampledPolyline.length >= 2) {
         polylines.push({
@@ -1753,20 +2077,22 @@ export function buildExportOverlayPayload(
         const maxX = Math.max(...pts.map((p) => p.x));
         const maxY = Math.max(...pts.map((p) => p.y));
         texts.push({
-          x: maxX + 2,
-          y: maxY + 2,
+          x: maxX + 3,
+          y: maxY,
           text: rc.label,
-          heightMm: 3.0,
+          heightMm: 3.2,
           rotationDeg: 0,
           align: "left",
           rgba,
           layerId: rc.layerId,
+          bold: true,
         });
       }
     }
   }
 
   for (const cm of doc.centerMarks ?? []) {
+    if (!belongsToExport(cm.viewId)) continue;
     const cmTx = txFor(cm.viewId);
     const prims = buildCenterMarkPrimitives(cm);
     for (const l of prims.lines) {
@@ -1779,6 +2105,7 @@ export function buildExportOverlayPayload(
     }
   }
   for (const cl of doc.centerlines ?? []) {
+    if (!belongsToExport(cl.viewId)) continue;
     const clTx = txFor(cl.viewId);
     const prims = buildCenterlinePrimitives(cl);
     for (const l of prims.lines) {
@@ -1822,5 +2149,6 @@ export function buildExportOverlayPayload(
     arcs,
     polygons,
     texts,
+    ...(options?.images && options.images.length > 0 ? { images: options.images } : {}),
   };
 }

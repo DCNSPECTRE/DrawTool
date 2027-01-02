@@ -197,10 +197,8 @@ class FastPreviewProjector final : public IProjector {
                               seg.rgba = inst.rgba;
                               seg.layer_id = inst.layer_id;
                               seg.entity_id = inst.node_id;
-                              // Default ISO lineweight index 3 (0.25 mm)
-                              seg.style_flags =
-                                  (3u << format::kStyleLineweightShift) |
-                                  (cut_clipped ? format::kStyleFlagSectionCut : 0u);
+                              // Default ISO lineweight index 3 (0.25 mm); avoid kStyleFlagSectionCut on Z-cut clipped edges so Z-buffer occlusion still runs
+                              seg.style_flags = (3u << format::kStyleLineweightShift);
                               if (use_zbuf) {
                                 per_instance_z[idx].push_back({seg, v0.z, v1.z, 0.0, 0.0});
                               } else {
@@ -293,12 +291,23 @@ class FastPreviewProjector final : public IProjector {
           all_segments.insert(all_segments.end(), chunk.begin(), chunk.end());
         }
       }
+
+      if (options.z_cut.enabled && options.live_scene != nullptr &&
+          !cancel_flag.load(std::memory_order_relaxed)) {
+        detail::extractZCutLoops(options, hidden_set, cancel_flag,
+                                 result.cut_loops, result.cut_loops_json);
+      }
     }
 
     // Apply break compression BEFORE detail circular clip so detail views taken on a break view
     // clip accurately against the break-compressed coordinates.
     detail::applyBreakViewCompression(all_segments, options.break_view);
     detail::clipSegmentsDetailCircle(all_segments, options.detail_clip);
+    if (!result.cut_loops.empty() && options.break_view.axis != BreakAxis::None &&
+        !options.break_view.intervals.empty()) {
+      detail::applyBreakViewCompressionToCutLoops(result.cut_loops, options.break_view);
+      result.cut_loops_json = detail::serializeCutLoopsJson(result.cut_loops);
+    }
     if (built_shade) {
       detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
       detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);

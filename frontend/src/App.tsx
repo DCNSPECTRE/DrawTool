@@ -28,6 +28,7 @@ import { DerivedViewDialog } from "@/components/DerivedViewDialog";
 import {
   ExportDialog,
   PDF_QUALITY_STORAGE_KEY,
+  loadSavedPdfOptions,
   loadSavedPdfQuality,
   type ExportDialogRequest,
 } from "@/components/ExportDialog";
@@ -50,7 +51,7 @@ import {
 } from "@/engine/projectSerializer";
 import { recordRecentProject, shouldShowSplashOnStartup } from "@/engine/recentProjects";
 import { decodeShadeBuffer } from "@/engine/shadeDecoder";
-import { computeSheetLayout, computeViewFrameSizeForScale } from "@/engine/sheetLayout";
+import { computeSheetLayout, computeViewFrameSizeForScale, type SheetLayoutGeometry } from "@/engine/sheetLayout";
 import {
   CAD_SCALE_PRESETS,
   computeProjectedViewSpec,
@@ -63,6 +64,7 @@ import {
   type CutSectionLoop,
   type DrawingView,
   type PdfExportQuality,
+  type VectorExportImage,
   type ProjectionTier,
   type StandardViewOrientation,
   type XcafTreeNode,
@@ -213,9 +215,8 @@ export function App() {
       inFlightProjRef.current.add(view.id);
 
       const vp = useViewportStore.getState();
-      const jobId = Math.max(1, Date.now() % 1_000_000);
-      vp.setProjectionJob(jobId, {
-        jobId,
+      vp.setProjectionJob(0, {
+        jobId: 0,
         stage: "project",
         percent: 5,
         message: `Projecting ${view.name} (${view.projectionTier})…`,
@@ -503,36 +504,163 @@ export function App() {
     }
   }, []);
 
+  const rasterizeLogoImagesForPdf = useCallback(
+    async (layout: SheetLayoutGeometry): Promise<VectorExportImage[]> => {
+      const logos = [layout.titleBlockLogoImage, layout.titleBlockLogoImage2].filter(
+        (x): x is NonNullable<typeof x> => Boolean(x?.dataUrl)
+      );
+      if (logos.length === 0 || typeof document === "undefined") return [];
+      const toBase64 = (bytes: Uint8Array): string => {
+        let bin = "";
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+        }
+        return btoa(bin);
+      };
+      const out: VectorExportImage[] = [];
+      for (const logo of logos) {
+        try {
+          if (/^data:image\/jpe?g;base64,/i.test(logo.dataUrl)) {
+            const b64 = logo.dataUrl.slice(logo.dataUrl.indexOf(",") + 1);
+            const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+              const el = new Image();
+              el.onload = () => resolve(el);
+              el.onerror = reject;
+              el.src = logo.dataUrl;
+            });
+            const pw = Math.max(1, img.naturalWidth || 1);
+            const ph = Math.max(1, img.naturalHeight || 1);
+            let x = logo.box.x;
+            let y = logo.box.y;
+            let w = logo.box.width;
+            let h = logo.box.height;
+            if (logo.preserveAspect) {
+              const sc = Math.min(w / pw, h / ph);
+              const nw = pw * sc;
+              const nh = ph * sc;
+              x += (w - nw) * 0.5;
+              y += (h - nh) * 0.5;
+              w = nw;
+              h = nh;
+            }
+            out.push({ x, y, width: w, height: h, format: "jpeg", pixelWidth: pw, pixelHeight: ph, dataBase64: b64 });
+            continue;
+          }
+          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.crossOrigin = "anonymous";
+            el.onload = () => resolve(el);
+            el.onerror = reject;
+            el.src = logo.dataUrl;
+          });
+          const natW = Math.max(1, img.naturalWidth || 256);
+          const natH = Math.max(1, img.naturalHeight || 256);
+          const maxDim = 512;
+          const down = Math.min(1, maxDim / Math.max(natW, natH));
+          const pw = Math.max(1, Math.round(natW * down));
+          const ph = Math.max(1, Math.round(natH * down));
+          const canvas = document.createElement("canvas");
+          canvas.width = pw;
+          canvas.height = ph;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) continue;
+          ctx.clearRect(0, 0, pw, ph);
+          ctx.drawImage(img, 0, 0, pw, ph);
+          const rgba = ctx.getImageData(0, 0, pw, ph).data;
+          const rgb = new Uint8Array(pw * ph * 3);
+          const alpha = new Uint8Array(pw * ph);
+          let hasAlpha = false;
+          const op = logo.opacity ?? 1;
+          for (let i = 0, p = 0, r = 0; i < rgba.length; i += 4, p += 1, r += 3) {
+            rgb[r] = rgba[i];
+            rgb[r + 1] = rgba[i + 1];
+            rgb[r + 2] = rgba[i + 2];
+            const a = Math.round(rgba[i + 3] * op);
+            alpha[p] = a;
+            if (a < 250) hasAlpha = true;
+          }
+          let x = logo.box.x;
+          let y = logo.box.y;
+          let w = logo.box.width;
+          let h = logo.box.height;
+          if (logo.preserveAspect) {
+            const sc = Math.min(w / natW, h / natH);
+            const nw = natW * sc;
+            const nh = natH * sc;
+            x += (w - nw) * 0.5;
+            y += (h - nh) * 0.5;
+            w = nw;
+            h = nh;
+          }
+          out.push({
+            x,
+            y,
+            width: w,
+            height: h,
+            format: "rgb_flate",
+            pixelWidth: pw,
+            pixelHeight: ph,
+            dataBase64: toBase64(rgb),
+            ...(hasAlpha ? { alphaBase64: toBase64(alpha) } : {}),
+          });
+        } catch {
+          // Skip unloadable logo image without failing PDF export
+        }
+      }
+      return out;
+    },
+    []
+  );
+
   const handleExportVector = useCallback(
     async (format: ExportFormat, req?: ExportDialogRequest) => {
       const doc = useDocumentStore.getState().doc;
-      const activeView = doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
       const mode = useViewportStore.getState().workspaceMode;
+      const activeSheet = doc.sheets.find((s) => s.id === doc.activeSheetId) ?? doc.sheets[0];
+      const sheetViews =
+        mode === "sheet" && activeSheet
+          ? doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed)
+          : [];
+      const activeView =
+        mode === "sheet" && activeSheet
+          ? sheetViews.find((v) => v.id === doc.activeViewId) ?? sheetViews[0]
+          : doc.views.find((v) => v.id === doc.activeViewId) ?? doc.views[0];
       const snap =
         (activeView ? geometryStore.getViewSnapshot(activeView.id) : undefined) ??
         geometryStore.getSnapshot();
       const allSnaps = geometryStore.getAllViewSnapshots();
       const viewBboxes = new Map<number, [number, number, number, number]>();
       for (const [vid, vs] of allSnaps.entries()) {
-        if (vs.segmentCount > 0) viewBboxes.set(vid, vs.bbox2d);
+        if (vs.segmentCount > 0 || (vs.shadedMesh?.triangleCount ?? 0) > 0) {
+          viewBboxes.set(vid, vs.bbox2d);
+        }
       }
+      const savedPdf = loadSavedPdfOptions();
       const pdfOptions =
         format === "pdf"
-          ? (req?.pdfOptions ?? { quality: pdfQuality, compress: true, includeShading: true })
+          ? (req?.pdfOptions ?? savedPdf)
           : undefined;
       const dxfOptions =
         format === "dxf" || format === "dwg"
           ? (req?.dxfOptions ??
               (format === "dwg" ? { version: "R2010", profile: "autocad" } : undefined))
           : undefined;
+      let images: VectorExportImage[] | undefined;
+      if (format === "pdf" && mode === "sheet" && activeSheet) {
+        const layout = computeSheetLayout(activeSheet, doc, activeView);
+        const rasterized = await rasterizeLogoImagesForPdf(layout);
+        if (rasterized.length > 0) images = rasterized;
+      }
       const overlay = buildExportOverlayPayload(doc, {
         mode,
         activeSheetId: doc.activeSheetId,
-        activeViewId: activeView?.id ?? 1,
+        activeViewId: activeView?.id,
         modelBbox2d: snap.bbox2d,
         viewBboxes,
         pdfOptions,
         dxfOptions,
+        images,
       });
 
       const details =
@@ -571,7 +699,8 @@ export function App() {
           JSON.stringify(overlay),
           format === "dwg"
             ? { dwgVersion: req?.dwgVersion, converterPath: req?.converterPath }
-            : undefined
+            : undefined,
+          activeView?.id
         );
         const bytes = info?.bytesWritten ?? 0;
         const sizeText =
@@ -594,7 +723,7 @@ export function App() {
         setIsBusy(false);
       }
     },
-    [pdfQuality]
+    [rasterizeLogoImagesForPdf]
   );
 
   const handleOpenModel = useCallback(async () => {
@@ -820,7 +949,7 @@ export function App() {
       zMinMm: 1000,
       zMaxMm: 2500,
       cutFillHatchPattern: "ANSI31" as const,
-      cutFillRgba: 0xff94a3b8,
+      cutFillRgba: 0xffb8a394,
     };
 
     const isThird = standard === "third_angle";

@@ -58,6 +58,8 @@ export interface PointerEventMm {
   worldMm: Point2DMm;
   /** Un-transformed sheet-space mm when in Sheet workspace */
   sheetMm?: Point2DMm;
+  /** True when pointer is interacting directly with sheet coordinates (outside any drawing view) */
+  inSheetSpace?: boolean;
   screenX: number;
   screenY: number;
   button: number;

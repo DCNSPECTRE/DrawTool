@@ -188,6 +188,48 @@ function buildSplineSvgPath(
   return d;
 }
 
+function buildHatchPathD(
+  segs: ReadonlyArray<{ p0: Point2DMm; p1: Point2DMm }>,
+  ptFn: (x: number, y: number) => { x: number; y: number }
+): string {
+  if (segs.length === 0) return "";
+  let d = "";
+  for (let i = 0; i < segs.length; i++) {
+    const a = ptFn(segs[i].p0.x, segs[i].p0.y);
+    const b = ptFn(segs[i].p1.x, segs[i].p1.y);
+    d += `M${a.x.toFixed(1)},${a.y.toFixed(1)}L${b.x.toFixed(1)},${b.y.toFixed(1)}`;
+  }
+  return d;
+}
+
+function expandHiddenNodeIds(
+  nodes: ReadonlyArray<{ nodeId: number; parentId: number | null }>,
+  hiddenIds: readonly number[]
+): Set<number> {
+  if (hiddenIds.length === 0) return new Set();
+  const hidden = new Set<number>(hiddenIds);
+  const children = new Map<number, number[]>();
+  for (const n of nodes) {
+    if (n.parentId === null) continue;
+    const list = children.get(n.parentId);
+    if (list) list.push(n.nodeId);
+    else children.set(n.parentId, [n.nodeId]);
+  }
+  const stack = Array.from(hidden);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const kids = children.get(cur);
+    if (!kids) continue;
+    for (const k of kids) {
+      if (!hidden.has(k)) {
+        hidden.add(k);
+        stack.push(k);
+      }
+    }
+  }
+  return hidden;
+}
+
 function clampViewDeltaForLock(
   view: DrawingView | undefined,
   dx: number,
@@ -315,9 +357,31 @@ export function VectorOverlayLayer({
 
   const sheetViews = useMemo(() => {
     if (!isSheet || !activeSheet) return [];
-    const onSheet = doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
-    return onSheet.length > 0 ? onSheet : activeView && !activeView.suppressed ? [activeView] : [];
-  }, [isSheet, activeSheet, doc.views, activeView]);
+    return doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
+  }, [isSheet, activeSheet, doc.views]);
+
+  const userHatchLinesMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof generateHatchLines>>();
+    for (const h of doc.hatches) {
+      map.set(
+        h.id,
+        h.pattern === "SOLID" ? [] : generateHatchLines(h.boundary, h.pattern, h.scale, h.angleDeg)
+      );
+    }
+    return map;
+  }, [doc.hatches]);
+
+  const hiddenNodeSetsByView = useMemo(() => {
+    const map = new Map<number, Set<number>>();
+    for (const v of doc.views) {
+      const ids =
+        v.hiddenNodeIds && v.hiddenNodeIds.length > 0
+          ? [...doc.hiddenNodeIds, ...v.hiddenNodeIds]
+          : doc.hiddenNodeIds;
+      map.set(v.id, expandHiddenNodeIds(doc.xcafNodes, ids));
+    }
+    return map;
+  }, [doc.views, doc.xcafNodes, doc.hiddenNodeIds]);
 
   const baseViewRects = useMemo(() => {
     if (!sheetLayout) return new Map<number, SheetRectMm>();
@@ -416,8 +480,9 @@ export function VectorOverlayLayer({
       const rect = previewRects.get(sv.id) ?? sheetLayout?.viewportRect;
       if (!rect) continue;
       const snap = geometryStore.getViewSnapshot(sv.id);
+      const hasShaded = Boolean(snap?.shadedMesh && snap.shadedMesh.triangleCount > 0);
       const bbox =
-        snap && snap.segmentCount > 0
+        snap && (snap.segmentCount > 0 || hasShaded)
           ? snap.bbox2d
           : sv.id === activeView?.id
           ? modelBbox2d
@@ -437,6 +502,44 @@ export function VectorOverlayLayer({
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sheetViews, previewRects, sheetLayout, isSheet, activeView, modelBbox2d, geoRev]);
+
+  const cutLoopHatchesByView = useMemo(() => {
+    const map = new Map<
+      number,
+      Array<{
+        rgba: number;
+        boundary: Point2DMm[];
+        isSolid: boolean;
+        lines: ReturnType<typeof generateHatchLines>;
+      }>
+    >();
+    for (const v of doc.views) {
+      if (!v.cutLoops || v.cutLoops.length === 0) continue;
+      const hiddenSet = hiddenNodeSetsByView.get(v.id);
+      const meta = viewMeta.get(v.id);
+      const bbox = meta?.bbox ?? (v.id === activeView?.id ? modelBbox2d : undefined);
+      const vScale = meta?.vt?.scale ?? (v.scale || 1);
+      const diag = bbox ? Math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]) : 1000;
+      const cutHatchScale = isSheet
+        ? Math.max(0.05, 2.5 / (3.5 * Math.max(vScale, 1e-4)))
+        : Math.max(0.15, diag / 180);
+      const pat =
+        v.zCut.cutFillHatchPattern === "CROSS" ? "ANSI32" : v.zCut.cutFillHatchPattern;
+      const items = [];
+      for (const loop of v.cutLoops) {
+        if (hiddenSet && hiddenSet.has(loop.nodeId)) continue;
+        const boundary = loop.points.map(([x, y]) => ({ x, y }));
+        items.push({
+          rgba: v.zCut.cutFillRgba || loop.rgba,
+          boundary,
+          isSolid: pat === "SOLID",
+          lines: pat === "SOLID" ? [] : generateHatchLines(boundary, pat, cutHatchScale, 45),
+        });
+      }
+      map.set(v.id, items);
+    }
+    return map;
+  }, [doc.views, hiddenNodeSetsByView, viewMeta, activeView?.id, modelBbox2d, isSheet]);
 
   const getCoordHelpers = (viewId?: number) => {
     const resolvedId = viewId ?? activeView?.id;
@@ -1378,62 +1481,49 @@ export function VectorOverlayLayer({
     const belongsHere = (entityViewId?: number) =>
       entityViewId === undefined ? isPrimary : entityViewId === vid;
 
-    const cutHatchScale = isSheet ? Math.max(0.5, 2.5 / (3.5 * Math.max(scale, 1e-4))) : 20.0;
     const cutLoopHatches =
-      showClipped && view?.cutLoops && view.cutLoops.length > 0
-        ? view.cutLoops.map((loop) => {
-            const pat =
-              view.zCut.cutFillHatchPattern === "CROSS" ? "ANSI32" : view.zCut.cutFillHatchPattern;
-            const boundary = loop.points.map(([x, y]) => ({ x, y }));
-            return {
-              rgba: view.zCut.cutFillRgba || loop.rgba,
-              boundary,
-              isSolid: pat === "SOLID",
-              lines: pat === "SOLID" ? [] : generateHatchLines(boundary, pat, cutHatchScale, 45),
-            };
-          })
-        : [];
+      showClipped && vid !== undefined ? (cutLoopHatchesByView.get(vid) ?? []) : [];
 
     const symHeight = isSheet ? 7 / Math.max(scale, 1e-5) : 260;
 
     return (
       <>
-        {/* Clipped: Section Cut-Fill Loops */}
-        {showClipped && cutLoopHatches.map((cl, i) => (
-          <g key={`cut-${vid}-${i}`} pointerEvents="none">
-            <polygon
-              points={mPts(cl.boundary)}
-              fill={cl.isSolid ? rgbaToCss(cl.rgba, 0.35) : rgbaToCss(cl.rgba, 0.12)}
-              stroke={rgbaToCss(cl.rgba, 0.85)}
-              strokeWidth={1.6}
-            />
-            {cl.lines.map((seg, li) => {
-              const sp0 = mPt(seg.p0.x, seg.p0.y);
-              const sp1 = mPt(seg.p1.x, seg.p1.y);
-              return (
-                <line
-                  key={`cl-${li}`}
-                  x1={sp0.x}
-                  y1={sp0.y}
-                  x2={sp1.x}
-                  y2={sp1.y}
+        {/* Clipped: Section / Z-Cut Fill Loops */}
+        {showClipped && cutLoopHatches.map((cl, i) => {
+          const pathD = cl.isSolid ? "" : buildHatchPathD(cl.lines, mPt);
+          return (
+            <g key={`cut-${vid}-${i}`} pointerEvents="none">
+              <polygon
+                points={mPts(cl.boundary)}
+                fill={cl.isSolid ? rgbaToCss(cl.rgba, 0.35) : rgbaToCss(cl.rgba, 0.12)}
+                fillRule="evenodd"
+                stroke={rgbaToCss(cl.rgba, 0.85)}
+                strokeWidth={1.6}
+              />
+              {pathD && (
+                <path
+                  d={pathD}
+                  fill="none"
                   stroke={rgbaToCss(cl.rgba, 0.65)}
                   strokeWidth={1}
                 />
-              );
-            })}
-          </g>
-        ))}
+              )}
+            </g>
+          );
+        })}
 
-        {/* User 2D Hatch Regions */}
-        {showClipped && doc.hatches
-          .filter((h) => belongsHere(h.viewId))
+        {/* User 2D Hatch Regions (unclipped so hatches never vanish outside view box) */}
+        {showUnclipped && doc.hatches
+          .filter((h) => h.space !== "sheet" && belongsHere(h.viewId))
           .map((h) => {
             const layer = doc.layers[h.layerId];
             if (layer && (!layer.visible || layer.frozen)) return null;
             const isSel = selection?.kind === "hatch" && selection.id === h.id;
-            const col = isSel ? accentStroke : rgbaToCss(layer?.colorOverrideRgba ?? h.rgba, 0.8);
-            const lines = generateHatchLines(h.boundary, h.pattern, h.scale, h.angleDeg);
+            const baseRgba = layer?.colorOverrideRgba ?? h.rgba;
+            const op = h.opacity ?? 0.35;
+            const col = isSel ? accentStroke : rgbaToCss(baseRgba, Math.max(0.45, Math.min(1, op + 0.35)));
+            const lines = userHatchLinesMap.get(h.id) ?? [];
+            const pathD = h.pattern === "SOLID" ? "" : buildHatchPathD(lines, mPt);
             return (
               <g
                 key={h.id}
@@ -1446,25 +1536,20 @@ export function VectorOverlayLayer({
               >
                 <polygon
                   points={mPts(h.boundary)}
-                  fill={h.pattern === "SOLID" ? rgbaToCss(h.rgba, 0.35) : "rgba(148,163,184,0.06)"}
+                  fill={h.pattern === "SOLID" ? rgbaToCss(baseRgba, op) : rgbaToCss(baseRgba, Math.min(0.12, op * 0.25))}
+                  fillRule="evenodd"
                   stroke={col}
                   strokeWidth={isSel ? 2 : 1}
                 />
-                {lines.map((seg, li) => {
-                  const sp0 = mPt(seg.p0.x, seg.p0.y);
-                  const sp1 = mPt(seg.p1.x, seg.p1.y);
-                  return (
-                    <line
-                      key={li}
-                      x1={sp0.x}
-                      y1={sp0.y}
-                      x2={sp1.x}
-                      y2={sp1.y}
-                      stroke={col}
-                      strokeWidth={0.9}
-                    />
-                  );
-                })}
+                {pathD && (
+                  <path
+                    d={pathD}
+                    fill="none"
+                    stroke={col}
+                    strokeWidth={0.9}
+                    strokeOpacity={Math.max(0.15, Math.min(1, op + 0.4))}
+                  />
+                )}
               </g>
             );
           })}
@@ -3199,6 +3284,60 @@ export function VectorOverlayLayer({
           : renderViewContent(activeView, "both")}
       </g>
 
+      {/* Sheet-Space User 2D Hatch Regions (drawn outside views or on empty sheets) */}
+      {isSheet &&
+        doc.hatches
+          .filter((h) => h.space === "sheet" && h.sheetId === activeSheet?.id)
+          .map((h) => {
+            const layer = doc.layers[h.layerId];
+            if (layer && (!layer.visible || layer.frozen)) return null;
+            const isSel = selection?.kind === "hatch" && selection.id === h.id;
+            const baseRgba = layer?.colorOverrideRgba ?? h.rgba;
+            const op = h.opacity ?? 0.35;
+            const col = isSel ? accentStroke : rgbaToCss(baseRgba, Math.max(0.45, Math.min(1, op + 0.35)));
+            const lines = userHatchLinesMap.get(h.id) ?? [];
+            const pathD =
+              h.pattern === "SOLID"
+                ? ""
+                : buildHatchPathD(lines, (x, y) => ({ x: toSx(x), y: toSy(y) }));
+            const ptsStr = h.boundary
+              .map((p) => `${toSx(p.x).toFixed(1)},${toSy(p.y).toFixed(1)}`)
+              .join(" ");
+            return (
+              <g
+                key={h.id}
+                className="sheet-hatch-region"
+                pointerEvents={canSelectSvg ? "auto" : "none"}
+                onClick={(e) => {
+                  if (!canSelectSvg) return;
+                  e.stopPropagation();
+                  setSelection({ kind: "hatch", id: h.id });
+                }}
+              >
+                <polygon
+                  points={ptsStr}
+                  fill={
+                    h.pattern === "SOLID"
+                      ? rgbaToCss(baseRgba, op)
+                      : rgbaToCss(baseRgba, Math.min(0.12, op * 0.25))
+                  }
+                  fillRule="evenodd"
+                  stroke={col}
+                  strokeWidth={isSel ? 2 : 1}
+                />
+                {pathD && (
+                  <path
+                    d={pathD}
+                    fill="none"
+                    stroke={col}
+                    strokeWidth={0.9}
+                    strokeOpacity={Math.max(0.15, Math.min(1, op + 0.4))}
+                  />
+                )}
+              </g>
+            );
+          })}
+
       {/* Sheet-Space Movable ISO 128-30 Projection Angle Symbols */}
       {isSheet &&
         (doc.projectionSymbols ?? [])
@@ -4031,7 +4170,9 @@ export function VectorOverlayLayer({
 
       {/* Draggable On-Sheet Hole Tables */}
       {isSheet &&
-        (doc.holeTables ?? []).map((ht) => {
+        (doc.holeTables ?? [])
+          .filter((ht) => sheetViews.some((v) => v.id === ht.viewId))
+          .map((ht) => {
           const d = getSheetDragDelta("hole_table", ht.id);
           const baseGrid = buildHoleTableGrid(ht);
           const preview = getPreviewGridTable(

@@ -308,11 +308,13 @@ export async function exportVectorFile(
   format: ExportFormat,
   outputPath: string,
   overlayJson?: string,
-  dwgOptions?: { dwgVersion?: string; converterPath?: string }
+  dwgOptions?: { dwgVersion?: string; converterPath?: string },
+  viewId?: number
 ): Promise<EngineExportInfo | void> {
   if (!isTauriRuntime()) return;
   return exportVector({
     ed2dPath,
+    viewId,
     format,
     outputPath,
     overlayJson,

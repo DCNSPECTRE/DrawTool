@@ -39,6 +39,7 @@ export interface SheetTextMm {
   italic?: boolean;
   fontFamily?: string;
   rgba?: number;
+  textStylePresetId?: string;
 }
 
 export interface SheetLogoGeometry {
@@ -321,6 +322,7 @@ export function computeSheetLayout(
       italic: f.italic,
       fontFamily: f.fontFamily,
       rgba: f.rgba,
+      textStylePresetId: f.textStylePresetId,
     }));
     titleBlockFields = indexedVisibleFields.map(({ field: f, index }) => {
       const fx = tbX + f.xMm * scaleX;

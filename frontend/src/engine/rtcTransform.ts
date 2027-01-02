@@ -48,7 +48,7 @@ export class RtcRebaser {
 
     this.currentOriginX = ox;
     this.currentOriginY = oy;
-    this.lastRevision = snapshot.revision;
+    this.lastRevision = snapshot.linesRevision ?? snapshot.revision;
     this.cached = {
       rtcOriginXMm: ox,
       rtcOriginYMm: oy,

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { alignBalloonsMagnetically } from "@/engine/balloonLayout";
 import {
   bomTableToCsv,
@@ -10,6 +10,10 @@ import {
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
 import type { BomRow, BomTableColumn, CustomTable } from "@/types/cad";
+
+const BOM_ROW_HEIGHT = 36;
+const BOM_OVERSCAN = 10;
+const BOM_VIRTUALIZE_THRESHOLD = 100;
 
 const DEFAULT_BOM_COLUMNS: BomTableColumn[] = [
   { key: "itemNumber", header: "ITEM", widthMm: 14 },
@@ -51,6 +55,23 @@ export function BomTablePanel({ onEditTable, onNewExcelTable }: BomTablePanelPro
   const [showColEditor, setShowColEditor] = useState(false);
   const [newColName, setNewColName] = useState("");
   const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
+  const bomListRef = useRef<HTMLDivElement | null>(null);
+  const [bomScrollTop, setBomScrollTop] = useState(0);
+  const [bomListHeight, setBomListHeight] = useState(320);
+
+  useEffect(() => {
+    const el = bomListRef.current;
+    if (!el) return;
+    setBomListHeight(el.clientHeight || 320);
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        setBomListHeight(Math.max(entry.contentRect.height, BOM_ROW_HEIGHT));
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [subTab]);
 
   const bom = useMemo(
     () =>
@@ -340,10 +361,29 @@ export function BomTablePanel({ onEditTable, onNewExcelTable }: BomTablePanelPro
             </div>
           </div>
 
-          <div className="bom-list">
+          <div
+            ref={bomListRef}
+            className="bom-list"
+            onScroll={(e) => setBomScrollTop(e.currentTarget.scrollTop)}
+          >
             {bom.rows.length === 0 ? (
               <div className="empty-hint">No leaf parts available for BOM.</div>
             ) : (
+              (() => {
+                const virtualize = bom.rows.length > BOM_VIRTUALIZE_THRESHOLD;
+                const startIdx = virtualize
+                  ? Math.max(0, Math.floor(bomScrollTop / BOM_ROW_HEIGHT) - BOM_OVERSCAN)
+                  : 0;
+                const endIdx = virtualize
+                  ? Math.min(
+                      bom.rows.length,
+                      Math.ceil((bomScrollTop + bomListHeight) / BOM_ROW_HEIGHT) + BOM_OVERSCAN
+                    )
+                  : bom.rows.length;
+                const padTop = virtualize ? startIdx * BOM_ROW_HEIGHT : 0;
+                const padBottom = virtualize ? Math.max(0, (bom.rows.length - endIdx) * BOM_ROW_HEIGHT) : 0;
+                const rowsToRender = virtualize ? bom.rows.slice(startIdx, endIdx) : bom.rows;
+                return (
               <table className="bom-table">
                 <thead>
                   <tr>
@@ -354,7 +394,12 @@ export function BomTablePanel({ onEditTable, onNewExcelTable }: BomTablePanelPro
                   </tr>
                 </thead>
                 <tbody>
-                  {bom.rows.map((row) => {
+                  {padTop > 0 && (
+                    <tr aria-hidden="true">
+                      <td colSpan={4} style={{ height: padTop, padding: 0, border: 0 }} />
+                    </tr>
+                  )}
+                  {rowsToRender.map((row) => {
                     const isEditing = editingNodeId === row.xcafNodeId;
                     return (
                       <tr
@@ -414,8 +459,15 @@ export function BomTablePanel({ onEditTable, onNewExcelTable }: BomTablePanelPro
                       </tr>
                     );
                   })}
+                  {padBottom > 0 && (
+                    <tr aria-hidden="true">
+                      <td colSpan={4} style={{ height: padBottom, padding: 0, border: 0 }} />
+                    </tr>
+                  )}
                 </tbody>
               </table>
+                );
+              })()
             )}
           </div>
 

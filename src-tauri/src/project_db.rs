@@ -77,6 +77,40 @@ impl ProjectDb {
         Ok(())
     }
 
+    pub fn save_document_json_auto(
+        project_path: &Path,
+        document_json: &str,
+    ) -> Result<(), ProjectDbError> {
+        let parsed = serde_json::from_str::<serde_json::Value>(document_json).ok();
+        let project_name = parsed
+            .as_ref()
+            .and_then(|d| d.get("projectName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Untitled DrawTool");
+        let source_model_path = parsed
+            .as_ref()
+            .and_then(|d| d.get("sourceModelPath"))
+            .and_then(|v| v.as_str());
+        let source_sha256 = parsed
+            .as_ref()
+            .and_then(|d| d.get("sourceSha256"))
+            .and_then(|v| v.as_str());
+        let cache_path = parsed
+            .as_ref()
+            .and_then(|d| d.get("cachePath"))
+            .and_then(|v| v.as_str());
+        Self::save_document_parsed(
+            project_path,
+            project_name,
+            source_model_path,
+            source_sha256,
+            cache_path,
+            document_json,
+            parsed.as_ref(),
+        )
+    }
+
+    #[allow(dead_code)]
     pub fn save_document_json(
         project_path: &Path,
         project_name: &str,
@@ -84,6 +118,27 @@ impl ProjectDb {
         source_sha256: Option<&str>,
         cache_path: Option<&str>,
         document_json: &str,
+    ) -> Result<(), ProjectDbError> {
+        let parsed = serde_json::from_str::<serde_json::Value>(document_json).ok();
+        Self::save_document_parsed(
+            project_path,
+            project_name,
+            source_model_path,
+            source_sha256,
+            cache_path,
+            document_json,
+            parsed.as_ref(),
+        )
+    }
+
+    fn save_document_parsed(
+        project_path: &Path,
+        project_name: &str,
+        source_model_path: Option<&str>,
+        source_sha256: Option<&str>,
+        cache_path: Option<&str>,
+        document_json: &str,
+        doc_opt: Option<&serde_json::Value>,
     ) -> Result<(), ProjectDbError> {
         if let Some(parent) = project_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -116,9 +171,13 @@ impl ProjectDb {
             ],
         )?;
 
-        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(document_json) {
+        if let Some(doc) = doc_opt {
             tx.execute("DELETE FROM layers", [])?;
             if let Some(layers) = doc.get("layers").and_then(|v| v.as_object()) {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO layers (id, name, visible, frozen, locked, color_override_rgba, lineweight_mm, linetype, plottable)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )?;
                 for (key, l) in layers {
                     let id = l
                         .get("id")
@@ -133,16 +192,16 @@ impl ProjectDb {
                     let lineweight_mm = l.get("lineweightMm").and_then(|v| v.as_f64()).unwrap_or(0.25);
                     let linetype = l.get("linetype").and_then(|v| v.as_str()).unwrap_or("Continuous");
                     let plottable = i64::from(l.get("plottable").and_then(|v| v.as_bool()).unwrap_or(true));
-                    tx.execute(
-                        "INSERT INTO layers (id, name, visible, frozen, locked, color_override_rgba, lineweight_mm, linetype, plottable)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                        params![id, name, visible, frozen, locked, color_override, lineweight_mm, linetype, plottable],
-                    )?;
+                    stmt.execute(params![id, name, visible, frozen, locked, color_override, lineweight_mm, linetype, plottable])?;
                 }
             }
 
             tx.execute("DELETE FROM sheets", [])?;
             if let Some(sheets) = doc.get("sheets").and_then(|v| v.as_array()) {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO sheets (id, sheet_number, name, paper_standard, width_mm, height_mm, title_block_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
                 for s in sheets {
                     let id = s.get("id").and_then(|v| v.as_str()).unwrap_or("sheet-1");
                     let sheet_number = s.get("number").and_then(|v| v.as_str()).unwrap_or("1/1");
@@ -154,16 +213,16 @@ impl ProjectDb {
                         .get("titleBlock")
                         .map(|tb| tb.to_string())
                         .unwrap_or_else(|| "{}".to_string());
-                    tx.execute(
-                        "INSERT INTO sheets (id, sheet_number, name, paper_standard, width_mm, height_mm, title_block_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![id, sheet_number, name, paper_standard, width_mm, height_mm, title_block_json],
-                    )?;
+                    stmt.execute(params![id, sheet_number, name, paper_standard, width_mm, height_mm, title_block_json])?;
                 }
             }
 
             tx.execute("DELETE FROM views", [])?;
             if let Some(views) = doc.get("views").and_then(|v| v.as_array()) {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO views (id, sheet_id, view_type, projection_mode, scale, matrix_json, z_cut_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
                 for v in views {
                     let id = v.get("id").and_then(|x| x.as_i64()).unwrap_or(1);
                     let sheet_id = v.get("sheetId").and_then(|x| x.as_str()).unwrap_or("sheet-1");
@@ -181,11 +240,7 @@ impl ProjectDb {
                         .get("zCut")
                         .map(|z| z.to_string())
                         .unwrap_or_else(|| "{}".to_string());
-                    tx.execute(
-                        "INSERT INTO views (id, sheet_id, view_type, projection_mode, scale, matrix_json, z_cut_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                        params![id, sheet_id, view_type, projection_mode, scale, matrix_json, z_cut_json],
-                    )?;
+                    stmt.execute(params![id, sheet_id, view_type, projection_mode, scale, matrix_json, z_cut_json])?;
                 }
             }
 
@@ -194,47 +249,54 @@ impl ProjectDb {
                 .get("activeSheetId")
                 .and_then(|v| v.as_str())
                 .unwrap_or("sheet-1");
-            let insert_group = |field: &str, kind: &str| -> Result<(), ProjectDbError> {
-                if let Some(items) = doc.get(field).and_then(|v| v.as_array()) {
-                    for (idx, item) in items.iter().enumerate() {
-                        let fallback_id = format!("{kind}-{idx}");
-                        let id = item
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&fallback_id);
-                        let sheet_id = item
-                            .get("sheetId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(default_sheet);
-                        let view_id = item.get("viewId").and_then(|v| v.as_i64());
-                        let payload_json = item.to_string();
-                        tx.execute(
-                            "INSERT INTO annotations (id, sheet_id, view_id, kind, payload_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                            params![id, sheet_id, view_id, kind, payload_json],
-                        )?;
+            {
+                let mut ann_stmt = tx.prepare_cached(
+                    "INSERT INTO annotations (id, sheet_id, view_id, kind, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                let mut insert_group = |field: &str, kind: &str| -> Result<(), ProjectDbError> {
+                    if let Some(items) = doc.get(field).and_then(|v| v.as_array()) {
+                        for (idx, item) in items.iter().enumerate() {
+                            let fallback_id = format!("{kind}-{idx}");
+                            let raw_id = item
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(&fallback_id);
+                            let pk_id = format!("{kind}:{raw_id}");
+                            let sheet_id = item
+                                .get("sheetId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(default_sheet);
+                            let view_id = item.get("viewId").and_then(|v| v.as_i64());
+                            let payload_json = item.to_string();
+                            ann_stmt.execute(params![pk_id, sheet_id, view_id, kind, payload_json])?;
+                        }
                     }
-                }
-                Ok(())
-            };
-            insert_group("dimensions", "dimension")?;
-            insert_group("sketchEntities", "sketch")?;
-            insert_group("hatches", "hatch")?;
-            insert_group("balloons", "balloon")?;
-            insert_group("bomTables", "bom_table")?;
-            insert_group("customTables", "custom_table")?;
-            insert_group("scaleBars", "scale_bar")?;
-            insert_group("compasses", "compass")?;
-            insert_group("revisionClouds", "rev_cloud")?;
-            insert_group("leaderNotes", "leader_note")?;
-            insert_group("textNotes", "text_note")?;
-            insert_group("projectionSymbols", "projection_symbol")?;
-            insert_group("generalTables", "general_table")?;
-            insert_group("centerMarks", "center_mark")?;
-            insert_group("centerlines", "centerline")?;
+                    Ok(())
+                };
+                insert_group("dimensions", "dimension")?;
+                insert_group("sketchEntities", "sketch")?;
+                insert_group("hatches", "hatch")?;
+                insert_group("balloons", "balloon")?;
+                insert_group("bomTables", "bom_table")?;
+                insert_group("customTables", "custom_table")?;
+                insert_group("scaleBars", "scale_bar")?;
+                insert_group("compasses", "compass")?;
+                insert_group("revisionClouds", "rev_cloud")?;
+                insert_group("leaderNotes", "leader_note")?;
+                insert_group("textNotes", "text_note")?;
+                insert_group("projectionSymbols", "projection_symbol")?;
+                insert_group("generalTables", "general_table")?;
+                insert_group("centerMarks", "center_mark")?;
+                insert_group("centerlines", "centerline")?;
+            }
 
             tx.execute("DELETE FROM bom_overrides", [])?;
             if let Some(overrides) = doc.get("bomOverrides").and_then(|v| v.as_object()) {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO bom_overrides (xcaf_node_path, part_number, description, material, custom_props_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
                 for (key, ov) in overrides {
                     let node_path = ov
                         .get("xcafNodePath")
@@ -247,11 +309,7 @@ impl ProjectDb {
                         .get("customProperties")
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "{}".to_string());
-                    tx.execute(
-                        "INSERT INTO bom_overrides (xcaf_node_path, part_number, description, material, custom_props_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![node_path, part_number, description, material, custom_props_json],
-                    )?;
+                    stmt.execute(params![node_path, part_number, description, material, custom_props_json])?;
                 }
             }
         }
@@ -266,8 +324,10 @@ impl ProjectDb {
                 project_path.to_string_lossy().into_owned(),
             ));
         }
-        let conn = Connection::open(project_path)?;
-        Self::init_schema(&conn)?;
+        let conn = Connection::open_with_flags(
+            project_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
         let json: String = conn.query_row(
             "SELECT document_json FROM project_meta WHERE id = 1",
             [],
@@ -360,6 +420,42 @@ mod tests {
 
         let reloaded = ProjectDb::load_document_json(&tmp).unwrap();
         assert_eq!(reloaded, rich);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_composite_annotation_pk_and_readonly_load() {
+        let tmp = std::env::temp_dir().join("drawtool_test_composite_pk.edraw");
+        let _ = std::fs::remove_file(&tmp);
+
+        let doc = serde_json::json!({
+            "schemaVersion": 1,
+            "projectName": "Composite PK",
+            "units": "mm",
+            "activeSheetId": "sheet-1",
+            "layers": {},
+            "sheets": [],
+            "views": [],
+            "dimensions": [ { "id": "shared-1", "viewId": 1, "sheetId": "sheet-1" } ],
+            "sketchEntities": [ { "id": "shared-1", "kind": "line", "layerId": 0 } ],
+            "hatches": [ { "id": "shared-1", "sheetId": "sheet-1", "layerId": 0 } ],
+            "balloons": [ { "id": "shared-1", "viewId": 1, "sheetId": "sheet-1" } ],
+            "bomTables": [ { "id": "shared-1", "sheetId": "sheet-1" } ],
+            "bomOverrides": {}
+        })
+        .to_string();
+
+        ProjectDb::save_document_json_auto(&tmp, &doc).unwrap();
+        let conn = Connection::open(&tmp).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM annotations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 5);
+        drop(conn);
+
+        let loaded = ProjectDb::load_document_json(&tmp).unwrap();
+        assert_eq!(loaded, doc);
+
         let _ = std::fs::remove_file(&tmp);
     }
 }

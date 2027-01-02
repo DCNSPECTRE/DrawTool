@@ -8,6 +8,7 @@ import {
 import type { ShadedMesh2D } from "./shadeDecoder";
 import { getViewPresetMatrix } from "./viewPresets";
 import { buildSectionViewMatrix, resolveEffectiveProjectionParams } from "./derivedViewGeometry";
+import { deleteSpatialIndexForView, clearSpatialIndexCache } from "./spatialIndex";
 import type { BreakInterval, CutSectionLoop, DrawingView, Point2DMm, StandardViewOrientation } from "@/types/cad";
 
 export interface GeometryStoreSnapshot {
@@ -23,6 +24,8 @@ export interface GeometryStoreSnapshot {
   styleFlags: Uint32Array;
   shadedMesh?: ShadedMesh2D | null;
   revision: number;
+  linesRevision?: number;
+  shadeRevision?: number;
 }
 
 function createEmptySnapshot(revision: number, viewId?: number): GeometryStoreSnapshot {
@@ -39,6 +42,8 @@ function createEmptySnapshot(revision: number, viewId?: number): GeometryStoreSn
     styleFlags: new Uint32Array(0),
     shadedMesh: null,
     revision,
+    linesRevision: revision,
+    shadeRevision: revision,
   };
 }
 
@@ -1101,10 +1106,13 @@ class GeometryStore {
     viewId: number,
     snapshot: Omit<GeometryStoreSnapshot, "revision"> & { revision?: number }
   ): GeometryStoreSnapshot {
+    const rev = ++this.revisionSeq;
     const stored: GeometryStoreSnapshot = {
       ...snapshot,
       viewId,
-      revision: ++this.revisionSeq,
+      revision: rev,
+      linesRevision: rev,
+      shadeRevision: rev,
     };
     this.views.set(viewId, stored);
     this.notify();
@@ -1114,10 +1122,13 @@ class GeometryStore {
   setViewShadedMesh(viewId: number, mesh: ShadedMesh2D | null): void {
     const cur = this.views.get(viewId);
     if (!cur) return;
+    const rev = ++this.revisionSeq;
     this.views.set(viewId, {
       ...cur,
       shadedMesh: mesh,
-      revision: ++this.revisionSeq,
+      revision: rev,
+      linesRevision: cur.linesRevision ?? cur.revision,
+      shadeRevision: rev,
     });
     this.notify();
   }
@@ -1131,6 +1142,7 @@ class GeometryStore {
   }
 
   deleteViewSnapshot(viewId: number): void {
+    deleteSpatialIndexForView(viewId);
     if (this.views.delete(viewId)) {
       this.notify();
     }
@@ -1154,6 +1166,7 @@ class GeometryStore {
     if (viewId === undefined) {
       this.activeViewId = targetViewId;
     }
+    const rev = ++this.revisionSeq;
     const snapshot: GeometryStoreSnapshot = {
       viewId: targetViewId,
       segmentCount: decoded.segmentCount,
@@ -1166,7 +1179,9 @@ class GeometryStore {
       entityIds: decoded.entityIds,
       styleFlags: decoded.styleFlags,
       shadedMesh: null,
-      revision: ++this.revisionSeq,
+      revision: rev,
+      linesRevision: rev,
+      shadeRevision: rev,
     };
     this.views.set(targetViewId, snapshot);
     this.notify();
@@ -1175,6 +1190,7 @@ class GeometryStore {
 
   clearAllViews(): void {
     this.views.clear();
+    clearSpatialIndexCache();
     this.activeViewId = 1;
     this.revisionSeq++;
     this.notify();
@@ -1260,6 +1276,7 @@ class GeometryStore {
 
   clearForTests(): void {
     this.views.clear();
+    clearSpatialIndexCache();
     this.activeViewId = 1;
     this.notify();
   }

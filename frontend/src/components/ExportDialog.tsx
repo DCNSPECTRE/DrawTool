@@ -98,6 +98,25 @@ export function loadSavedDwgConverterPath(): string {
   return localStorage.getItem(DWG_CONVERTER_PATH_STORAGE_KEY) ?? "";
 }
 
+export function loadSavedPdfOptions(): { quality: PdfExportQuality; compress: boolean; includeShading: boolean } {
+  const quality = loadSavedPdfQuality();
+  if (typeof localStorage === "undefined") return { quality, compress: true, includeShading: true };
+  try {
+    const raw = localStorage.getItem(`${PDF_QUALITY_STORAGE_KEY}_opts`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<{ compress: boolean; includeShading: boolean }>;
+      return {
+        quality,
+        compress: typeof parsed.compress === "boolean" ? parsed.compress : true,
+        includeShading: typeof parsed.includeShading === "boolean" ? parsed.includeShading : true,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { quality, compress: true, includeShading: true };
+}
+
 export function ExportDialog({
   open,
   initialFormat,
@@ -106,9 +125,9 @@ export function ExportDialog({
   onRunExport,
 }: ExportDialogProps) {
   const [format, setFormat] = useState<ExportFormat>(initialFormat);
-  const [pdfQuality, setPdfQuality] = useState<PdfExportQuality>(() => loadSavedPdfQuality());
-  const [pdfCompress, setPdfCompress] = useState(true);
-  const [pdfIncludeShading, setPdfIncludeShading] = useState(true);
+  const [pdfQuality, setPdfQuality] = useState<PdfExportQuality>(() => loadSavedPdfOptions().quality);
+  const [pdfCompress, setPdfCompress] = useState<boolean>(() => loadSavedPdfOptions().compress);
+  const [pdfIncludeShading, setPdfIncludeShading] = useState<boolean>(() => loadSavedPdfOptions().includeShading);
   const [dxfVersion, setDxfVersion] = useState<DxfExportVersion>(() => loadSavedDxfPrefs().version);
   const [dxfProfile, setDxfProfile] = useState<DxfExportProfile>(() => loadSavedDxfPrefs().profile);
   const [dwgVersion, setDwgVersion] = useState("ACAD2018");
@@ -119,7 +138,10 @@ export function ExportDialog({
   useEffect(() => {
     if (!open) return;
     setFormat(initialFormat);
-    setPdfQuality(loadSavedPdfQuality());
+    const saved = loadSavedPdfOptions();
+    setPdfQuality(saved.quality);
+    setPdfCompress(saved.compress);
+    setPdfIncludeShading(saved.includeShading);
   }, [open, initialFormat]);
 
   const refreshConverters = (pathOverride?: string) => {
@@ -157,6 +179,10 @@ export function ExportDialog({
     if (typeof localStorage === "undefined") return;
     try {
       localStorage.setItem(PDF_QUALITY_STORAGE_KEY, pdfQuality);
+      localStorage.setItem(
+        `${PDF_QUALITY_STORAGE_KEY}_opts`,
+        JSON.stringify({ compress: pdfCompress, includeShading: pdfIncludeShading })
+      );
       localStorage.setItem(
         DXF_PREFS_STORAGE_KEY,
         JSON.stringify({ version: dxfVersion, profile: dxfProfile })

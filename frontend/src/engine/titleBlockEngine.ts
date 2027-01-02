@@ -50,8 +50,8 @@ export function createIso7200TitleBlock(): TitleBlockTemplate {
     logoBox: { xMm: 2, yMm: 35, widthMm: 36, heightMm: 15 },
     vectorLogoPaths: [],
     rects: [
-      { xMm: 0, yMm: 0, widthMm: 180, heightMm: 52, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
-      { xMm: 0, yMm: 33, widthMm: 180, heightMm: 19, fillRgba: 0xfff8fafc, strokeRgba: 0xff0f172a, lineweightMm: 0.35 },
+      { xMm: 0, yMm: 0, widthMm: 180, heightMm: 52, strokeRgba: 0xff2a170f, lineweightMm: 0.5 },
+      { xMm: 0, yMm: 33, widthMm: 180, heightMm: 19, fillRgba: 0xfffcfaf8, strokeRgba: 0xff2a170f, lineweightMm: 0.35 },
     ],
     lines: [
       // Horizontal dividers
@@ -101,7 +101,7 @@ export function createAnsiY141TitleBlock(): TitleBlockTemplate {
     logoBox: { xMm: 3, yMm: 38, widthMm: 48, heightMm: 15 },
     vectorLogoPaths: [],
     rects: [
-      { xMm: 0, yMm: 0, widthMm: 190, heightMm: 56, strokeRgba: 0xff0f172a, lineweightMm: 0.7 },
+      { xMm: 0, yMm: 0, widthMm: 190, heightMm: 56, strokeRgba: 0xff2a170f, lineweightMm: 0.7 },
     ],
     lines: [
       { x0Mm: 0, y0Mm: 36, x1Mm: 190, y1Mm: 36, lineweightMm: 0.5 },
@@ -149,8 +149,8 @@ export function createArchFacilityBannerTitleBlock(): TitleBlockTemplate {
     logoBox: { xMm: 4, yMm: 4, widthMm: 38, heightMm: 36 },
     vectorLogoPaths: [],
     rects: [
-      { xMm: 0, yMm: 0, widthMm: 260, heightMm: 44, strokeRgba: 0xff0f172a, lineweightMm: 0.7 },
-      { xMm: 205, yMm: 0, widthMm: 55, heightMm: 44, fillRgba: 0xfff1f5f9, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+      { xMm: 0, yMm: 0, widthMm: 260, heightMm: 44, strokeRgba: 0xff2a170f, lineweightMm: 0.7 },
+      { xMm: 205, yMm: 0, widthMm: 55, heightMm: 44, fillRgba: 0xfff9f5f1, strokeRgba: 0xff2a170f, lineweightMm: 0.5 },
     ],
     lines: [
       { x0Mm: 46, y0Mm: 0, x1Mm: 46, y1Mm: 44, lineweightMm: 0.35 },
@@ -192,7 +192,7 @@ export function createMinimalDetailTitleBlock(): TitleBlockTemplate {
     sourceFormat: "builtin",
     vectorLogoPaths: [],
     rects: [
-      { xMm: 0, yMm: 0, widthMm: 140, heightMm: 34, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+      { xMm: 0, yMm: 0, widthMm: 140, heightMm: 34, strokeRgba: 0xff2a170f, lineweightMm: 0.5 },
     ],
     lines: [
       { x0Mm: 0, y0Mm: 17, x1Mm: 140, y1Mm: 17, lineweightMm: 0.25 },
@@ -229,7 +229,7 @@ export function createInventorIsoTitleBlock(): TitleBlockTemplate {
     logoBox: { xMm: 2, yMm: 42, widthMm: 36, heightMm: 18 },
     vectorLogoPaths: [],
     rects: [
-      { xMm: 0, yMm: 0, widthMm: 200, heightMm: 64, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+      { xMm: 0, yMm: 0, widthMm: 200, heightMm: 64, strokeRgba: 0xff2a170f, lineweightMm: 0.5 },
     ],
     lines: [
       // Left sign-off stack (DRAWN / CHECKED / QA / MFG / APPROVED)
@@ -497,8 +497,8 @@ export function createIndustrialA1DrawingTemplate(): TitleBlockTemplate {
       sections: DRAWING_COLUMN_SECTION_PRESETS[0].sections.map((s) => ({ ...s })),
     },
     rects: [
-      { xMm: 0, yMm: 0, widthMm: 648, heightMm: 52, fillRgba: 0xffffffff, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
-      { xMm: 648, yMm: 0, widthMm: 165, heightMm: 72, fillRgba: 0xffffffff, strokeRgba: 0xff0f172a, lineweightMm: 0.5 },
+      { xMm: 0, yMm: 0, widthMm: 648, heightMm: 52, fillRgba: 0xffffffff, strokeRgba: 0xff2a170f, lineweightMm: 0.5 },
+      { xMm: 648, yMm: 0, widthMm: 165, heightMm: 72, fillRgba: 0xffffffff, strokeRgba: 0xff2a170f, lineweightMm: 0.5 },
     ],
     lines,
     fields: [
@@ -636,7 +636,7 @@ export function createGridTitleBlockTemplate(opts: {
     outerBorderLineweightMm: 0.7,
     sourceFormat: "custom",
     vectorLogoPaths: [],
-    rects: [{ xMm: 0, yMm: 0, widthMm: w, heightMm: h, strokeRgba: 0xff0f172a, lineweightMm: 0.5 }],
+    rects: [{ xMm: 0, yMm: 0, widthMm: w, heightMm: h, strokeRgba: 0xff2a170f, lineweightMm: 0.5 }],
     lines,
     fields,
   };
@@ -872,7 +872,7 @@ export function importTitleBlockFromDxf(dxfText: string, name?: string): TitleBl
     outerBorderLineweightMm: 0.7,
     sourceFormat: "dxf",
     vectorLogoPaths: [],
-    rects: [{ xMm: 0, yMm: 0, widthMm, heightMm, strokeRgba: 0xff0f172a, lineweightMm: 0.5 }],
+    rects: [{ xMm: 0, yMm: 0, widthMm, heightMm, strokeRgba: 0xff2a170f, lineweightMm: 0.5 }],
     lines: outLines,
     fields,
   };
@@ -1124,30 +1124,44 @@ export function importTitleBlockFromSvg(svgText: string, name?: string): TitleBl
   };
 }
 
-export function svgPathToPolylines(
+export interface StyledSvgPolyline {
+  points: Array<[number, number]>;
+  closed: boolean;
+}
+
+export function svgPathToStyledPolylines(
   pathD: string,
   box: { x: number; y: number; width: number; height: number },
   viewBox: [number, number, number, number] = [0, 0, 100, 100]
-): Array<Array<[number, number]>> {
+): StyledSvgPolyline[] {
   const [vbX, vbY, vbW, vbH] = viewBox;
-  const sx = box.width / Math.max(1e-6, vbW);
-  const sy = box.height / Math.max(1e-6, vbH);
+  const safeVbW = Math.max(1e-6, vbW);
+  const safeVbH = Math.max(1e-6, vbH);
+  // xMidYMid meet: preserve uniform aspect ratio centered inside box
+  const scale = Math.min(box.width / safeVbW, box.height / safeVbH);
+  const padX = (box.width - safeVbW * scale) * 0.5;
+  const padY = (box.height - safeVbH * scale) * 0.5;
   const toPt = (x: number, y: number): [number, number] => [
-    box.x + (x - vbX) * sx,
-    box.y + box.height - (y - vbY) * sy,
+    box.x + padX + (x - vbX) * scale,
+    box.y + box.height - padY - (y - vbY) * scale,
   ];
 
   const tokens = pathD.match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
   if (!tokens) return [];
 
-  const polylines: Array<Array<[number, number]>> = [];
+  const polylines: StyledSvgPolyline[] = [];
   let cur: Array<[number, number]> = [];
   let cmd = "";
+  let prevCmd = "";
   let idx = 0;
   let cx = 0;
   let cy = 0;
   let startX = 0;
   let startY = 0;
+  let lastC2x = 0;
+  let lastC2y = 0;
+  let lastQx = 0;
+  let lastQy = 0;
 
   const nextNum = (): number => Number(tokens[idx++] ?? 0);
   const isCmd = (tok: string | undefined) => !!tok && /^[a-zA-Z]$/.test(tok);
@@ -1157,7 +1171,7 @@ export function svgPathToPolylines(
       cmd = tokens[idx++];
     }
     if (cmd === "M" || cmd === "m") {
-      if (cur.length >= 2) polylines.push(cur);
+      if (cur.length >= 2) polylines.push({ points: cur, closed: false });
       const x = nextNum() + (cmd === "m" ? cx : 0);
       const y = nextNum() + (cmd === "m" ? cy : 0);
       cx = x;
@@ -1165,21 +1179,37 @@ export function svgPathToPolylines(
       startX = x;
       startY = y;
       cur = [toPt(cx, cy)];
+      prevCmd = cmd;
       cmd = cmd === "m" ? "l" : "L";
     } else if (cmd === "L" || cmd === "l") {
       cx = nextNum() + (cmd === "l" ? cx : 0);
       cy = nextNum() + (cmd === "l" ? cy : 0);
       cur.push(toPt(cx, cy));
+      prevCmd = cmd;
     } else if (cmd === "H" || cmd === "h") {
       cx = nextNum() + (cmd === "h" ? cx : 0);
       cur.push(toPt(cx, cy));
+      prevCmd = cmd;
     } else if (cmd === "V" || cmd === "v") {
       cy = nextNum() + (cmd === "v" ? cy : 0);
       cur.push(toPt(cx, cy));
-    } else if (cmd === "Q" || cmd === "q") {
-      const rel = cmd === "q";
-      const qx = nextNum() + (rel ? cx : 0);
-      const qy = nextNum() + (rel ? cy : 0);
+      prevCmd = cmd;
+    } else if (cmd === "Q" || cmd === "q" || cmd === "T" || cmd === "t") {
+      const rel = cmd === "q" || cmd === "t";
+      let qx: number;
+      let qy: number;
+      if (cmd === "T" || cmd === "t") {
+        if (prevCmd === "Q" || prevCmd === "q" || prevCmd === "T" || prevCmd === "t") {
+          qx = 2 * cx - lastQx;
+          qy = 2 * cy - lastQy;
+        } else {
+          qx = cx;
+          qy = cy;
+        }
+      } else {
+        qx = nextNum() + (rel ? cx : 0);
+        qy = nextNum() + (rel ? cy : 0);
+      }
       const ex = nextNum() + (rel ? cx : 0);
       const ey = nextNum() + (rel ? cy : 0);
       const p0x = cx, p0y = cy;
@@ -1190,12 +1220,27 @@ export function svgPathToPolylines(
         const y = inv * inv * p0y + 2 * inv * t * qy + t * t * ey;
         cur.push(toPt(x, y));
       }
+      lastQx = qx;
+      lastQy = qy;
       cx = ex;
       cy = ey;
-    } else if (cmd === "C" || cmd === "c") {
-      const rel = cmd === "c";
-      const x1 = nextNum() + (rel ? cx : 0);
-      const y1 = nextNum() + (rel ? cy : 0);
+      prevCmd = cmd;
+    } else if (cmd === "C" || cmd === "c" || cmd === "S" || cmd === "s") {
+      const rel = cmd === "c" || cmd === "s";
+      let x1: number;
+      let y1: number;
+      if (cmd === "S" || cmd === "s") {
+        if (prevCmd === "C" || prevCmd === "c" || prevCmd === "S" || prevCmd === "s") {
+          x1 = 2 * cx - lastC2x;
+          y1 = 2 * cy - lastC2y;
+        } else {
+          x1 = cx;
+          y1 = cy;
+        }
+      } else {
+        x1 = nextNum() + (rel ? cx : 0);
+        y1 = nextNum() + (rel ? cy : 0);
+      }
       const x2 = nextNum() + (rel ? cx : 0);
       const y2 = nextNum() + (rel ? cy : 0);
       const ex = nextNum() + (rel ? cx : 0);
@@ -1208,23 +1253,85 @@ export function svgPathToPolylines(
         const y = inv ** 3 * p0y + 3 * inv ** 2 * t * y1 + 3 * inv * t ** 2 * y2 + t ** 3 * ey;
         cur.push(toPt(x, y));
       }
+      lastC2x = x2;
+      lastC2y = y2;
       cx = ex;
       cy = ey;
+      prevCmd = cmd;
+    } else if (cmd === "A" || cmd === "a") {
+      const rel = cmd === "a";
+      let rx = Math.abs(nextNum());
+      let ry = Math.abs(nextNum());
+      const xRotDeg = nextNum();
+      const largeArc = nextNum() !== 0;
+      const sweepFlag = nextNum() !== 0;
+      const ex = nextNum() + (rel ? cx : 0);
+      const ey = nextNum() + (rel ? cy : 0);
+      if (rx < 1e-6 || ry < 1e-6) {
+        cur.push(toPt(ex, ey));
+      } else {
+        const phi = (xRotDeg * Math.PI) / 180;
+        const cosP = Math.cos(phi), sinP = Math.sin(phi);
+        const dx = (cx - ex) * 0.5, dy = (cy - ey) * 0.5;
+        const x1p = cosP * dx + sinP * dy;
+        const y1p = -sinP * dx + cosP * dy;
+        const lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
+        if (lam > 1) {
+          const sl = Math.sqrt(lam);
+          rx *= sl;
+          ry *= sl;
+        }
+        const rx2 = rx * rx, ry2 = ry * ry;
+        const x1p2 = x1p * x1p, y1p2 = y1p * y1p;
+        const sign = largeArc === sweepFlag ? -1 : 1;
+        const num = Math.max(0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2);
+        const den = Math.max(1e-12, rx2 * y1p2 + ry2 * x1p2);
+        const coef = sign * Math.sqrt(num / den);
+        const cxp = coef * ((rx * y1p) / ry);
+        const cyp = coef * (-(ry * x1p) / rx);
+        const ccx = cosP * cxp - sinP * cyp + (cx + ex) * 0.5;
+        const ccy = sinP * cxp + cosP * cyp + (cy + ey) * 0.5;
+        const ang = (ux: number, uy: number, vx: number, vy: number) =>
+          Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+        const t1 = ang(1, 0, (x1p - cxp) / rx, (y1p - cyp) / ry);
+        let dt = ang((x1p - cxp) / rx, (y1p - cyp) / ry, (-x1p - cxp) / rx, (-y1p - cyp) / ry);
+        if (!sweepFlag && dt > 0) dt -= 2 * Math.PI;
+        else if (sweepFlag && dt < 0) dt += 2 * Math.PI;
+        const steps = Math.max(6, Math.ceil((Math.abs(dt) / (Math.PI * 2)) * 24));
+        for (let s = 1; s <= steps; s++) {
+          const a = t1 + (dt * s) / steps;
+          const px = rx * Math.cos(a), py = ry * Math.sin(a);
+          cur.push(toPt(cosP * px - sinP * py + ccx, sinP * px + cosP * py + ccy));
+        }
+      }
+      cx = ex;
+      cy = ey;
+      prevCmd = cmd;
     } else if (cmd === "Z" || cmd === "z") {
       if (cur.length >= 2) {
-        cur.push(toPt(startX, startY));
-        polylines.push(cur);
+        polylines.push({ points: cur, closed: true });
       }
       cx = startX;
       cy = startY;
       cur = [];
+      prevCmd = cmd;
       cmd = "";
     } else {
       idx++;
     }
   }
-  if (cur.length >= 2) polylines.push(cur);
+  if (cur.length >= 2) polylines.push({ points: cur, closed: false });
   return polylines;
+}
+
+export function svgPathToPolylines(
+  pathD: string,
+  box: { x: number; y: number; width: number; height: number },
+  viewBox: [number, number, number, number] = [0, 0, 100, 100]
+): Array<Array<[number, number]>> {
+  return svgPathToStyledPolylines(pathD, box, viewBox).map((p) =>
+    p.closed && p.points.length >= 2 ? [...p.points, p.points[0]] : p.points
+  );
 }
 
 export function deriveTemplateFileName(name: string): string {

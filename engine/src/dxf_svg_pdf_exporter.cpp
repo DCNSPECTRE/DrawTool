@@ -14,6 +14,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -127,6 +128,8 @@ struct OverlayLine {
   uint32_t layer_id = 0;
   double lineweight_mm = 0.25;
   std::string linetype = "Continuous";
+  int clip_view_index = -1;
+  uint8_t draw_tier = 1;  // 0 = hidden, 1 = visible, 2 = section_cut
 };
 
 struct OverlayPolyline {
@@ -136,6 +139,7 @@ struct OverlayPolyline {
   uint32_t layer_id = 0;
   double lineweight_mm = 0.25;
   std::string linetype = "Continuous";
+  int clip_view_index = -1;
 };
 
 struct OverlayCircle {
@@ -162,6 +166,8 @@ struct OverlayPolygon {
   bool has_stroke = false;
   uint32_t stroke_rgba = 0xFF000000u;
   uint32_t layer_id = 0;
+  double lineweight_mm = 0.18;
+  int clip_view_index = -1;
 };
 
 struct OverlayText {
@@ -170,11 +176,24 @@ struct OverlayText {
   double height_mm = 3.5;
   double rotation_deg = 0.0;
   std::string align = "left";
+  std::string v_align = "baseline";
   uint32_t rgba = 0xFF000000u;
   uint32_t layer_id = 0;
   std::string font_family;
   bool bold = false;
   bool italic = false;
+};
+
+struct OverlayImage {
+  double x = 0.0;
+  double y = 0.0;
+  double width = 0.0;
+  double height = 0.0;
+  std::string format = "rgb_flate";  // "jpeg" | "rgb_flate"
+  uint32_t pixel_width = 0;
+  uint32_t pixel_height = 0;
+  std::string data_base64;
+  std::string alpha_base64;
 };
 
 struct PdfExportOptions {
@@ -216,7 +235,33 @@ struct OverlayData {
   std::vector<OverlayArc> arcs;
   std::vector<OverlayPolygon> polygons;
   std::vector<OverlayText> texts;
+  std::vector<OverlayImage> images;
 };
+
+template <typename T>
+T jsonVal(const nlohmann::json& j, const char* key, T fallback) {
+  auto it = j.find(key);
+  if (it == j.end() || it->is_null()) return fallback;
+  try {
+    if constexpr (std::is_same_v<T, std::string>) {
+      return it->is_string() ? it->get<std::string>() : fallback;
+    } else if constexpr (std::is_same_v<T, bool>) {
+      return it->is_boolean() ? it->get<bool>() : fallback;
+    } else if constexpr (std::is_floating_point_v<T>) {
+      return it->is_number() ? it->get<T>() : fallback;
+    } else if constexpr (std::is_integral_v<T>) {
+      if (it->is_number_unsigned() || it->is_number_integer()) {
+        return it->get<T>();
+      }
+      if (it->is_number_float()) {
+        return static_cast<T>(it->get<double>());
+      }
+      return fallback;
+    }
+  } catch (...) {
+  }
+  return fallback;
+}
 
 bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) {
   if (raw.empty()) return true;
@@ -232,364 +277,397 @@ bool parseOverlayJson(std::string_view raw, OverlayData& out, std::string& err) 
     return false;
   }
 
-  out.has_overlay = true;
-  if (doc.contains("mode") && doc["mode"].is_string()) {
-    out.mode = doc["mode"].get<std::string>();
-  }
+  try {
+    out.has_overlay = true;
+    out.mode = jsonVal<std::string>(doc, "mode", "model");
 
-  if (doc.contains("pdfOptions") && doc["pdfOptions"].is_object()) {
-    const auto& po = doc["pdfOptions"];
-    auto& dst = out.pdf_options;
-    dst.present = true;
-    dst.quality = po.value("quality", "standard");
-    dst.compress = true;
-    dst.include_shading = true;
-    if (dst.quality == "draft") {
-      dst.coord_decimals = 1;
-      dst.min_seg_len_mm = 0.25;
-      dst.max_shaded_tris = 8000;
-      dst.min_shaded_area2_mm2 = 0.40;
-    } else if (dst.quality == "high") {
-      dst.coord_decimals = 2;
-      dst.min_seg_len_mm = 0.03;
-      dst.max_shaded_tris = 60000;
-      dst.min_shaded_area2_mm2 = 0.02;
-    } else if (dst.quality == "maximum") {
-      dst.coord_decimals = 3;
-      dst.min_seg_len_mm = 0.0;
-      dst.max_shaded_tris = 120000;
-      dst.min_shaded_area2_mm2 = 1e-5;
-    } else {
-      dst.quality = "standard";
-      dst.coord_decimals = 1;
-      dst.min_seg_len_mm = 0.10;
-      dst.max_shaded_tris = 25000;
-      dst.min_shaded_area2_mm2 = 0.10;
+    if (doc.contains("pdfOptions") && doc["pdfOptions"].is_object()) {
+      const auto& po = doc["pdfOptions"];
+      auto& dst = out.pdf_options;
+      dst.present = true;
+      dst.quality = jsonVal<std::string>(po, "quality", "standard");
+      dst.compress = true;
+      dst.include_shading = true;
+      if (dst.quality == "draft") {
+        dst.coord_decimals = 1;
+        dst.min_seg_len_mm = 0.25;
+        dst.max_shaded_tris = 8000;
+        dst.min_shaded_area2_mm2 = 0.40;
+      } else if (dst.quality == "high") {
+        dst.coord_decimals = 2;
+        dst.min_seg_len_mm = 0.0;
+        dst.max_shaded_tris = 60000;
+        dst.min_shaded_area2_mm2 = 0.0;
+      } else if (dst.quality == "maximum") {
+        dst.coord_decimals = 3;
+        dst.min_seg_len_mm = 0.0;
+        dst.max_shaded_tris = 120000;
+        dst.min_shaded_area2_mm2 = 1e-5;
+      } else {
+        dst.quality = "standard";
+        dst.coord_decimals = 2;
+        dst.min_seg_len_mm = 0.02;
+        dst.max_shaded_tris = 25000;
+        dst.min_shaded_area2_mm2 = 0.02;
+      }
+      dst.compress = jsonVal<bool>(po, "compress", dst.compress);
+      dst.include_shading = jsonVal<bool>(po, "includeShading", dst.include_shading);
+      if (po.contains("coordDecimals") && po["coordDecimals"].is_number_integer()) {
+        dst.coord_decimals = std::clamp(po["coordDecimals"].get<int>(), 0, 4);
+      }
+      if (po.contains("minSegmentLengthMm") && po["minSegmentLengthMm"].is_number()) {
+        dst.min_seg_len_mm = std::max(0.0, po["minSegmentLengthMm"].get<double>());
+      }
+      if (po.contains("maxShadedTriangles") && po["maxShadedTriangles"].is_number_integer()) {
+        dst.max_shaded_tris = static_cast<size_t>(std::max(0, po["maxShadedTriangles"].get<int>()));
+      }
+      if (po.contains("minShadedTriAreaMm2") && po["minShadedTriAreaMm2"].is_number()) {
+        dst.min_shaded_area2_mm2 = std::max(0.0, po["minShadedTriAreaMm2"].get<double>() * 2.0);
+      }
     }
-    if (po.contains("compress") && po["compress"].is_boolean()) {
-      dst.compress = po["compress"].get<bool>();
-    }
-    if (po.contains("includeShading") && po["includeShading"].is_boolean()) {
-      dst.include_shading = po["includeShading"].get<bool>();
-    }
-    if (po.contains("coordDecimals") && po["coordDecimals"].is_number_integer()) {
-      dst.coord_decimals = std::clamp(po["coordDecimals"].get<int>(), 0, 4);
-    }
-    if (po.contains("minSegmentLengthMm") && po["minSegmentLengthMm"].is_number()) {
-      dst.min_seg_len_mm = std::max(0.0, po["minSegmentLengthMm"].get<double>());
-    }
-    if (po.contains("maxShadedTriangles") && po["maxShadedTriangles"].is_number_integer()) {
-      dst.max_shaded_tris = static_cast<size_t>(std::max(0, po["maxShadedTriangles"].get<int>()));
-    }
-    if (po.contains("minShadedTriAreaMm2") && po["minShadedTriAreaMm2"].is_number()) {
-      dst.min_shaded_area2_mm2 = std::max(0.0, po["minShadedTriAreaMm2"].get<double>() * 2.0);
-    }
-  }
 
-  if (doc.contains("dxfOptions") && doc["dxfOptions"].is_object()) {
-    const auto& dxo = doc["dxfOptions"];
-    const std::string ver = dxo.value("version", "R2010");
-    out.dxf_options.version = (ver == "R12" || ver == "r12" || ver == "AC1009") ? "R12" : "R2010";
-    const std::string prof = dxo.value("profile", "autocad");
-    out.dxf_options.profile = (prof == "microstation" || prof == "MicroStation") ? "microstation" : "autocad";
-  }
+    if (doc.contains("dxfOptions") && doc["dxfOptions"].is_object()) {
+      const auto& dxo = doc["dxfOptions"];
+      const std::string ver = jsonVal<std::string>(dxo, "version", "R2010");
+      out.dxf_options.version = (ver == "R12" || ver == "r12" || ver == "AC1009") ? "R12" : "R2010";
+      const std::string prof = jsonVal<std::string>(dxo, "profile", "autocad");
+      out.dxf_options.profile = (prof == "microstation" || prof == "MicroStation") ? "microstation" : "autocad";
+    }
 
-  if (doc.contains("sheet") && doc["sheet"].is_object()) {
-    const auto& s = doc["sheet"];
-    out.sheet.present = true;
-    out.sheet.paper_standard = s.value("paperStandard", "ISO_A1");
-    out.sheet.width_mm = std::max(10.0, s.value("widthMm", 841.0));
-    out.sheet.height_mm = std::max(10.0, s.value("heightMm", 594.0));
-    out.sheet.margin_left_mm = s.value("marginLeftMm", 20.0);
-    out.sheet.margin_mm = s.value("marginMm", 10.0);
-    out.sheet.sheet_number = s.value("sheetNumber", "");
-    out.sheet.sheet_name = s.value("sheetName", "");
-  }
+    if (doc.contains("sheet") && doc["sheet"].is_object()) {
+      const auto& s = doc["sheet"];
+      out.sheet.present = true;
+      out.sheet.paper_standard = jsonVal<std::string>(s, "paperStandard", "ISO_A1");
+      out.sheet.width_mm = std::max(10.0, jsonVal<double>(s, "widthMm", 841.0));
+      out.sheet.height_mm = std::max(10.0, jsonVal<double>(s, "heightMm", 594.0));
+      out.sheet.margin_left_mm = jsonVal<double>(s, "marginLeftMm", 20.0);
+      out.sheet.margin_mm = jsonVal<double>(s, "marginMm", 10.0);
+      out.sheet.sheet_number = jsonVal<std::string>(s, "sheetNumber", "");
+      out.sheet.sheet_name = jsonVal<std::string>(s, "sheetName", "");
+    }
 
-  auto parseNodeMaps = [](const nlohmann::json& obj,
-                          std::unordered_set<uint32_t>& hidden,
-                          std::unordered_map<uint32_t, uint32_t>& layer_ov,
-                          std::unordered_map<uint32_t, uint32_t>& color_ov,
-                          std::unordered_map<uint32_t, double>& opacity_ov,
-                          std::unordered_map<uint32_t, double>& fill_opacity_ov,
-                          std::unordered_map<uint32_t, double>& lw_ov,
-                          std::unordered_map<uint32_t, std::string>& lt_ov,
-                          std::unordered_map<uint32_t, std::string>& ds_ov) {
-    if (obj.contains("hiddenNodeIds") && obj["hiddenNodeIds"].is_array()) {
-      for (const auto& id : obj["hiddenNodeIds"]) {
-        if (id.is_number_unsigned() || id.is_number_integer()) {
-          hidden.insert(id.get<uint32_t>());
+    auto parseNodeMaps = [](const nlohmann::json& obj,
+                            std::unordered_set<uint32_t>& hidden,
+                            std::unordered_map<uint32_t, uint32_t>& layer_ov,
+                            std::unordered_map<uint32_t, uint32_t>& color_ov,
+                            std::unordered_map<uint32_t, double>& opacity_ov,
+                            std::unordered_map<uint32_t, double>& fill_opacity_ov,
+                            std::unordered_map<uint32_t, double>& lw_ov,
+                            std::unordered_map<uint32_t, std::string>& lt_ov,
+                            std::unordered_map<uint32_t, std::string>& ds_ov) {
+      if (obj.contains("hiddenNodeIds") && obj["hiddenNodeIds"].is_array()) {
+        for (const auto& id : obj["hiddenNodeIds"]) {
+          if (id.is_number_unsigned() || id.is_number_integer()) {
+            hidden.insert(id.get<uint32_t>());
+          }
         }
       }
-    }
-    if (obj.contains("nodeLayerOverrides") && obj["nodeLayerOverrides"].is_object()) {
-      for (const auto& [k, v] : obj["nodeLayerOverrides"].items()) {
-        if (v.is_number_unsigned() || v.is_number_integer()) {
-          try { layer_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>(); } catch (...) {}
+      if (obj.contains("nodeLayerOverrides") && obj["nodeLayerOverrides"].is_object()) {
+        for (const auto& [k, v] : obj["nodeLayerOverrides"].items()) {
+          if (v.is_number_unsigned() || v.is_number_integer()) {
+            try { layer_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>(); } catch (...) {}
+          }
         }
       }
-    }
-    if (obj.contains("nodeColorOverrides") && obj["nodeColorOverrides"].is_object()) {
-      for (const auto& [k, v] : obj["nodeColorOverrides"].items()) {
-        if (v.is_number_unsigned() || v.is_number_integer()) {
-          try { color_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>(); } catch (...) {}
+      if (obj.contains("nodeColorOverrides") && obj["nodeColorOverrides"].is_object()) {
+        for (const auto& [k, v] : obj["nodeColorOverrides"].items()) {
+          if (v.is_number_unsigned() || v.is_number_integer()) {
+            try { color_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<uint32_t>(); } catch (...) {}
+          }
         }
       }
-    }
-    if (obj.contains("nodeOpacityOverrides") && obj["nodeOpacityOverrides"].is_object()) {
-      for (const auto& [k, v] : obj["nodeOpacityOverrides"].items()) {
-        if (v.is_number()) {
-          try {
-            opacity_ov[static_cast<uint32_t>(std::stoul(k))] =
-                std::clamp(v.get<double>(), 0.05, 1.0);
-          } catch (...) {}
+      if (obj.contains("nodeOpacityOverrides") && obj["nodeOpacityOverrides"].is_object()) {
+        for (const auto& [k, v] : obj["nodeOpacityOverrides"].items()) {
+          if (v.is_number()) {
+            try {
+              opacity_ov[static_cast<uint32_t>(std::stoul(k))] =
+                  std::clamp(v.get<double>(), 0.05, 1.0);
+            } catch (...) {}
+          }
         }
       }
-    }
-    if (obj.contains("nodeFillOpacityOverrides") && obj["nodeFillOpacityOverrides"].is_object()) {
-      for (const auto& [k, v] : obj["nodeFillOpacityOverrides"].items()) {
-        if (v.is_number()) {
-          try {
-            fill_opacity_ov[static_cast<uint32_t>(std::stoul(k))] =
-                std::clamp(v.get<double>(), 0.05, 1.0);
-          } catch (...) {}
+      if (obj.contains("nodeFillOpacityOverrides") && obj["nodeFillOpacityOverrides"].is_object()) {
+        for (const auto& [k, v] : obj["nodeFillOpacityOverrides"].items()) {
+          if (v.is_number()) {
+            try {
+              fill_opacity_ov[static_cast<uint32_t>(std::stoul(k))] =
+                  std::clamp(v.get<double>(), 0.05, 1.0);
+            } catch (...) {}
+          }
         }
       }
-    }
-    if (obj.contains("nodeLineweightOverrides") && obj["nodeLineweightOverrides"].is_object()) {
-      for (const auto& [k, v] : obj["nodeLineweightOverrides"].items()) {
-        if (v.is_number()) {
-          try {
-            lw_ov[static_cast<uint32_t>(std::stoul(k))] =
-                std::max(0.05, v.get<double>());
-          } catch (...) {}
+      if (obj.contains("nodeLineweightOverrides") && obj["nodeLineweightOverrides"].is_object()) {
+        for (const auto& [k, v] : obj["nodeLineweightOverrides"].items()) {
+          if (v.is_number()) {
+            try {
+              lw_ov[static_cast<uint32_t>(std::stoul(k))] =
+                  std::max(0.05, v.get<double>());
+            } catch (...) {}
+          }
         }
       }
-    }
-    if (obj.contains("nodeLinetypeOverrides") && obj["nodeLinetypeOverrides"].is_object()) {
-      for (const auto& [k, v] : obj["nodeLinetypeOverrides"].items()) {
-        if (v.is_string()) {
-          try {
-            lt_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<std::string>();
-          } catch (...) {}
+      if (obj.contains("nodeLinetypeOverrides") && obj["nodeLinetypeOverrides"].is_object()) {
+        for (const auto& [k, v] : obj["nodeLinetypeOverrides"].items()) {
+          if (v.is_string()) {
+            try {
+              lt_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<std::string>();
+            } catch (...) {}
+          }
         }
       }
-    }
-    if (obj.contains("nodeDisplayStyleOverrides") && obj["nodeDisplayStyleOverrides"].is_object()) {
-      for (const auto& [k, v] : obj["nodeDisplayStyleOverrides"].items()) {
-        if (v.is_string()) {
-          try {
-            ds_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<std::string>();
-          } catch (...) {}
+      if (obj.contains("nodeDisplayStyleOverrides") && obj["nodeDisplayStyleOverrides"].is_object()) {
+        for (const auto& [k, v] : obj["nodeDisplayStyleOverrides"].items()) {
+          if (v.is_string()) {
+            try {
+              ds_ov[static_cast<uint32_t>(std::stoul(k))] = v.get<std::string>();
+            } catch (...) {}
+          }
         }
       }
-    }
-  };
+    };
 
-  auto parseVt = [&](const nlohmann::json& vt, OverlayViewTransform& out_vt) {
-    out_vt.present = true;
-    if (vt.contains("originMm") && vt["originMm"].is_array() &&
-        vt["originMm"].size() >= 2) {
-      out_vt.origin_x_mm = vt["originMm"][0].get<double>();
-      out_vt.origin_y_mm = vt["originMm"][1].get<double>();
-    }
-    out_vt.scale = vt.value("scale", 1.0);
-    out_vt.rotation_deg = vt.value("rotationDeg", 0.0);
-    if (vt.contains("rotCenterMm") && vt["rotCenterMm"].is_array() &&
-        vt["rotCenterMm"].size() >= 2) {
-      out_vt.has_rot_center = true;
-      out_vt.rot_center_mm = {
-          vt["rotCenterMm"][0].get<double>(),
-          vt["rotCenterMm"][1].get<double>(),
-      };
-    }
-    out_vt.display_style = vt.value("displayStyle", "wireframe_color");
-    if (vt.contains("clipRectMm") && vt["clipRectMm"].is_array() &&
-        vt["clipRectMm"].size() >= 4) {
-      out_vt.has_clip = true;
-      for (size_t i = 0; i < 4; ++i) {
-        out_vt.clip_rect_mm[i] = vt["clipRectMm"][i].get<double>();
+    auto parseVt = [&](const nlohmann::json& vt, OverlayViewTransform& out_vt) {
+      out_vt.present = true;
+      if (vt.contains("originMm") && vt["originMm"].is_array() &&
+          vt["originMm"].size() >= 2 &&
+          vt["originMm"][0].is_number() && vt["originMm"][1].is_number()) {
+        out_vt.origin_x_mm = vt["originMm"][0].get<double>();
+        out_vt.origin_y_mm = vt["originMm"][1].get<double>();
       }
-    }
-    if (vt.contains("clipCircleMm") && vt["clipCircleMm"].is_array() &&
-        vt["clipCircleMm"].size() >= 3) {
-      const double r = vt["clipCircleMm"][2].get<double>();
-      if (r > 1e-6) {
-        out_vt.has_clip_circle = true;
-        out_vt.clip_circle_mm = {
-            vt["clipCircleMm"][0].get<double>(),
-            vt["clipCircleMm"][1].get<double>(),
-            r,
+      out_vt.scale = jsonVal<double>(vt, "scale", 1.0);
+      out_vt.rotation_deg = jsonVal<double>(vt, "rotationDeg", 0.0);
+      if (vt.contains("rotCenterMm") && vt["rotCenterMm"].is_array() &&
+          vt["rotCenterMm"].size() >= 2 &&
+          vt["rotCenterMm"][0].is_number() && vt["rotCenterMm"][1].is_number()) {
+        out_vt.has_rot_center = true;
+        out_vt.rot_center_mm = {
+            vt["rotCenterMm"][0].get<double>(),
+            vt["rotCenterMm"][1].get<double>(),
         };
       }
-    }
-    parseNodeMaps(vt, out_vt.hidden_node_ids, out_vt.node_layer_overrides,
-                  out_vt.node_color_overrides, out_vt.node_opacity_overrides,
-                  out_vt.node_fill_opacity_overrides,
-                  out_vt.node_lineweight_overrides, out_vt.node_linetype_overrides,
-                  out_vt.node_display_style_overrides);
-  };
-
-  if (doc.contains("viewTransform") && doc["viewTransform"].is_object()) {
-    parseVt(doc["viewTransform"], out.view_transform);
-  }
-
-  if (doc.contains("extraViews") && doc["extraViews"].is_array()) {
-    for (const auto& ev : doc["extraViews"]) {
-      if (!ev.is_object()) continue;
-      OverlayExtraView extra;
-      extra.ed2d_path = ev.value("ed2dPath", "");
-      if (extra.ed2d_path.empty()) continue;
-      if (ev.contains("viewTransform") && ev["viewTransform"].is_object()) {
-        parseVt(ev["viewTransform"], extra.vt);
-      }
-      out.extra_views.push_back(std::move(extra));
-    }
-  }
-
-  if (doc.contains("layers") && doc["layers"].is_array()) {
-    for (const auto& l : doc["layers"]) {
-      if (!l.is_object()) continue;
-      OverlayLayer layer;
-      layer.id = l.value("id", 0u);
-      layer.name = l.value("name", "L_" + std::to_string(layer.id));
-      layer.visible = l.value("visible", true);
-      layer.frozen = l.value("frozen", false);
-      layer.plottable = l.value("plottable", true);
-      if (l.contains("colorOverrideRgba") && l["colorOverrideRgba"].is_number()) {
-        layer.has_color_override = true;
-        layer.color_override_rgba = l["colorOverrideRgba"].get<uint32_t>();
-      }
-      layer.lineweight_mm = std::max(0.05, l.value("lineweightMm", 0.25));
-      layer.linetype = l.value("linetype", "Continuous");
-      layer.opacity = std::clamp(l.value("opacity", 1.0), 0.05, 1.0);
-      out.layers[layer.id] = std::move(layer);
-    }
-  }
-
-  parseNodeMaps(doc, out.hidden_node_ids, out.node_layer_overrides,
-                out.node_color_overrides, out.node_opacity_overrides,
-                out.node_fill_opacity_overrides,
-                out.node_lineweight_overrides, out.node_linetype_overrides,
-                out.node_display_style_overrides);
-
-  if (doc.contains("lines") && doc["lines"].is_array()) {
-    for (const auto& item : doc["lines"]) {
-      if (!item.is_object()) continue;
-      out.lines.push_back({
-          item.value("x0", 0.0),
-          item.value("y0", 0.0),
-          item.value("x1", 0.0),
-          item.value("y1", 0.0),
-          item.value("rgba", 0xFF000000u),
-          item.value("layerId", 0u),
-          std::max(0.05, item.value("lineweightMm", 0.25)),
-          item.value("linetype", "Continuous"),
-      });
-    }
-  }
-
-  if (doc.contains("polylines") && doc["polylines"].is_array()) {
-    for (const auto& item : doc["polylines"]) {
-      if (!item.is_object() || !item.contains("points") || !item["points"].is_array()) {
-        continue;
-      }
-      OverlayPolyline pl;
-      for (const auto& pt : item["points"]) {
-        if (pt.is_array() && pt.size() >= 2) {
-          pl.points.push_back({pt[0].get<double>(), pt[1].get<double>()});
+      out_vt.display_style = jsonVal<std::string>(vt, "displayStyle", "wireframe_color");
+      if (vt.contains("clipRectMm") && vt["clipRectMm"].is_array() &&
+          vt["clipRectMm"].size() >= 4 &&
+          vt["clipRectMm"][0].is_number() && vt["clipRectMm"][1].is_number() &&
+          vt["clipRectMm"][2].is_number() && vt["clipRectMm"][3].is_number()) {
+        out_vt.has_clip = true;
+        for (size_t i = 0; i < 4; ++i) {
+          out_vt.clip_rect_mm[i] = vt["clipRectMm"][i].get<double>();
         }
       }
-      if (pl.points.size() < 2) continue;
-      pl.closed = item.value("closed", false);
-      pl.rgba = item.value("rgba", 0xFF000000u);
-      pl.layer_id = item.value("layerId", 0u);
-      pl.lineweight_mm = std::max(0.05, item.value("lineweightMm", 0.25));
-      pl.linetype = item.value("linetype", "Continuous");
-      out.polylines.push_back(std::move(pl));
-    }
-  }
-
-  if (doc.contains("circles") && doc["circles"].is_array()) {
-    for (const auto& item : doc["circles"]) {
-      if (!item.is_object()) continue;
-      const double r = item.value("radius", 0.0);
-      if (r <= 1e-6) continue;
-      out.circles.push_back({
-          item.value("cx", 0.0),
-          item.value("cy", 0.0),
-          r,
-          item.value("rgba", 0xFF000000u),
-          item.value("layerId", 0u),
-          std::max(0.05, item.value("lineweightMm", 0.25)),
-          item.value("linetype", "Continuous"),
-      });
-    }
-  }
-
-  if (doc.contains("arcs") && doc["arcs"].is_array()) {
-    for (const auto& item : doc["arcs"]) {
-      if (!item.is_object()) continue;
-      const double r = item.value("radius", 0.0);
-      if (r <= 1e-6) continue;
-      out.arcs.push_back({
-          item.value("cx", 0.0),
-          item.value("cy", 0.0),
-          r,
-          item.value("startDeg", 0.0),
-          item.value("endDeg", 90.0),
-          item.value("rgba", 0xFF000000u),
-          item.value("layerId", 0u),
-          std::max(0.05, item.value("lineweightMm", 0.25)),
-          item.value("linetype", "Continuous"),
-      });
-    }
-  }
-
-  if (doc.contains("polygons") && doc["polygons"].is_array()) {
-    for (const auto& item : doc["polygons"]) {
-      if (!item.is_object() || !item.contains("points") || !item["points"].is_array()) {
-        continue;
-      }
-      OverlayPolygon poly;
-      for (const auto& pt : item["points"]) {
-        if (pt.is_array() && pt.size() >= 2) {
-          poly.points.push_back({pt[0].get<double>(), pt[1].get<double>()});
+      if (vt.contains("clipCircleMm") && vt["clipCircleMm"].is_array() &&
+          vt["clipCircleMm"].size() >= 3 &&
+          vt["clipCircleMm"][0].is_number() && vt["clipCircleMm"][1].is_number() &&
+          vt["clipCircleMm"][2].is_number()) {
+        const double r = vt["clipCircleMm"][2].get<double>();
+        if (r > 1e-6) {
+          out_vt.has_clip_circle = true;
+          out_vt.clip_circle_mm = {
+              vt["clipCircleMm"][0].get<double>(),
+              vt["clipCircleMm"][1].get<double>(),
+              r,
+          };
         }
       }
-      if (poly.points.size() < 3) continue;
-      if (item.contains("fillRgba") && item["fillRgba"].is_number()) {
-        poly.has_fill = true;
-        poly.fill_rgba = item["fillRgba"].get<uint32_t>();
-      }
-      if (item.contains("strokeRgba") && item["strokeRgba"].is_number()) {
-        poly.has_stroke = true;
-        poly.stroke_rgba = item["strokeRgba"].get<uint32_t>();
-      }
-      poly.layer_id = item.value("layerId", 0u);
-      if (poly.has_fill || poly.has_stroke) {
-        out.polygons.push_back(std::move(poly));
-      }
-    }
-  }
+      parseNodeMaps(vt, out_vt.hidden_node_ids, out_vt.node_layer_overrides,
+                    out_vt.node_color_overrides, out_vt.node_opacity_overrides,
+                    out_vt.node_fill_opacity_overrides,
+                    out_vt.node_lineweight_overrides, out_vt.node_linetype_overrides,
+                    out_vt.node_display_style_overrides);
+    };
 
-  if (doc.contains("texts") && doc["texts"].is_array()) {
-    for (const auto& item : doc["texts"]) {
-      if (!item.is_object()) continue;
-      out.texts.push_back({
-          item.value("x", 0.0),
-          item.value("y", 0.0),
-          item.value("text", ""),
-          std::max(0.5, item.value("heightMm", 3.5)),
-          item.value("rotationDeg", 0.0),
-          item.value("align", "left"),
-          item.value("rgba", 0xFF000000u),
-          item.value("layerId", 0u),
-          item.value("fontFamily", ""),
-          item.value("bold", false),
-          item.value("italic", false),
-      });
+    if (doc.contains("viewTransform") && doc["viewTransform"].is_object()) {
+      parseVt(doc["viewTransform"], out.view_transform);
     }
+
+    if (doc.contains("extraViews") && doc["extraViews"].is_array()) {
+      for (const auto& ev : doc["extraViews"]) {
+        if (!ev.is_object()) continue;
+        OverlayExtraView extra;
+        extra.ed2d_path = jsonVal<std::string>(ev, "ed2dPath", "");
+        if (extra.ed2d_path.empty()) continue;
+        if (ev.contains("viewTransform") && ev["viewTransform"].is_object()) {
+          parseVt(ev["viewTransform"], extra.vt);
+        }
+        out.extra_views.push_back(std::move(extra));
+      }
+    }
+
+    if (doc.contains("layers") && doc["layers"].is_array()) {
+      for (const auto& l : doc["layers"]) {
+        if (!l.is_object()) continue;
+        OverlayLayer layer;
+        layer.id = jsonVal<uint32_t>(l, "id", 0u);
+        layer.name = jsonVal<std::string>(l, "name", "L_" + std::to_string(layer.id));
+        layer.visible = jsonVal<bool>(l, "visible", true);
+        layer.frozen = jsonVal<bool>(l, "frozen", false);
+        layer.plottable = jsonVal<bool>(l, "plottable", true);
+        if (l.contains("colorOverrideRgba") && l["colorOverrideRgba"].is_number()) {
+          layer.has_color_override = true;
+          layer.color_override_rgba = l["colorOverrideRgba"].get<uint32_t>();
+        }
+        layer.lineweight_mm = std::max(0.05, jsonVal<double>(l, "lineweightMm", 0.25));
+        layer.linetype = jsonVal<std::string>(l, "linetype", "Continuous");
+        layer.opacity = std::clamp(jsonVal<double>(l, "opacity", 1.0), 0.05, 1.0);
+        out.layers[layer.id] = std::move(layer);
+      }
+    }
+
+    parseNodeMaps(doc, out.hidden_node_ids, out.node_layer_overrides,
+                  out.node_color_overrides, out.node_opacity_overrides,
+                  out.node_fill_opacity_overrides,
+                  out.node_lineweight_overrides, out.node_linetype_overrides,
+                  out.node_display_style_overrides);
+
+    if (doc.contains("lines") && doc["lines"].is_array()) {
+      for (const auto& item : doc["lines"]) {
+        if (!item.is_object()) continue;
+        out.lines.push_back({
+            jsonVal<double>(item, "x0", 0.0),
+            jsonVal<double>(item, "y0", 0.0),
+            jsonVal<double>(item, "x1", 0.0),
+            jsonVal<double>(item, "y1", 0.0),
+            jsonVal<uint32_t>(item, "rgba", 0xFF000000u),
+            jsonVal<uint32_t>(item, "layerId", 0u),
+            std::max(0.05, jsonVal<double>(item, "lineweightMm", 0.25)),
+            jsonVal<std::string>(item, "linetype", "Continuous"),
+            jsonVal<int>(item, "clipViewIndex", -1),
+        });
+      }
+    }
+
+    if (doc.contains("polylines") && doc["polylines"].is_array()) {
+      for (const auto& item : doc["polylines"]) {
+        if (!item.is_object() || !item.contains("points") || !item["points"].is_array()) {
+          continue;
+        }
+        OverlayPolyline pl;
+        for (const auto& pt : item["points"]) {
+          if (pt.is_array() && pt.size() >= 2 && pt[0].is_number() && pt[1].is_number()) {
+            pl.points.push_back({pt[0].get<double>(), pt[1].get<double>()});
+          }
+        }
+        if (pl.points.size() < 2) continue;
+        pl.closed = jsonVal<bool>(item, "closed", false);
+        pl.rgba = jsonVal<uint32_t>(item, "rgba", 0xFF000000u);
+        pl.layer_id = jsonVal<uint32_t>(item, "layerId", 0u);
+        pl.lineweight_mm = std::max(0.05, jsonVal<double>(item, "lineweightMm", 0.25));
+        pl.linetype = jsonVal<std::string>(item, "linetype", "Continuous");
+        pl.clip_view_index = jsonVal<int>(item, "clipViewIndex", -1);
+        out.polylines.push_back(std::move(pl));
+      }
+    }
+
+    if (doc.contains("circles") && doc["circles"].is_array()) {
+      for (const auto& item : doc["circles"]) {
+        if (!item.is_object()) continue;
+        const double r = jsonVal<double>(item, "radius", 0.0);
+        if (r <= 1e-6) continue;
+        out.circles.push_back({
+            jsonVal<double>(item, "cx", 0.0),
+            jsonVal<double>(item, "cy", 0.0),
+            r,
+            jsonVal<uint32_t>(item, "rgba", 0xFF000000u),
+            jsonVal<uint32_t>(item, "layerId", 0u),
+            std::max(0.05, jsonVal<double>(item, "lineweightMm", 0.25)),
+            jsonVal<std::string>(item, "linetype", "Continuous"),
+        });
+      }
+    }
+
+    if (doc.contains("arcs") && doc["arcs"].is_array()) {
+      for (const auto& item : doc["arcs"]) {
+        if (!item.is_object()) continue;
+        const double r = jsonVal<double>(item, "radius", 0.0);
+        if (r <= 1e-6) continue;
+        out.arcs.push_back({
+            jsonVal<double>(item, "cx", 0.0),
+            jsonVal<double>(item, "cy", 0.0),
+            r,
+            jsonVal<double>(item, "startDeg", 0.0),
+            jsonVal<double>(item, "endDeg", 90.0),
+            jsonVal<uint32_t>(item, "rgba", 0xFF000000u),
+            jsonVal<uint32_t>(item, "layerId", 0u),
+            std::max(0.05, jsonVal<double>(item, "lineweightMm", 0.25)),
+            jsonVal<std::string>(item, "linetype", "Continuous"),
+        });
+      }
+    }
+
+    if (doc.contains("polygons") && doc["polygons"].is_array()) {
+      for (const auto& item : doc["polygons"]) {
+        if (!item.is_object() || !item.contains("points") || !item["points"].is_array()) {
+          continue;
+        }
+        OverlayPolygon poly;
+        for (const auto& pt : item["points"]) {
+          if (pt.is_array() && pt.size() >= 2 && pt[0].is_number() && pt[1].is_number()) {
+            poly.points.push_back({pt[0].get<double>(), pt[1].get<double>()});
+          }
+        }
+        if (poly.points.size() < 3) continue;
+        if (item.contains("fillRgba") && item["fillRgba"].is_number()) {
+          poly.has_fill = true;
+          poly.fill_rgba = item["fillRgba"].get<uint32_t>();
+        }
+        if (item.contains("strokeRgba") && item["strokeRgba"].is_number()) {
+          poly.has_stroke = true;
+          poly.stroke_rgba = item["strokeRgba"].get<uint32_t>();
+        }
+        poly.layer_id = jsonVal<uint32_t>(item, "layerId", 0u);
+        poly.lineweight_mm = std::max(0.05, jsonVal<double>(item, "lineweightMm", 0.18));
+        poly.clip_view_index = jsonVal<int>(item, "clipViewIndex", -1);
+        if (poly.has_fill || poly.has_stroke) {
+          out.polygons.push_back(std::move(poly));
+        }
+      }
+    }
+
+    if (doc.contains("texts") && doc["texts"].is_array()) {
+      for (const auto& item : doc["texts"]) {
+        if (!item.is_object()) continue;
+        out.texts.push_back({
+            jsonVal<double>(item, "x", 0.0),
+            jsonVal<double>(item, "y", 0.0),
+            jsonVal<std::string>(item, "text", ""),
+            std::max(0.5, jsonVal<double>(item, "heightMm", 3.5)),
+            jsonVal<double>(item, "rotationDeg", 0.0),
+            jsonVal<std::string>(item, "align", "left"),
+            jsonVal<std::string>(item, "vAlign", "baseline"),
+            jsonVal<uint32_t>(item, "rgba", 0xFF000000u),
+            jsonVal<uint32_t>(item, "layerId", 0u),
+            jsonVal<std::string>(item, "fontFamily", ""),
+            jsonVal<bool>(item, "bold", false),
+            jsonVal<bool>(item, "italic", false),
+        });
+      }
+    }
+
+    if (doc.contains("images") && doc["images"].is_array()) {
+      for (const auto& item : doc["images"]) {
+        if (!item.is_object()) continue;
+        OverlayImage img;
+        img.x = jsonVal<double>(item, "x", 0.0);
+        img.y = jsonVal<double>(item, "y", 0.0);
+        img.width = jsonVal<double>(item, "width", 0.0);
+        img.height = jsonVal<double>(item, "height", 0.0);
+        img.format = jsonVal<std::string>(item, "format", "rgb_flate");
+        img.pixel_width = jsonVal<uint32_t>(item, "pixelWidth", 0u);
+        img.pixel_height = jsonVal<uint32_t>(item, "pixelHeight", 0u);
+        img.data_base64 = jsonVal<std::string>(item, "dataBase64", "");
+        img.alpha_base64 = jsonVal<std::string>(item, "alphaBase64", "");
+        if (img.width > 0.1 && img.height > 0.1 && img.pixel_width > 0 && img.pixel_height > 0 &&
+            !img.data_base64.empty()) {
+          out.images.push_back(std::move(img));
+        }
+      }
+    }
+  } catch (const std::exception& ex) {
+    err = std::string("Failed parsing export overlay JSON: ") + ex.what();
+    return false;
+  } catch (...) {
+    err = "Unknown error parsing export overlay JSON";
+    return false;
   }
   return true;
 }
@@ -703,47 +781,309 @@ std::string xmlEscape(const std::string& s) {
   return out;
 }
 
+std::vector<uint32_t> decodeUtf8Codepoints(const std::string& s) {
+  std::vector<uint32_t> cps;
+  cps.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (c0 < 0x80u) {
+      cps.push_back(c0);
+      ++i;
+    } else if ((c0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      if ((c1 & 0xC0u) == 0x80u) {
+        cps.push_back(((c0 & 0x1Fu) << 6u) | (c1 & 0x3Fu));
+        i += 2;
+      } else {
+        ++i;
+      }
+    } else if ((c0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+        cps.push_back(((c0 & 0x0Fu) << 12u) | ((c1 & 0x3Fu) << 6u) | (c2 & 0x3Fu));
+        i += 3;
+      } else {
+        ++i;
+      }
+    } else if ((c0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+      if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+        cps.push_back(((c0 & 0x07u) << 18u) | ((c1 & 0x3Fu) << 12u) |
+                      ((c2 & 0x3Fu) << 6u) | (c3 & 0x3Fu));
+        i += 4;
+      } else {
+        ++i;
+      }
+    } else {
+      ++i;
+    }
+  }
+  return cps;
+}
+
+bool isGdtGlyphCodepoint(uint32_t cp) {
+  switch (cp) {
+    case 0x2316u:  // ⌖ position
+    case 0x23E5u:  // ⏥ flatness
+    case 0x23E4u:  // ⏤ straightness
+    case 0x25CBu:  // ○ circularity
+    case 0x232Du:  // ⌭ cylindricity
+    case 0x22A5u:  // ⊥ perpendicularity
+    case 0x2225u:  // ∥ parallelism
+    case 0x2220u:  // ∠ angularity
+    case 0x25CEu:  // ◎ concentricity
+    case 0x2197u:  // ↗ circular runout
+      return true;
+    default:
+      return false;
+  }
+}
+
+void appendOctalByte(std::string& out, unsigned char b) {
+  out.push_back('\\');
+  out.push_back(static_cast<char>('0' + ((b >> 6u) & 0x7u)));
+  out.push_back(static_cast<char>('0' + ((b >> 3u) & 0x7u)));
+  out.push_back(static_cast<char>('0' + (b & 0x7u)));
+}
+
+int unicodeToWinAnsi(uint32_t cp) {
+  if (cp >= 0x20u && cp <= 0x7Eu) return static_cast<int>(cp);
+  if (cp >= 0xA0u && cp <= 0xFFu) return static_cast<int>(cp);
+  switch (cp) {
+    case 0x20ACu: return 0x80;  // €
+    case 0x201Au: return 0x82;  // ‚
+    case 0x0192u: return 0x83;  // ƒ
+    case 0x201Eu: return 0x84;  // „
+    case 0x2026u: return 0x85;  // …
+    case 0x2020u: return 0x86;  // †
+    case 0x2021u: return 0x87;  // ‡
+    case 0x02C6u: return 0x88;  // ˆ
+    case 0x2030u: return 0x89;  // ‰
+    case 0x0160u: return 0x8A;  // Š
+    case 0x2039u: return 0x8B;  // ‹
+    case 0x0152u: return 0x8C;  // Œ
+    case 0x017Du: return 0x8E;  // Ž
+    case 0x2018u: return 0x91;  // ‘
+    case 0x2019u: return 0x92;  // ’
+    case 0x201Cu: return 0x93;  // “
+    case 0x201Du: return 0x94;  // ”
+    case 0x2022u: return 0x95;  // •
+    case 0x2013u: return 0x96;  // –
+    case 0x2014u: return 0x97;  // —
+    case 0x02DCu: return 0x98;  // ˜
+    case 0x2122u: return 0x99;  // ™
+    case 0x0161u: return 0x9A;  // š
+    case 0x203Au: return 0x9B;  // ›
+    case 0x0153u: return 0x9C;  // œ
+    case 0x017Eu: return 0x9E;  // ž
+    case 0x0178u: return 0x9F;  // Ÿ
+    default: return -1;
+  }
+}
+
 std::string pdfEscapeText(const std::string& s) {
   std::string out;
   out.reserve(s.size() + 12);
-  for (size_t i = 0; i < s.size(); ++i) {
-    const unsigned char ch = static_cast<unsigned char>(s[i]);
-    if (ch == '\\' || ch == '(' || ch == ')') {
-      out.push_back('\\');
-      out.push_back(static_cast<char>(ch));
-    } else if (ch >= 32 && ch <= 126) {
-      out.push_back(static_cast<char>(ch));
-    } else if (ch == '\t' || ch == '\n') {
+  for (uint32_t cp : decodeUtf8Codepoints(s)) {
+    if (cp == '\t' || cp == '\n' || cp == '\r') {
       out.push_back(' ');
-    } else if (ch == 0xC2 && i + 1 < s.size()) {
-      const unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
-      ++i;
-      if (c2 == 0xB0) out += "\\260";       // degree °
-      else if (c2 == 0xB1) out += "\\261";  // plus-minus ±
-      else if (c2 == 0xB2) out += "\\262";  // ²
-      else if (c2 == 0xB3) out += "\\263";  // ³
-      else if (c2 == 0xB5) out += "\\265";  // µ
-      else out.push_back(' ');
-    } else if (ch == 0xC3 && i + 1 < s.size()) {
-      const unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
-      ++i;
-      if (c2 == 0x98) out += "\\330";       // Ø
-      else if (c2 == 0xB8) out += "\\370";  // ø
-      else if (c2 == 0x97) out += "\\327";  // ×
-      else out.push_back(' ');
-    } else if (ch == 0xE2 && i + 2 < s.size()) {
-      const unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
-      const unsigned char c3 = static_cast<unsigned char>(s[i + 2]);
-      i += 2;
-      if (c2 == 0x80 && c3 == 0x94) out += "\\227";       // em dash —
-      else if (c2 == 0x80 && c3 == 0x93) out += "\\226";  // en dash –
-      else if (c2 == 0x80 && c3 == 0xA2) out += "\\225";  // bullet •
-      else out.push_back('-');
-    } else if (ch < 0x80) {
-      out.push_back(' ');
+      continue;
+    }
+    const int wa = unicodeToWinAnsi(cp);
+    if (wa >= 0) {
+      if (wa == '\\' || wa == '(' || wa == ')') {
+        out.push_back('\\');
+        out.push_back(static_cast<char>(wa));
+      } else if (wa >= 0x20 && wa <= 0x7E) {
+        out.push_back(static_cast<char>(wa));
+      } else {
+        appendOctalByte(out, static_cast<unsigned char>(wa));
+      }
+      continue;
+    }
+    switch (cp) {
+      case 0x2264u: out += "<="; break;  // ≤
+      case 0x2265u: out += ">="; break;  // ≥
+      case 0x2260u: out += "!="; break;  // ≠
+      case 0x2248u: out.push_back('~'); break;  // ≈
+      case 0x2192u: out += "->"; break;  // →
+      case 0x2190u: out += "<-"; break;  // ←
+      case 0x2191u: out.push_back('^'); break;  // ↑
+      case 0x2193u: out.push_back('v'); break;  // ↓
+      case 0x03A9u: out += "Ohm"; break;  // Ω
+      case 0x0394u: out += "d"; break;    // Δ
+      case 0x03A6u: appendOctalByte(out, 0xD8); break;  // Φ -> Ø approx
+      case 0x03C6u: appendOctalByte(out, 0xF8); break;  // φ -> ø approx
+      default:
+        out.push_back('?');
+        break;
     }
   }
   return out;
+}
+
+double pdfCharWidthEm(uint32_t cp, int font_family_idx, bool bold) {
+  // font_family_idx: 0 = Helvetica, 1 = Times, 2 = Courier
+  if (font_family_idx == 2) return 0.600;
+  // Standard-14 AFM advance widths for ASCII 32..126 (units per 1000 em)
+  static constexpr uint16_t kHelv[95] = {
+      278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+      556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+      1015,667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+      667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+      333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+      556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584};
+  static constexpr uint16_t kHelvB[95] = {
+      278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+      556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+      975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+      667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+      333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+      611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584};
+  static constexpr uint16_t kTimes[95] = {
+      250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278,
+      500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444,
+      921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722,
+      556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500,
+      333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500,
+      500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541};
+  static constexpr uint16_t kTimesB[95] = {
+      250, 333, 555, 500, 500, 1000,833, 278, 333, 333, 500, 570, 250, 333, 250, 278,
+      500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500,
+      930, 722, 667, 722, 722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778,
+      611, 778, 722, 556, 667, 722, 722, 1000,722, 722, 667, 333, 278, 333, 581, 500,
+      333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500,
+      556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520};
+  if (cp >= 32u && cp <= 126u) {
+    const size_t idx = static_cast<size_t>(cp - 32u);
+    if (font_family_idx == 1) return static_cast<double>(bold ? kTimesB[idx] : kTimes[idx]) / 1000.0;
+    return static_cast<double>(bold ? kHelvB[idx] : kHelv[idx]) / 1000.0;
+  }
+  if (cp == 0x00B7u || cp == 0x2022u) return 0.30;  // · •
+  if (cp == 0x00B0u) return 0.40;                   // °
+  if (cp == 0x00D8u || cp == 0x00F8u) return 0.72;  // Ø ø
+  if (cp == 0x00B1u || cp == 0x00D7u) return 0.58;  // ± ×
+  if (cp == 0x2014u) return 1.00;                   // —
+  if (cp == 0x2013u) return 0.56;                   // –
+  if (isGdtGlyphCodepoint(cp)) return 1.00;
+  return bold ? 0.62 : 0.55;
+}
+
+double pdfEstimateTextWidthPt(const std::string& text, double h_pt, int font_family_idx, bool bold) {
+  double em = 0.0;
+  for (uint32_t cp : decodeUtf8Codepoints(text)) {
+    em += pdfCharWidthEm(cp, font_family_idx, bold);
+  }
+  return em * h_pt;
+}
+
+std::string decodeBase64(const std::string& input) {
+  static constexpr int8_t kTable[256] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+  std::string out;
+  out.reserve((input.size() * 3) / 4);
+  int val = 0;
+  int valb = -8;
+  for (unsigned char c : input) {
+    if (c == '=') break;
+    const int d = kTable[c];
+    if (d == -1) continue;
+    val = (val << 6) + d;
+    valb += 6;
+    if (valb >= 0) {
+      out.push_back(static_cast<char>((val >> valb) & 0xFF));
+      valb -= 8;
+    }
+  }
+  return out;
+}
+
+void drawPdfGdtGlyph(std::ostringstream& s,
+                     uint32_t cp,
+                     double cx,
+                     double cy,
+                     double size,
+                     double cos_r,
+                     double sin_r) {
+  auto tx = [&](double lx, double ly) -> std::pair<double, double> {
+    return {cx + lx * cos_r - ly * sin_r, cy + lx * sin_r + ly * cos_r};
+  };
+  auto line = [&](double x0, double y0, double x1, double y1) {
+    const auto p0 = tx(x0 * size, y0 * size);
+    const auto p1 = tx(x1 * size, y1 * size);
+    s << p0.first << " " << p0.second << " m " << p1.first << " " << p1.second << " l S ";
+  };
+  auto circle = [&](double ox, double oy, double r) {
+    const double rr = r * size;
+    const double k = 0.552284749831 * rr;
+    auto pc = tx(ox * size, oy * size);
+    const double x = pc.first;
+    const double y = pc.second;
+    s << (x + rr) << " " << y << " m "
+      << (x + rr) << " " << (y + k) << " " << (x + k) << " " << (y + rr) << " " << x << " " << (y + rr) << " c "
+      << (x - k) << " " << (y + rr) << " " << (x - rr) << " " << (y + k) << " " << (x - rr) << " " << y << " c "
+      << (x - rr) << " " << (y - k) << " " << (x - k) << " " << (y - rr) << " " << x << " " << (y - rr) << " c "
+      << (x + k) << " " << (y - rr) << " " << (x + rr) << " " << (y - k) << " " << (x + rr) << " " << y << " c h S ";
+  };
+
+  s << "[] 0 d " << std::max(0.4, size * 0.085) << " w ";
+  switch (cp) {
+    case 0x2316u:  // Position ⌖
+      circle(0.0, 0.0, 0.28);
+      line(-0.44, 0.0, 0.44, 0.0);
+      line(0.0, -0.44, 0.0, 0.44);
+      break;
+    case 0x23E5u:  // Flatness ⏥
+      line(-0.44, -0.22, 0.20, -0.22);
+      line(0.20, -0.22, 0.44, 0.22);
+      line(0.44, 0.22, -0.20, 0.22);
+      line(-0.20, 0.22, -0.44, -0.22);
+      break;
+    case 0x23E4u:  // Straightness ⏤
+      line(-0.45, 0.0, 0.45, 0.0);
+      break;
+    case 0x25CBu:  // Circularity ○
+      circle(0.0, 0.0, 0.36);
+      break;
+    case 0x232Du:  // Cylindricity ⌭
+      circle(0.0, 0.0, 0.24);
+      line(-0.42, -0.34, 0.06, 0.38);
+      line(-0.06, -0.38, 0.42, 0.34);
+      break;
+    case 0x22A5u:  // Perpendicularity ⊥
+      line(-0.40, -0.34, 0.40, -0.34);
+      line(0.0, -0.34, 0.0, 0.38);
+      break;
+    case 0x2225u:  // Parallelism ∥
+      line(-0.32, -0.36, 0.08, 0.36);
+      line(-0.08, -0.36, 0.32, 0.36);
+      break;
+    case 0x2220u:  // Angularity ∠
+      line(-0.40, -0.28, 0.40, -0.28);
+      line(-0.40, -0.28, 0.32, 0.34);
+      break;
+    case 0x25CEu:  // Concentricity ◎
+      circle(0.0, 0.0, 0.38);
+      circle(0.0, 0.0, 0.19);
+      break;
+    case 0x2197u:  // Circular Runout ↗
+      line(-0.34, -0.36, 0.34, 0.36);
+      line(0.34, 0.36, 0.08, 0.30);
+      line(0.34, 0.36, 0.26, 0.10);
+      break;
+    default:
+      break;
+  }
 }
 
 std::string dxfMtextEscape(const std::string& s) {
@@ -817,10 +1157,24 @@ bool clipLineCircle(double& x0,
 }
 
 uint32_t applyAlphaToRgba(uint32_t rgba, double opacity) {
+  if (rgba == 0u) return 0u;
   const double a_base = static_cast<double>((rgba >> 24u) & 0xFFu);
   const double a_eff = (a_base > 0.0 ? a_base : 255.0) * std::clamp(opacity, 0.05, 1.0);
   const uint32_t ab = static_cast<uint32_t>(std::clamp(std::lround(a_eff), 1L, 255L));
   return (rgba & 0x00FFFFFFu) | (ab << 24u);
+}
+
+uint32_t modulateOverrideShade(uint32_t base_rgba, uint32_t override_rgba) {
+  const double br = static_cast<double>(base_rgba & 0xFFu);
+  const double bg = static_cast<double>((base_rgba >> 8u) & 0xFFu);
+  const double bb = static_cast<double>((base_rgba >> 16u) & 0xFFu);
+  const double base_lum = std::clamp((0.299 * br + 0.587 * bg + 0.114 * bb) / 255.0, 0.0, 1.0);
+  const double gain = 0.62 + (1.15 - 0.62) * base_lum;
+  const uint32_t or_ = static_cast<uint32_t>(std::clamp(std::lround((override_rgba & 0xFFu) * gain), 0L, 255L));
+  const uint32_t og_ = static_cast<uint32_t>(std::clamp(std::lround(((override_rgba >> 8u) & 0xFFu) * gain), 0L, 255L));
+  const uint32_t ob_ = static_cast<uint32_t>(std::clamp(std::lround(((override_rgba >> 16u) & 0xFFu) * gain), 0L, 255L));
+  const uint32_t a = (override_rgba >> 24u) & 0xFFu;
+  return or_ | (og_ << 8u) | (ob_ << 16u) | ((a > 0 ? a : 255u) << 24u);
 }
 
 uint32_t toGrayscaleShade(uint32_t rgba) {
@@ -829,7 +1183,7 @@ uint32_t toGrayscaleShade(uint32_t rgba) {
   const double b = static_cast<double>((rgba >> 16u) & 0xFFu);
   const uint32_t a = (rgba >> 24u) & 0xFFu;
   const double lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-  const double remapped = 0.42 + 0.52 * std::clamp(lum, 0.0, 1.0);
+  const double remapped = 0.38 + 0.56 * std::clamp(lum, 0.0, 1.0);
   const uint32_t gv = static_cast<uint32_t>(std::clamp(std::lround(remapped * 255.0), 0L, 255L));
   return gv | (gv << 8u) | (gv << 16u) | ((a > 0 ? a : 255u) << 24u);
 }
@@ -986,20 +1340,30 @@ void appendShadedPolygonsForView(const std::filesystem::path& ed2d_path,
     }
 
     uint32_t tri_rgba = t.rgba;
+    bool has_explicit_color = false;
+    uint32_t override_rgb = t.rgba;
     double layer_opacity = 1.0;
     if (auto it = overlay.layers.find(layer_id); it != overlay.layers.end()) {
       const auto& l = it->second;
       if (!l.visible || l.frozen || !l.plottable) continue;
       layer_opacity = l.opacity;
-      if (l.has_color_override) tri_rgba = l.color_override_rgba;
+      if (l.has_color_override) {
+        has_explicit_color = true;
+        override_rgb = l.color_override_rgba;
+      }
     }
     if (auto cit = overlay.node_color_overrides.find(t.entity_id);
         cit != overlay.node_color_overrides.end()) {
-      tri_rgba = cit->second;
+      has_explicit_color = true;
+      override_rgb = cit->second;
     }
     if (auto vcit = vt.node_color_overrides.find(t.entity_id);
         vcit != vt.node_color_overrides.end()) {
-      tri_rgba = vcit->second;
+      has_explicit_color = true;
+      override_rgb = vcit->second;
+    }
+    if (has_explicit_color) {
+      tri_rgba = modulateOverrideShade(t.rgba, override_rgb);
     }
     double node_opacity = 1.0;
     if (auto oit = overlay.node_opacity_overrides.find(t.entity_id);
@@ -1049,7 +1413,7 @@ void appendShadedPolygonsForView(const std::filesystem::path& ed2d_path,
     const double area2 = std::abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]));
     if (area2 < min_area2) continue;
 
-    uint32_t final_rgba = (eff_ds == "shaded_bw") ? toGrayscaleShade(tri_rgba) : tri_rgba;
+    uint32_t final_rgba = (eff_ds == "shaded_bw" && !has_explicit_color) ? toGrayscaleShade(tri_rgba) : tri_rgba;
     if (rgb_quant > 1u) {
       const uint32_t rq = std::min<uint32_t>(255u, ((final_rgba & 0xFFu) / rgb_quant) * rgb_quant);
       const uint32_t gq = std::min<uint32_t>(255u, (((final_rgba >> 8u) & 0xFFu) / rgb_quant) * rgb_quant);
@@ -1135,6 +1499,7 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
     std::string linetype = "Continuous";
     double layer_opacity = 1.0;
     bool has_explicit_color = false;
+    bool has_explicit_lw = false;
 
     if (auto it = overlay.layers.find(layer_id); it != overlay.layers.end()) {
       const auto& l = it->second;
@@ -1145,7 +1510,16 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
         has_explicit_color = true;
       }
       lw_mm = l.lineweight_mm;
+      has_explicit_lw = true;
       linetype = l.linetype;
+    }
+
+    if (!has_explicit_lw) {
+      static constexpr double kIsoLw[10] = {0.13, 0.13, 0.18, 0.25, 0.35, 0.50, 0.70, 1.00, 1.40, 2.00};
+      const uint32_t lw_idx = (seg.style_flags & format::kStyleLineweightMask) >> format::kStyleLineweightShift;
+      if (lw_idx > 0u && lw_idx < 10u) {
+        lw_mm = kIsoLw[lw_idx];
+      }
     }
 
     if (auto cit = overlay.node_color_overrides.find(seg.entity_id);
@@ -1172,10 +1546,12 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
     if (auto lwit = overlay.node_lineweight_overrides.find(seg.entity_id);
         lwit != overlay.node_lineweight_overrides.end()) {
       lw_mm = lwit->second;
+      has_explicit_lw = true;
     }
     if (auto vlwit = vt.node_lineweight_overrides.find(seg.entity_id);
         vlwit != vt.node_lineweight_overrides.end()) {
       lw_mm = vlwit->second;
+      has_explicit_lw = true;
     }
 
     if (auto ltit = overlay.node_linetype_overrides.find(seg.entity_id);
@@ -1187,9 +1563,11 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
       linetype = vltit->second;
     }
 
+    const bool is_section_cut = (seg.style_flags & format::kStyleFlagSectionCut) != 0;
+    const uint8_t draw_tier = is_hidden ? 0u : (is_section_cut ? 2u : 1u);
     if (is_hidden) {
       linetype = "Hidden";
-    } else if ((seg.style_flags & format::kStyleFlagSectionCut) != 0) {
+    } else if (is_section_cut) {
       linetype = "Continuous";
       lw_mm = std::max(lw_mm, 0.5);
     } else if ((seg.style_flags & format::kStyleFlagSilhouette) != 0) {
@@ -1237,7 +1615,7 @@ void appendResolvedModelLinesForView(const LoadedEd2d& data,
       if ((dx * dx + dy * dy) < min_seg_sq) continue;
     }
 
-    lines.push_back({x0, y0, x1, y1, rgba, layer_id, lw_mm, std::move(linetype)});
+    lines.push_back({x0, y0, x1, y1, rgba, layer_id, lw_mm, std::move(linetype), -1, draw_tier});
   }
 }
 
@@ -1338,7 +1716,7 @@ std::string pdfDashCommand(const std::string& lt) {
   if (lt == "LongDash" || lt == "LONGDASH") return "[10 3] 0 d\n";
   if (lt == "Center" || lt == "CENTER") return "[8 2 2 2] 0 d\n";
   if (lt == "Phantom" || lt == "PHANTOM") return "[8 2 2 2 2 2] 0 d\n";
-  if (lt == "Section" || lt == "SECTION") return "[6 2] 0 d\n";
+  if (lt == "Section" || lt == "SECTION") return "[12 3.5 2 3.5] 0 d\n";
   return "[] 0 d\n";
 }
 
@@ -1779,6 +2157,7 @@ ExportResult exportDxfR2010(const LoadedEd2d& data,
   }
 
   for (const auto& poly : overlay.polygons) {
+    if (poly.points.size() < 3) continue;
     if (poly.has_fill) {
       body << "0\nHATCH\n5\n" << allocHandle() << "\n330\n" << h_blkrec_model
            << "\n100\nAcDbEntity\n"
@@ -2108,7 +2487,11 @@ void appendPdfArcBezier(std::ostringstream& stream,
     px = nx;
     py = ny;
   }
-  stream << "S\n";
+  if (std::abs(sweep) >= (2.0 * kPi - 1e-3)) {
+    stream << "h S\n";
+  } else {
+    stream << "S\n";
+  }
 }
 
 // Self-contained zero-dependency RFC 1950 (zlib) + RFC 1951 (fixed-Huffman DEFLATE) compressor
@@ -2322,6 +2705,7 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       if (y > max_y) max_y = y;
     };
     for (const auto& vb : views) {
+      for (const auto& sp : vb.shaded_polys) for (const auto& p : sp.points) grow(p[0], p[1]);
       for (const auto& l : vb.lines) { grow(l.x0, l.y0); grow(l.x1, l.y1); }
     }
     for (const auto& l : overlay.lines) { grow(l.x0, l.y0); grow(l.x1, l.y1); }
@@ -2337,12 +2721,14 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
   constexpr double kMarginPt = 24.0;
   const double fit_scale = std::min((page_w_pt - 2.0 * kMarginPt) / span_x,
                                     (page_h_pt - 2.0 * kMarginPt) / span_y);
+  const double fit_off_x = 0.5 * (page_w_pt - span_x * fit_scale);
+  const double fit_off_y = 0.5 * (page_h_pt - span_y * fit_scale);
 
   auto toPtX = [&](double x) -> double {
-    return sheet_mode ? (x * kMmToPt) : (kMarginPt + (x - min_x) * fit_scale);
+    return sheet_mode ? (x * kMmToPt) : (fit_off_x + (x - min_x) * fit_scale);
   };
   auto toPtY = [&](double y) -> double {
-    return sheet_mode ? (y * kMmToPt) : (kMarginPt + (y - min_y) * fit_scale);
+    return sheet_mode ? (y * kMmToPt) : (fit_off_y + (y - min_y) * fit_scale);
   };
   auto toPtR = [&](double r) -> double {
     return sheet_mode ? (r * kMmToPt) : (r * fit_scale);
@@ -2352,7 +2738,15 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
     uint32_t r = rgba & 0xFFu;
     uint32_t g = (rgba >> 8u) & 0xFFu;
     uint32_t b = (rgba >> 16u) & 0xFFu;
-    if (sheet_mode && r > 235 && g > 235 && b > 235) {
+    const double rf = static_cast<double>(r) / 255.0;
+    const double gf = static_cast<double>(g) / 255.0;
+    const double bf = static_cast<double>(b) / 255.0;
+    const double lum = 0.299 * rf + 0.587 * gf + 0.114 * bf;
+    const double mx = std::max({rf, gf, bf});
+    const double mn = std::min({rf, gf, bf});
+    const double sat = (mx > 1e-6) ? ((mx - mn) / mx) : 0.0;
+    // Match WebGL2 white-paper contrast guard across both Sheet & Model PDF exports
+    if (lum > 0.78 && sat < 0.18) {
       r = 30; g = 41; b = 59;
     }
     return r | (g << 8u) | (b << 16u);
@@ -2382,10 +2776,15 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
   std::ostringstream stream;
   stream.imbue(std::locale::classic());
   stream << std::fixed << std::setprecision(3);
+  stream << "1 J 1 j\n";  // round line caps and joins
 
-  // Graphics state cache (reduces redundant PDF operators dramatically)
-  int current_gs_pct = 100;
+  // Graphics state cache (invalidated across q/Q because PDF q inherits & Q restores)
+  int cur_fill_gs_pct = 100;
+  int cur_stroke_gs_pct = 100;
   std::set<int> used_gs_pcts;
+  std::set<int> used_gsf_pcts;
+  std::set<int> used_gss_pcts;
+  bool any_transparency = false;
   double cur_lw_pt = -1.0;
   std::string cur_dash;
   uint32_t cur_stroke_rgb = 0xFFFFFFFFu;
@@ -2393,22 +2792,55 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
   bool has_stroke_rgb = false;
   bool has_fill_rgb = false;
 
-  auto resetState = [&]() {
-    current_gs_pct = 100;
+  auto invalidateStateCache = [&]() {
+    cur_fill_gs_pct = -1;
+    cur_stroke_gs_pct = -1;
     cur_lw_pt = -1.0;
     cur_dash.clear();
     has_stroke_rgb = false;
     has_fill_rgb = false;
   };
 
-  auto applyAlphaState = [&](std::ostringstream& s, uint32_t rgba) {
+  auto rgbaAlphaPct = [&](uint32_t rgba) -> int {
+    if (rgba == 0u) return 0;
     const uint32_t a = (rgba >> 24u) & 0xFFu;
-    const double al = (a == 0) ? 1.0 : static_cast<double>(a) / 255.0;
-    const int pct = al >= 0.975 ? 100 : std::clamp(static_cast<int>(std::lround(al * 20.0)) * 5, 5, 95);
-    if (pct != current_gs_pct) {
+    const double al = (a == 0u) ? 1.0 : static_cast<double>(a) / 255.0;
+    return al >= 0.975 ? 100 : std::clamp(static_cast<int>(std::lround(al * 20.0)) * 5, 5, 95);
+  };
+
+  auto applyAlphaState = [&](std::ostringstream& s, uint32_t rgba) {
+    const int pct = rgbaAlphaPct(rgba);
+    if (pct <= 0) return;
+    if (pct < 100) any_transparency = true;
+    if (pct != cur_fill_gs_pct || pct != cur_stroke_gs_pct) {
       used_gs_pcts.insert(pct);
-      current_gs_pct = pct;
+      cur_fill_gs_pct = pct;
+      cur_stroke_gs_pct = pct;
       s << "/GS" << pct << " gs ";
+    }
+  };
+
+  auto applySeparateAlphaState = [&](std::ostringstream& s, int fill_pct, int stroke_pct) {
+    if (fill_pct > 0 && fill_pct < 100) any_transparency = true;
+    if (stroke_pct > 0 && stroke_pct < 100) any_transparency = true;
+    if (fill_pct == stroke_pct && fill_pct > 0) {
+      if (fill_pct != cur_fill_gs_pct || stroke_pct != cur_stroke_gs_pct) {
+        used_gs_pcts.insert(fill_pct);
+        cur_fill_gs_pct = fill_pct;
+        cur_stroke_gs_pct = stroke_pct;
+        s << "/GS" << fill_pct << " gs ";
+      }
+      return;
+    }
+    if (fill_pct > 0 && fill_pct != cur_fill_gs_pct) {
+      used_gsf_pcts.insert(fill_pct);
+      cur_fill_gs_pct = fill_pct;
+      s << "/GSf" << fill_pct << " gs ";
+    }
+    if (stroke_pct > 0 && stroke_pct != cur_stroke_gs_pct) {
+      used_gss_pcts.insert(stroke_pct);
+      cur_stroke_gs_pct = stroke_pct;
+      s << "/GSs" << stroke_pct << " gs ";
     }
   };
 
@@ -2432,7 +2864,7 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       const double gf = static_cast<double>((rgb >> 8u) & 0xFFu) / 255.0;
       const double bf = static_cast<double>((rgb >> 16u) & 0xFFu) / 255.0;
       if (compact) {
-        fmtNum(s, rf, 2); s << " "; fmtNum(s, gf, 2); s << " "; fmtNum(s, bf, 2); s << " RG ";
+        fmtNum(s, rf, 3); s << " "; fmtNum(s, gf, 3); s << " "; fmtNum(s, bf, 3); s << " RG ";
       } else {
         s << rf << " " << gf << " " << bf << " RG ";
       }
@@ -2448,11 +2880,83 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       const double gf = static_cast<double>((rgb >> 8u) & 0xFFu) / 255.0;
       const double bf = static_cast<double>((rgb >> 16u) & 0xFFu) / 255.0;
       if (compact) {
-        fmtNum(s, rf, 2); s << " "; fmtNum(s, gf, 2); s << " "; fmtNum(s, bf, 2); s << " rg ";
+        fmtNum(s, rf, 3); s << " "; fmtNum(s, gf, 3); s << " "; fmtNum(s, bf, 3); s << " rg ";
       } else {
         s << rf << " " << gf << " " << bf << " rg ";
       }
     }
+  };
+
+  auto emitOverlayPolygon = [&](const OverlayPolygon& poly) {
+    if (poly.points.size() < 3) return;
+    const bool do_fill = poly.has_fill && poly.fill_rgba != 0u;
+    const bool do_stroke = poly.has_stroke && poly.stroke_rgba != 0u;
+    if (!do_fill && !do_stroke) return;
+    const int fill_pct = do_fill ? rgbaAlphaPct(poly.fill_rgba) : -1;
+    const int stroke_pct = do_stroke ? rgbaAlphaPct(poly.stroke_rgba) : -1;
+    applySeparateAlphaState(stream, fill_pct, stroke_pct);
+    if (do_fill) {
+      applyFillColor(stream, poly.fill_rgba);
+    }
+    if (do_stroke) {
+      if (cur_dash != "[] 0 d\n") {
+        cur_dash = "[] 0 d\n";
+        stream << cur_dash;
+      }
+      const double lw_pt = std::max(0.25, poly.lineweight_mm * kMmToPt);
+      if (std::abs(lw_pt - cur_lw_pt) > 0.01) {
+        cur_lw_pt = lw_pt;
+        fmtNum(stream, lw_pt, 2);
+        stream << " w ";
+      }
+      const uint32_t srgb = normalizeStrokeRgb(poly.stroke_rgba);
+      if (!has_stroke_rgb || srgb != cur_stroke_rgb) {
+        has_stroke_rgb = true;
+        cur_stroke_rgb = srgb;
+        const double rf = static_cast<double>(srgb & 0xFFu) / 255.0;
+        const double gf = static_cast<double>((srgb >> 8u) & 0xFFu) / 255.0;
+        const double bf = static_cast<double>((srgb >> 16u) & 0xFFu) / 255.0;
+        if (compact) {
+          fmtNum(stream, rf, 3); stream << " "; fmtNum(stream, gf, 3); stream << " "; fmtNum(stream, bf, 3); stream << " RG ";
+        } else {
+          stream << rf << " " << gf << " " << bf << " RG ";
+        }
+      }
+    }
+    fmtNum(stream, toPtX(poly.points[0][0]), cdec); stream << " ";
+    fmtNum(stream, toPtY(poly.points[0][1]), cdec); stream << " m ";
+    for (size_t i = 1; i < poly.points.size(); ++i) {
+      fmtNum(stream, toPtX(poly.points[i][0]), cdec); stream << " ";
+      fmtNum(stream, toPtY(poly.points[i][1]), cdec); stream << " l ";
+    }
+    stream << "h ";
+    if (do_fill && do_stroke) stream << "B\n";
+    else if (do_fill) stream << "f\n";
+    else stream << "S\n";
+  };
+
+  auto emitOverlayLine = [&](const OverlayLine& l) {
+    if (l.rgba == 0u) return;
+    const double lw_pt = std::max(0.25, l.lineweight_mm * kMmToPt);
+    applyStrokeStyle(stream, lw_pt, l.linetype, l.rgba);
+    fmtNum(stream, toPtX(l.x0), cdec); stream << " ";
+    fmtNum(stream, toPtY(l.y0), cdec); stream << " m ";
+    fmtNum(stream, toPtX(l.x1), cdec); stream << " ";
+    fmtNum(stream, toPtY(l.y1), cdec); stream << " l S\n";
+  };
+
+  auto emitOverlayPolyline = [&](const OverlayPolyline& pl) {
+    if (pl.points.size() < 2 || pl.rgba == 0u) return;
+    const double lw_pt = std::max(0.25, pl.lineweight_mm * kMmToPt);
+    applyStrokeStyle(stream, lw_pt, pl.linetype, pl.rgba);
+    fmtNum(stream, toPtX(pl.points[0][0]), cdec); stream << " ";
+    fmtNum(stream, toPtY(pl.points[0][1]), cdec); stream << " m ";
+    for (size_t i = 1; i < pl.points.size(); ++i) {
+      fmtNum(stream, toPtX(pl.points[i][0]), cdec); stream << " ";
+      fmtNum(stream, toPtY(pl.points[i][1]), cdec); stream << " l ";
+    }
+    if (pl.closed) stream << "h ";
+    stream << "S\n";
   };
 
   auto appendPdfCircleClip = [&](std::ostringstream& s, double cx, double cy, double r) {
@@ -2464,8 +2968,9 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       << (cx + k) << " " << (cy - r) << " " << (cx + r) << " " << (cy - k) << " " << (cx + r) << " " << cy << " c h W n\n";
   };
 
-  // Per-view shaded polygons + lines with optional rectangular or circular clip path in sheet mode
-  for (const auto& vb : views) {
+  // Per-view shaded polygons + lines + clipped view overlays inside q ... W n ... Q
+  for (size_t vi = 0; vi < views.size(); ++vi) {
+    const auto& vb = views[vi];
     const bool clip_circle = (sheet_mode && vb.vt.has_clip_circle);
     const bool clip_rect = (sheet_mode && !clip_circle && vb.vt.has_clip);
     const bool clip = clip_circle || clip_rect;
@@ -2485,66 +2990,45 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
         const double ch = std::abs(r[3] - r[1]) * kMmToPt;
         stream << cx << " " << cy << " " << cw << " " << ch << " re W n\n";
       }
-      resetState();
+      invalidateStateCache();
     }
 
     if (!vb.shaded_polys.empty()) {
       cur_dash = "[] 0 d\n";
       stream << cur_dash;
-      size_t batch = 0;
-      uint32_t batch_rgba = 0;
-      bool in_batch = false;
       for (const auto& sp : vb.shaded_polys) {
-        if (sp.points.size() < 3) continue;
-        if (compact) {
-          if (in_batch && (sp.fill_rgba != batch_rgba || batch >= 64)) {
-            stream << "f\n";
-            in_batch = false;
-            batch = 0;
-          }
-          if (!in_batch) {
-            applyAlphaState(stream, sp.fill_rgba);
-            applyFillColor(stream, sp.fill_rgba);
-            batch_rgba = sp.fill_rgba;
-            in_batch = true;
-          }
-          fmtNum(stream, toPtX(sp.points[0][0]), cdec); stream << " ";
-          fmtNum(stream, toPtY(sp.points[0][1]), cdec); stream << " m ";
-          for (size_t i = 1; i < sp.points.size(); ++i) {
-            fmtNum(stream, toPtX(sp.points[i][0]), cdec); stream << " ";
-            fmtNum(stream, toPtY(sp.points[i][1]), cdec); stream << " l ";
-          }
-          stream << "h ";
-          ++batch;
-        } else {
-          applyAlphaState(stream, sp.fill_rgba);
-          applyFillColor(stream, sp.fill_rgba);
-          stream << toPtX(sp.points[0][0]) << " " << toPtY(sp.points[0][1]) << " m ";
-          for (size_t i = 1; i < sp.points.size(); ++i) {
-            stream << toPtX(sp.points[i][0]) << " " << toPtY(sp.points[i][1]) << " l ";
-          }
-          stream << "h f\n";
+        if (sp.points.size() < 3 || sp.fill_rgba == 0u) continue;
+        // Emit each shaded triangle independently to prevent winding cancellation & alpha banding
+        applyAlphaState(stream, sp.fill_rgba);
+        applyFillColor(stream, sp.fill_rgba);
+        fmtNum(stream, toPtX(sp.points[0][0]), cdec); stream << " ";
+        fmtNum(stream, toPtY(sp.points[0][1]), cdec); stream << " m ";
+        for (size_t i = 1; i < sp.points.size(); ++i) {
+          fmtNum(stream, toPtX(sp.points[i][0]), cdec); stream << " ";
+          fmtNum(stream, toPtY(sp.points[i][1]), cdec); stream << " l ";
         }
+        stream << "h f\n";
       }
-      if (in_batch) stream << "f\n";
     }
 
     if (compact && !vb.lines.empty()) {
-      // Sort model lines by graphics state so identical style runs batch into compact paths
+      // Preserve draw_tier order (hidden < visible < section_cut), then batch by style
       std::vector<size_t> order(vb.lines.size());
       for (size_t i = 0; i < order.size(); ++i) order[i] = i;
       std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
         const auto& la = vb.lines[a];
         const auto& lb = vb.lines[b];
-        if (la.rgba != lb.rgba) return la.rgba < lb.rgba;
+        if (la.draw_tier != lb.draw_tier) return la.draw_tier < lb.draw_tier;
         const int lwa = static_cast<int>(std::lround(std::max(0.25, la.lineweight_mm * kMmToPt) * 50.0));
         const int lwb = static_cast<int>(std::lround(std::max(0.25, lb.lineweight_mm * kMmToPt) * 50.0));
         if (lwa != lwb) return lwa < lwb;
-        return la.linetype < lb.linetype;
+        if (la.linetype != lb.linetype) return la.linetype < lb.linetype;
+        return la.rgba < lb.rgba;
       });
 
       bool in_path = false;
       size_t seg_in_path = 0;
+      uint8_t p_tier = 255;
       uint32_t p_rgba = 0;
       int p_lw_key = -1;
       std::string p_lt;
@@ -2552,16 +3036,19 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
 
       for (size_t idx : order) {
         const auto& l = vb.lines[idx];
+        if (l.rgba == 0u) continue;
         const double lw_pt = std::max(0.25, l.lineweight_mm * kMmToPt);
         const int lw_key = static_cast<int>(std::lround(lw_pt * 50.0));
         if (in_path &&
-            (l.rgba != p_rgba || lw_key != p_lw_key || l.linetype != p_lt || seg_in_path >= 256)) {
+            (l.draw_tier != p_tier || l.rgba != p_rgba || lw_key != p_lw_key ||
+             l.linetype != p_lt || seg_in_path >= 256)) {
           stream << "S\n";
           in_path = false;
           seg_in_path = 0;
         }
         if (!in_path) {
           applyStrokeStyle(stream, lw_pt, l.linetype, l.rgba);
+          p_tier = l.draw_tier;
           p_rgba = l.rgba;
           p_lw_key = lw_key;
           p_lt = l.linetype;
@@ -2573,7 +3060,7 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
         const double y0 = toPtY(l.y0);
         const double x1 = toPtX(l.x1);
         const double y1 = toPtY(l.y1);
-        if (std::abs(x0 - last_x) > 0.01 || std::abs(y0 - last_y) > 0.01) {
+        if (std::abs(x0 - last_x) > 0.005 || std::abs(y0 - last_y) > 0.005) {
           fmtNum(stream, x0, cdec); stream << " ";
           fmtNum(stream, y0, cdec); stream << " m ";
         }
@@ -2586,6 +3073,7 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       if (in_path) stream << "S\n";
     } else {
       for (const auto& l : vb.lines) {
+        if (l.rgba == 0u) continue;
         const double lw_pt = std::max(0.25, l.lineweight_mm * kMmToPt);
         applyStrokeStyle(stream, lw_pt, l.linetype, l.rgba);
         stream << toPtX(l.x0) << " " << toPtY(l.y0) << " m "
@@ -2593,141 +3081,229 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       }
     }
 
+    // View-clipped overlays (section cut-fills, break lines)
+    for (const auto& poly : overlay.polygons) {
+      if (poly.clip_view_index == static_cast<int>(vi)) emitOverlayPolygon(poly);
+    }
+    for (const auto& l : overlay.lines) {
+      if (l.clip_view_index == static_cast<int>(vi)) emitOverlayLine(l);
+    }
+    for (const auto& pl : overlay.polylines) {
+      if (pl.clip_view_index == static_cast<int>(vi)) emitOverlayPolyline(pl);
+    }
+
     if (clip) {
       stream << "Q\n";
-      resetState();
+      invalidateStateCache();
     }
   }
 
-  // Ensure overlays reset to opaque state if previously translucent
-  if (current_gs_pct != 100) {
-    used_gs_pcts.insert(100);
-    current_gs_pct = 100;
-    stream << "/GS100 gs\n";
-  }
+  // Ensure overlays start in a known opaque graphics state
+  applyAlphaState(stream, 0xFF000000u);
 
-  // Polygons (fills / hatches)
-  cur_dash = "[] 0 d\n";
-  stream << cur_dash;
+  // Unclipped overlay polygons (fills / hatches / backing boxes)
   for (const auto& poly : overlay.polygons) {
-    if (poly.points.size() < 3) continue;
-    if (poly.has_fill) {
-      applyAlphaState(stream, poly.fill_rgba);
-      applyFillColor(stream, poly.fill_rgba);
+    if (poly.clip_view_index < 0 || poly.clip_view_index >= static_cast<int>(views.size())) {
+      emitOverlayPolygon(poly);
     }
-    if (poly.has_stroke) {
-      if (std::abs(0.5 - cur_lw_pt) > 0.01) {
-        cur_lw_pt = 0.5;
-        stream << "0.5 w ";
-      }
-      const uint32_t srgb = normalizeStrokeRgb(poly.stroke_rgba);
-      if (!has_stroke_rgb || srgb != cur_stroke_rgb) {
-        has_stroke_rgb = true;
-        cur_stroke_rgb = srgb;
-        stream << (static_cast<double>(srgb & 0xFFu) / 255.0) << " "
-               << (static_cast<double>((srgb >> 8u) & 0xFFu) / 255.0) << " "
-               << (static_cast<double>((srgb >> 16u) & 0xFFu) / 255.0) << " RG ";
-      }
-    }
-    fmtNum(stream, toPtX(poly.points[0][0]), cdec); stream << " ";
-    fmtNum(stream, toPtY(poly.points[0][1]), cdec); stream << " m ";
-    for (size_t i = 1; i < poly.points.size(); ++i) {
-      fmtNum(stream, toPtX(poly.points[i][0]), cdec); stream << " ";
-      fmtNum(stream, toPtY(poly.points[i][1]), cdec); stream << " l ";
-    }
-    stream << "h ";
-    if (poly.has_fill && poly.has_stroke) stream << "B\n";
-    else if (poly.has_fill) stream << "f\n";
-    else stream << "S\n";
   }
-  if (current_gs_pct != 100) {
-    used_gs_pcts.insert(100);
-    current_gs_pct = 100;
-    stream << "/GS100 gs\n";
+  applyAlphaState(stream, 0xFF000000u);
+
+  // Decode & register raster image XObjects (title block logos)
+  struct EmbeddedImageObj {
+    int img_obj_num = 0;
+    int smask_obj_num = 0;
+    bool is_jpeg = false;
+    uint32_t pw = 0;
+    uint32_t ph = 0;
+    std::string stream_bytes;
+    std::string smask_bytes;
+    double x_pt = 0.0;
+    double y_pt = 0.0;
+    double w_pt = 0.0;
+    double h_pt = 0.0;
+  };
+  std::vector<EmbeddedImageObj> embedded_images;
+  constexpr int kFirstFontObj = 5;
+  constexpr int kFontCount = 13;
+  int next_obj_num = kFirstFontObj + kFontCount;
+
+  for (const auto& img : overlay.images) {
+    const std::string decoded = decodeBase64(img.data_base64);
+    if (decoded.empty()) continue;
+    EmbeddedImageObj eimg;
+    eimg.is_jpeg = (img.format == "jpeg" || img.format == "jpg");
+    eimg.pw = img.pixel_width;
+    eimg.ph = img.pixel_height;
+    eimg.x_pt = toPtX(img.x);
+    eimg.y_pt = toPtY(img.y);
+    eimg.w_pt = toPtR(img.width);
+    eimg.h_pt = toPtR(img.height);
+    if (eimg.is_jpeg) {
+      eimg.stream_bytes = decoded;
+    } else {
+      const size_t expected_rgb = static_cast<size_t>(img.pixel_width) * img.pixel_height * 3u;
+      if (decoded.size() < expected_rgb) continue;
+      eimg.stream_bytes = zlibCompressFlate(decoded.substr(0, expected_rgb));
+      if (!img.alpha_base64.empty()) {
+        const std::string alpha_raw = decodeBase64(img.alpha_base64);
+        const size_t expected_a = static_cast<size_t>(img.pixel_width) * img.pixel_height;
+        if (alpha_raw.size() >= expected_a) {
+          eimg.smask_bytes = zlibCompressFlate(alpha_raw.substr(0, expected_a));
+          eimg.smask_obj_num = next_obj_num++;
+        }
+      }
+    }
+    eimg.img_obj_num = next_obj_num++;
+    embedded_images.push_back(std::move(eimg));
   }
+
+  for (size_t i = 0; i < embedded_images.size(); ++i) {
+    const auto& im = embedded_images[i];
+    stream << "q " << im.w_pt << " 0 0 " << im.h_pt << " " << im.x_pt << " " << im.y_pt
+           << " cm /Im" << (i + 1) << " Do Q\n";
+    invalidateStateCache();
+  }
+  applyAlphaState(stream, 0xFF000000u);
 
   for (const auto& l : overlay.lines) {
-    const double lw_pt = std::max(0.25, l.lineweight_mm * kMmToPt);
-    applyStrokeStyle(stream, lw_pt, l.linetype, l.rgba);
-    fmtNum(stream, toPtX(l.x0), cdec); stream << " ";
-    fmtNum(stream, toPtY(l.y0), cdec); stream << " m ";
-    fmtNum(stream, toPtX(l.x1), cdec); stream << " ";
-    fmtNum(stream, toPtY(l.y1), cdec); stream << " l S\n";
+    if (l.clip_view_index < 0 || l.clip_view_index >= static_cast<int>(views.size())) {
+      emitOverlayLine(l);
+    }
   }
 
   for (const auto& pl : overlay.polylines) {
-    const double lw_pt = std::max(0.25, pl.lineweight_mm * kMmToPt);
-    applyStrokeStyle(stream, lw_pt, pl.linetype, pl.rgba);
-    fmtNum(stream, toPtX(pl.points[0][0]), cdec); stream << " ";
-    fmtNum(stream, toPtY(pl.points[0][1]), cdec); stream << " m ";
-    for (size_t i = 1; i < pl.points.size(); ++i) {
-      fmtNum(stream, toPtX(pl.points[i][0]), cdec); stream << " ";
-      fmtNum(stream, toPtY(pl.points[i][1]), cdec); stream << " l ";
+    if (pl.clip_view_index < 0 || pl.clip_view_index >= static_cast<int>(views.size())) {
+      emitOverlayPolyline(pl);
     }
-    if (pl.closed) stream << "h ";
-    stream << "S\n";
   }
 
   for (const auto& c : overlay.circles) {
+    if (c.rgba == 0u) continue;
     const double lw_pt = std::max(0.25, c.lineweight_mm * kMmToPt);
     applyStrokeStyle(stream, lw_pt, c.linetype, c.rgba);
-    appendPdfArcBezier(stream, toPtX(c.cx), toPtY(c.cy), toPtR(c.radius), 0.0,
-                       2.0 * kPi);
+    appendPdfArcBezier(stream, toPtX(c.cx), toPtY(c.cy), toPtR(c.radius), 0.0, 2.0 * kPi);
   }
 
   for (const auto& a : overlay.arcs) {
+    if (a.rgba == 0u) continue;
     const double lw_pt = std::max(0.25, a.lineweight_mm * kMmToPt);
     applyStrokeStyle(stream, lw_pt, a.linetype, a.rgba);
     appendPdfArcBezier(stream, toPtX(a.cx), toPtY(a.cy), toPtR(a.radius),
                        a.start_deg * kPi / 180.0, a.end_deg * kPi / 180.0);
   }
 
-  if (current_gs_pct != 100) {
-    used_gs_pcts.insert(100);
-    current_gs_pct = 100;
-    stream << "/GS100 gs\n";
-  }
+  applyAlphaState(stream, 0xFF000000u);
 
-  auto selectPdfFontKey = [](const std::string& ff, bool bold, bool italic) -> const char* {
-    std::string low = ff;
-    std::transform(low.begin(), low.end(), low.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    const bool is_mono = low.find("mono") != std::string::npos ||
-                         low.find("consolas") != std::string::npos ||
-                         low.find("courier") != std::string::npos ||
-                         low.find("menlo") != std::string::npos;
-    const bool is_serif = low.find("serif") != std::string::npos &&
-                          low.find("sans-serif") == std::string::npos;
-    const bool is_times = is_serif ||
-                          low.find("times") != std::string::npos ||
-                          low.find("georgia") != std::string::npos;
-    if (is_mono) {
-      if (bold && italic) return "/F12";
-      if (bold) return "/F10";
-      if (italic) return "/F11";
-      return "/F9";
+  struct PdfFontSelection {
+    const char* key;
+    int family_idx;  // 0 = Helvetica, 1 = Times, 2 = Courier
+  };
+  auto selectPdfFont = [](const std::string& ff, bool bold, bool italic) -> PdfFontSelection {
+    int fam = -1;
+    size_t start = 0;
+    while (start <= ff.size() && fam < 0) {
+      size_t comma = ff.find(',', start);
+      if (comma == std::string::npos) comma = ff.size();
+      std::string tok = ff.substr(start, comma - start);
+      start = comma + 1;
+      // Trim whitespace and quotes
+      while (!tok.empty() && (std::isspace(static_cast<unsigned char>(tok.front())) || tok.front() == '"' || tok.front() == '\'')) {
+        tok.erase(tok.begin());
+      }
+      while (!tok.empty() && (std::isspace(static_cast<unsigned char>(tok.back())) || tok.back() == '"' || tok.back() == '\'')) {
+        tok.pop_back();
+      }
+      std::transform(tok.begin(), tok.end(), tok.begin(),
+                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+      if (tok.empty()) continue;
+
+      const bool is_mono =
+          tok.find("courier") != std::string::npos ||
+          tok.find("consolas") != std::string::npos ||
+          tok.find("menlo") != std::string::npos ||
+          tok.find("monaco") != std::string::npos ||
+          tok.find("fira code") != std::string::npos ||
+          tok.find("jetbrains mono") != std::string::npos ||
+          tok.find("cascadia") != std::string::npos ||
+          tok.find("inconsolata") != std::string::npos ||
+          tok.find("source code") != std::string::npos ||
+          tok.find("roboto mono") != std::string::npos ||
+          tok.find("sf mono") != std::string::npos ||
+          tok.find("ui-monospace") != std::string::npos ||
+          tok == "monospace" ||
+          tok.find("dejavu sans mono") != std::string::npos ||
+          tok.find("liberation mono") != std::string::npos;
+      if (is_mono) { fam = 2; break; }
+
+      const bool is_sans =
+          tok.find("helvetica") != std::string::npos ||
+          tok.find("arial") != std::string::npos ||
+          tok.find("inter") != std::string::npos ||
+          tok.find("segoe") != std::string::npos ||
+          tok.find("roboto") != std::string::npos ||
+          tok.find("isocpeur") != std::string::npos ||
+          tok.find("isocp") != std::string::npos ||
+          tok.find("bahnschrift") != std::string::npos ||
+          tok == "din" || tok.find("din ") == 0 ||
+          tok.find("calibri") != std::string::npos ||
+          tok.find("tahoma") != std::string::npos ||
+          tok.find("verdana") != std::string::npos ||
+          tok.find("san francisco") != std::string::npos ||
+          tok == "system-ui" ||
+          tok == "sans-serif";
+      if (is_sans) { fam = 0; break; }
+
+      const bool is_serif =
+          tok.find("times") != std::string::npos ||
+          tok.find("georgia") != std::string::npos ||
+          tok.find("cambria") != std::string::npos ||
+          tok.find("garamond") != std::string::npos ||
+          tok.find("palatino") != std::string::npos ||
+          tok.find("book antiqua") != std::string::npos ||
+          tok.find("baskerville") != std::string::npos ||
+          tok.find("charter") != std::string::npos ||
+          tok.find("liberation serif") != std::string::npos ||
+          tok.find("dejavu serif") != std::string::npos ||
+          tok == "serif";
+      if (is_serif) { fam = 1; break; }
     }
-    if (is_times) {
-      if (bold && italic) return "/F8";
-      if (bold) return "/F6";
-      if (italic) return "/F7";
-      return "/F5";
+    if (fam < 0) fam = 0;
+    if (fam == 2) {
+      if (bold && italic) return {"/F12", 2};
+      if (bold) return {"/F10", 2};
+      if (italic) return {"/F11", 2};
+      return {"/F9", 2};
     }
-    if (bold && italic) return "/F4";
-    if (bold) return "/F2";
-    if (italic) return "/F3";
-    return "/F1";
+    if (fam == 1) {
+      if (bold && italic) return {"/F8", 1};
+      if (bold) return {"/F6", 1};
+      if (italic) return {"/F7", 1};
+      return {"/F5", 1};
+    }
+    if (bold && italic) return {"/F4", 0};
+    if (bold) return {"/F2", 0};
+    if (italic) return {"/F3", 0};
+    return {"/F1", 0};
   };
 
   for (const auto& t : overlay.texts) {
+    if (t.text.empty() || t.rgba == 0u) continue;
     applyAlphaState(stream, t.rgba);
+    const PdfFontSelection fsel = selectPdfFont(t.font_family, t.bold, t.italic);
     const double h_pt = std::max(2.0, sheet_mode ? (t.height_mm * kMmToPt) : (t.height_mm * fit_scale));
     const double rot = t.rotation_deg * kPi / 180.0;
     const double c = std::cos(rot);
     const double s = std::sin(rot);
     double x_pt = toPtX(t.x);
     double y_pt = toPtY(t.y);
-    const double est_w = static_cast<double>(t.text.size()) * h_pt * 0.52;
+    if (t.v_align == "middle" || t.v_align == "central") {
+      // Shift alphabetic baseline down along local up vector (-sin, cos)
+      const double dy = -0.33 * h_pt;
+      x_pt += dy * (-s);
+      y_pt += dy * c;
+    }
+    const double est_w = pdfEstimateTextWidthPt(t.text, h_pt, fsel.family_idx, t.bold);
     if (t.align == "center") {
       x_pt -= 0.5 * est_w * c;
       y_pt -= 0.5 * est_w * s;
@@ -2735,11 +3311,69 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       x_pt -= est_w * c;
       y_pt -= est_w * s;
     }
-    stream << "BT " << selectPdfFontKey(t.font_family, t.bold, t.italic) << " "
-           << h_pt << " Tf ";
-    applyFillColor(stream, t.rgba);
-    stream << c << " " << s << " " << -s << " " << c << " " << x_pt << " "
-           << y_pt << " Tm (" << pdfEscapeText(t.text) << ") Tj ET\n";
+
+    const auto cps = decodeUtf8Codepoints(t.text);
+    bool has_gdt = false;
+    for (uint32_t cp : cps) {
+      if (isGdtGlyphCodepoint(cp)) { has_gdt = true; break; }
+    }
+
+    if (!has_gdt) {
+      stream << "BT " << fsel.key << " " << h_pt << " Tf ";
+      applyFillColor(stream, t.rgba);
+      stream << c << " " << s << " " << -s << " " << c << " " << x_pt << " "
+             << y_pt << " Tm (" << pdfEscapeText(t.text) << ") Tj ET\n";
+    } else {
+      // Mixed text + GD&T vector stroke glyphs
+      double advance = 0.0;
+      std::string run_utf8;
+      auto flushRun = [&](double run_start_adv) {
+        if (run_utf8.empty()) return;
+        const double rx = x_pt + run_start_adv * c;
+        const double ry = y_pt + run_start_adv * s;
+        stream << "BT " << fsel.key << " " << h_pt << " Tf ";
+        applyFillColor(stream, t.rgba);
+        stream << c << " " << s << " " << -s << " " << c << " " << rx << " "
+               << ry << " Tm (" << pdfEscapeText(run_utf8) << ") Tj ET\n";
+        run_utf8.clear();
+      };
+      double run_adv = 0.0;
+      for (uint32_t cp : cps) {
+        const double cw = pdfCharWidthEm(cp, fsel.family_idx, t.bold) * h_pt;
+        if (isGdtGlyphCodepoint(cp)) {
+          flushRun(run_adv);
+          const double gcx = x_pt + (advance + 0.5 * cw) * c - (0.35 * h_pt) * s;
+          const double gcy = y_pt + (advance + 0.5 * cw) * s + (0.35 * h_pt) * c;
+          const uint32_t srgb = normalizeStrokeRgb(t.rgba);
+          const double rf = static_cast<double>(srgb & 0xFFu) / 255.0;
+          const double gf = static_cast<double>((srgb >> 8u) & 0xFFu) / 255.0;
+          const double bf = static_cast<double>((srgb >> 16u) & 0xFFu) / 255.0;
+          stream << rf << " " << gf << " " << bf << " RG ";
+          has_stroke_rgb = true;
+          cur_stroke_rgb = srgb;
+          cur_lw_pt = -1.0;
+          cur_dash.clear();
+          drawPdfGdtGlyph(stream, cp, gcx, gcy, h_pt, c, s);
+          stream << "\n";
+          advance += cw;
+          run_adv = advance;
+        } else {
+          if (run_utf8.empty()) run_adv = advance;
+          if (cp < 0x80u) {
+            run_utf8.push_back(static_cast<char>(cp));
+          } else if (cp < 0x800u) {
+            run_utf8.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+            run_utf8.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+          } else if (cp < 0x10000u) {
+            run_utf8.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+            run_utf8.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            run_utf8.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+          }
+          advance += cw;
+        }
+      }
+      flushRun(run_adv);
+    }
   }
 
   const std::string raw_stream = stream.str();
@@ -2748,7 +3382,7 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
 
   // Build optional /ExtGState resource dictionary for transparency
   std::string ext_gs_res;
-  if (!used_gs_pcts.empty()) {
+  if (!used_gs_pcts.empty() || !used_gsf_pcts.empty() || !used_gss_pcts.empty()) {
     used_gs_pcts.insert(100);
     std::ostringstream gs;
     gs.imbue(std::locale::classic());
@@ -2757,11 +3391,30 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       const double a = static_cast<double>(pct) / 100.0;
       gs << "/GS" << pct << " << /Type /ExtGState /ca " << a << " /CA " << a << " >> ";
     }
+    for (int pct : used_gsf_pcts) {
+      const double a = static_cast<double>(pct) / 100.0;
+      gs << "/GSf" << pct << " << /Type /ExtGState /ca " << a << " >> ";
+    }
+    for (int pct : used_gss_pcts) {
+      const double a = static_cast<double>(pct) / 100.0;
+      gs << "/GSs" << pct << " << /Type /ExtGState /CA " << a << " >> ";
+    }
     gs << ">>";
     ext_gs_res = gs.str();
   }
 
-  static constexpr const char* kPdfBaseFonts[12] = {
+  std::string xobj_res;
+  if (!embedded_images.empty()) {
+    std::ostringstream xo;
+    xo << " /XObject << ";
+    for (size_t i = 0; i < embedded_images.size(); ++i) {
+      xo << "/Im" << (i + 1) << " " << embedded_images[i].img_obj_num << " 0 R ";
+    }
+    xo << ">>";
+    xobj_res = xo.str();
+  }
+
+  static constexpr const char* kPdfBaseFonts[kFontCount] = {
       "Helvetica",
       "Helvetica-Bold",
       "Helvetica-Oblique",
@@ -2769,17 +3422,18 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
       "Times-Roman",
       "Times-Bold",
       "Times-Italic",
-      "Times-BoldOblique",
+      "Times-BoldItalic",
       "Courier",
       "Courier-Bold",
       "Courier-Oblique",
       "Courier-BoldOblique",
+      "Symbol",
   };
 
   std::string pdf;
-  pdf.reserve(final_stream.size() + 4096);
+  pdf.reserve(final_stream.size() + 8192);
   std::vector<size_t> offsets;
-  offsets.reserve(16);
+  offsets.reserve(static_cast<size_t>(next_obj_num));
 
   pdf += "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
   offsets.push_back(pdf.size());
@@ -2792,12 +3446,15 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
     page_obj.imbue(std::locale::classic());
     page_obj << std::fixed << std::setprecision(2)
              << "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 " << page_w_pt
-             << " " << page_h_pt
-             << "] /Resources << /Font << ";
-    for (int i = 0; i < 12; ++i) {
-      page_obj << "/F" << (i + 1) << " " << (5 + i) << " 0 R ";
+             << " " << page_h_pt << "]";
+    if (any_transparency) {
+      page_obj << " /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>";
     }
-    page_obj << ">>" << ext_gs_res
+    page_obj << " /Resources << /Font << ";
+    for (int i = 0; i < kFontCount; ++i) {
+      page_obj << "/F" << (i + 1) << " " << (kFirstFontObj + i) << " 0 R ";
+    }
+    page_obj << ">>" << ext_gs_res << xobj_res
              << " >> /Contents 4 0 R >> endobj\n";
     pdf += page_obj.str();
   }
@@ -2807,10 +3464,43 @@ ExportResult exportPdf(const std::filesystem::path& primary_ed2d_path,
   pdf += "/Length " + std::to_string(final_stream.size()) + " >> stream\n";
   pdf.append(final_stream);
   pdf += "\nendstream endobj\n";
-  for (int i = 0; i < 12; ++i) {
+  for (int i = 0; i < kFontCount; ++i) {
     offsets.push_back(pdf.size());
-    pdf += std::to_string(5 + i) + " 0 obj << /Type /Font /Subtype /Type1 /BaseFont /" +
-           kPdfBaseFonts[i] + " /Encoding /WinAnsiEncoding >> endobj\n";
+    if (i == 12) {
+      // Standard-14 Symbol uses built-in encoding
+      pdf += std::to_string(kFirstFontObj + i) +
+             " 0 obj << /Type /Font /Subtype /Type1 /BaseFont /" +
+             kPdfBaseFonts[i] + " >> endobj\n";
+    } else {
+      pdf += std::to_string(kFirstFontObj + i) +
+             " 0 obj << /Type /Font /Subtype /Type1 /BaseFont /" +
+             kPdfBaseFonts[i] + " /Encoding /WinAnsiEncoding >> endobj\n";
+    }
+  }
+
+  for (const auto& im : embedded_images) {
+    if (im.smask_obj_num > 0) {
+      offsets.push_back(pdf.size());
+      pdf += std::to_string(im.smask_obj_num) +
+             " 0 obj << /Type /XObject /Subtype /Image /Width " + std::to_string(im.pw) +
+             " /Height " + std::to_string(im.ph) +
+             " /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length " +
+             std::to_string(im.smask_bytes.size()) + " >> stream\n";
+      pdf.append(im.smask_bytes);
+      pdf += "\nendstream endobj\n";
+    }
+    offsets.push_back(pdf.size());
+    pdf += std::to_string(im.img_obj_num) +
+           " 0 obj << /Type /XObject /Subtype /Image /Width " + std::to_string(im.pw) +
+           " /Height " + std::to_string(im.ph) +
+           " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter " +
+           (im.is_jpeg ? "/DCTDecode" : "/FlateDecode");
+    if (im.smask_obj_num > 0) {
+      pdf += " /SMask " + std::to_string(im.smask_obj_num) + " 0 R";
+    }
+    pdf += " /Length " + std::to_string(im.stream_bytes.size()) + " >> stream\n";
+    pdf.append(im.stream_bytes);
+    pdf += "\nendstream endobj\n";
   }
 
   const size_t xref_offset = pdf.size();

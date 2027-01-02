@@ -13,7 +13,6 @@ import {
 } from "@/engine/sheetLayout";
 import {
   getSpatialIndexForView,
-  spatialIndex,
   type SnapCandidate,
 } from "@/engine/spatialIndex";
 import { parseExcelClipboardToCustomTable } from "@/engine/tableClipboard";
@@ -128,19 +127,73 @@ const SHEET_SPACE_TOOLS = new Set<ToolId>([
   "rev_cloud_reverse",
 ]);
 
+const mergedOverrideCache = new WeakMap<
+  object,
+  WeakMap<object, Record<number, unknown>>
+>();
+
+function hasAnyKey(rec: Record<number, unknown> | undefined): boolean {
+  if (!rec) return false;
+  for (const _ in rec) return true;
+  return false;
+}
+
+function mergeOverrideRec<T>(
+  a: Record<number, T> | undefined,
+  b: Record<number, T> | undefined
+): Record<number, T> | undefined {
+  const bHas = hasAnyKey(b as Record<number, unknown> | undefined);
+  if (!bHas) return a;
+  const aHas = hasAnyKey(a as Record<number, unknown> | undefined);
+  if (!aHas) return b;
+  const aObj = a as object;
+  const bObj = b as object;
+  let inner = mergedOverrideCache.get(aObj);
+  if (!inner) {
+    inner = new WeakMap<object, Record<number, unknown>>();
+    mergedOverrideCache.set(aObj, inner);
+  }
+  let cached = inner.get(bObj);
+  if (!cached) {
+    cached = { ...a, ...b };
+    inner.set(bObj, cached);
+  }
+  return cached as Record<number, T>;
+}
+
+const hiddenChildrenCache = new WeakMap<readonly XcafTreeNode[], Map<number, number[]>>();
+const hiddenExpandResultCache = new WeakMap<
+  readonly XcafTreeNode[],
+  WeakMap<readonly number[], number[]>
+>();
+
 function expandHiddenNodes(
   nodes: readonly XcafTreeNode[],
   hiddenNodeIds: readonly number[]
 ): number[] {
   if (hiddenNodeIds.length === 0) return [];
-  const hidden = new Set<number>(hiddenNodeIds);
-  const children = new Map<number, number[]>();
-  for (const n of nodes) {
-    if (n.parentId === null) continue;
-    const list = children.get(n.parentId);
-    if (list) list.push(n.nodeId);
-    else children.set(n.parentId, [n.nodeId]);
+  let perNodeResults = hiddenExpandResultCache.get(nodes);
+  if (perNodeResults) {
+    const cached = perNodeResults.get(hiddenNodeIds);
+    if (cached) return cached;
+  } else {
+    perNodeResults = new WeakMap<readonly number[], number[]>();
+    hiddenExpandResultCache.set(nodes, perNodeResults);
   }
+
+  let children = hiddenChildrenCache.get(nodes);
+  if (!children) {
+    children = new Map<number, number[]>();
+    for (const n of nodes) {
+      if (n.parentId === null) continue;
+      const list = children.get(n.parentId);
+      if (list) list.push(n.nodeId);
+      else children.set(n.parentId, [n.nodeId]);
+    }
+    hiddenChildrenCache.set(nodes, children);
+  }
+
+  const hidden = new Set<number>(hiddenNodeIds);
   const stack = Array.from(hidden);
   while (stack.length > 0) {
     const cur = stack.pop()!;
@@ -153,7 +206,9 @@ function expandHiddenNodes(
       }
     }
   }
-  return Array.from(hidden);
+  const result = Array.from(hidden);
+  perNodeResults.set(hiddenNodeIds, result);
+  return result;
 }
 
 function findViewAtSheetPoint(sheetPt: { x: number; y: number }): DrawingView | null {
@@ -276,6 +331,7 @@ export function CadViewport({
   const onCreateDerivedViewRef = useRef(onCreateDerivedView);
   onCreateDerivedViewRef.current = onCreateDerivedView;
   const lockedToolViewIdRef = useRef<number | null>(null);
+  const hatchSheetModeRef = useRef(false);
   const hoveredViewIdRef = useRef<number | null>(null);
   const [contextMenu, setContextMenu] = useState<CanvasContextMenuRequest | null>(null);
 
@@ -421,7 +477,8 @@ export function CadViewport({
     rendererRef.current = renderer;
 
     let renderRafId = 0;
-    let rebuildTimer: number | null = null;
+    let lastFitLinesRev = -1;
+    let lastMetricsTs = 0;
     let disposed = false;
     let lastToolId = useViewportStore.getState().activeTool;
 
@@ -460,10 +517,7 @@ export function CadViewport({
       if (isSheet && activeSheet) {
         const layout = computeSheetLayout(activeSheet, doc, activeView);
         const sheetViews = doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
-        const viewRects = computeViewSheetRects(
-          layout,
-          sheetViews.length > 0 ? sheetViews : activeView ? [activeView] : []
-        );
+        const viewRects = computeViewSheetRects(layout, sheetViews);
         viewPasses = [];
         for (const sv of sheetViews) {
           let snap = geometryStore.getViewSnapshot(sv.id);
@@ -582,7 +636,7 @@ export function CadViewport({
           ? expandHiddenNodes(doc.xcafNodes, [...doc.hiddenNodeIds, ...activeView.hiddenNodeIds])
           : hiddenExpanded;
       const mergeRec = <T,>(a: Record<number, T> | undefined, b: Record<number, T> | undefined) =>
-        isSheet ? a : b ? { ...(a ?? {}), ...b } : a;
+        isSheet ? a : mergeOverrideRec(a, b);
 
       renderer.render({
         snapshot,
@@ -615,9 +669,18 @@ export function CadViewport({
       });
 
       const elapsed = Math.max(performance.now() - t0, 1);
+      const now = performance.now();
       const approxFps = Math.min(120, Math.max(1, Math.round(1000 / elapsed)));
-      if (vp.segmentCount !== snapshot.segmentCount || Math.abs(vp.fps - approxFps) >= 5) {
-        vp.setMetrics(snapshot.segmentCount, approxFps);
+      const displayedSegs =
+        isSheet && viewPasses !== undefined
+          ? viewPasses.reduce((acc, p) => acc + p.snapshot.segmentCount, 0)
+          : snapshot.segmentCount;
+      if (
+        (vp.segmentCount !== displayedSegs || Math.abs(vp.fps - approxFps) >= 5) &&
+        now - lastMetricsTs >= 250
+      ) {
+        lastMetricsTs = now;
+        vp.setMetrics(displayedSegs, approxFps);
       }
     };
 
@@ -627,29 +690,21 @@ export function CadViewport({
     };
     scheduleRenderRef.current = scheduleRender;
 
-    const scheduleSpatialRebuild = (snap: ReturnType<typeof geometryStore.getSnapshot>) => {
-      if (rebuildTimer !== null) {
-        window.clearTimeout(rebuildTimer);
-        rebuildTimer = null;
-      }
-      rebuildTimer = window.setTimeout(() => {
-        rebuildTimer = null;
-        if (disposed) return;
-        if (geometryStore.getSnapshot().revision !== snap.revision) return;
-        spatialIndex.rebuild(snap);
-      }, 0);
-    };
-
     const syncGeometry = () => {
       const snap = geometryStore.getSnapshot();
       setModelBbox2d([...snap.bbox2d] as [number, number, number, number]);
-      useViewportStore.getState().setMetrics(snap.segmentCount, useViewportStore.getState().fps);
+      const linesRev = snap.linesRevision ?? snap.revision;
       const vp = useViewportStore.getState();
-      if (snap.segmentCount > 0 && vp.workspaceMode === "model") {
+      if (snap.segmentCount > 0 && vp.workspaceMode === "model" && linesRev !== lastFitLinesRev) {
+        lastFitLinesRev = linesRev;
         vp.fitBounds(snap.bbox2d, canvas.clientWidth, canvas.clientHeight);
       }
+      const now = performance.now();
+      if (vp.segmentCount !== snap.segmentCount && now - lastMetricsTs >= 250) {
+        lastMetricsTs = now;
+        vp.setMetrics(snap.segmentCount, vp.fps);
+      }
       scheduleRender();
-      scheduleSpatialRebuild(snap);
     };
 
     const fitSheetNow = () => {
@@ -703,6 +758,7 @@ export function CadViewport({
       if (state.activeTool !== lastToolId) {
         lastDrawAnchorRef.current = null;
         lockedToolViewIdRef.current = null;
+        hatchSheetModeRef.current = false;
         setToolTargetViewId(null);
         try {
           toolRegistry.get(lastToolId).onDeactivate?.(buildToolContext());
@@ -727,6 +783,7 @@ export function CadViewport({
 
       if (state.workspaceMode !== prev.workspaceMode) {
         lockedToolViewIdRef.current = null;
+        hatchSheetModeRef.current = false;
         setToolTargetViewId(null);
         if (state.workspaceMode === "sheet") {
           const activeId = useDocumentStore.getState().doc.activeSheetId;
@@ -788,11 +845,18 @@ export function CadViewport({
       if (handled) {
         e.preventDefault();
         lastDrawAnchorRef.current = null;
-        if (e.key === "Escape" || e.key === "Enter") {
+        const nextPreview = tool.getPreviewAnnotations?.() ?? [];
+        const nextOverlay = tool.getOverlaySegments?.() ?? [];
+        if (
+          e.key === "Escape" ||
+          e.key === "Enter" ||
+          (e.key === "Backspace" && nextPreview.length === 0 && nextOverlay.length === 0)
+        ) {
           lockedToolViewIdRef.current = null;
+          hatchSheetModeRef.current = false;
           setToolTargetViewId(null);
         }
-        setPreviewAnnotations(tool.getPreviewAnnotations?.() ?? []);
+        setPreviewAnnotations(nextPreview);
         scheduleRender();
       }
     };
@@ -890,7 +954,6 @@ export function CadViewport({
         cancelAnimationFrame(snapRafRef.current);
         snapRafRef.current = 0;
       }
-      if (rebuildTimer !== null) window.clearTimeout(rebuildTimer);
       ro.disconnect();
       unsubGeo();
       unsubDoc();
@@ -996,7 +1059,9 @@ export function CadViewport({
     const vp = useViewportStore.getState();
     const doc = useDocumentStore.getState().doc;
     const camPt = screenToCameraMm(clientX, clientY);
-    const isSheetSpace = SHEET_SPACE_TOOLS.has(vp.activeTool);
+    const isSheetSpace =
+      SHEET_SPACE_TOOLS.has(vp.activeTool) ||
+      (vp.activeTool === "sketch_hatch" && hatchSheetModeRef.current);
     const isDrawingTool = vp.activeTool !== "select" && vp.activeTool !== "pan";
 
     let hitView: DrawingView | null = null;
@@ -1097,7 +1162,23 @@ export function CadViewport({
       const camPt = screenToCameraMm(e.clientX, e.clientY);
       const hitView = findViewAtSheetPoint({ x: camPt.x, y: camPt.y });
       const docStore = useDocumentStore.getState();
-      if (hitView && (vp.activeTool === "select" || (!lockedToolViewIdRef.current && !isSheetSpace))) {
+      if (vp.activeTool === "sketch_hatch" && !lockedToolViewIdRef.current && !hatchSheetModeRef.current) {
+        if (hitView) {
+          hatchSheetModeRef.current = false;
+          if (hitView.id !== docStore.doc.activeViewId) {
+            docStore.setActiveView(hitView.id);
+            geometryStore.setActiveViewId(hitView.id);
+          }
+          lockedToolViewIdRef.current = hitView.id;
+          setToolTargetViewId(hitView.id);
+          clickViewId = hitView.id;
+        } else {
+          // Clicking outside any view (or on an empty sheet) starts a sheet-space hatch
+          hatchSheetModeRef.current = true;
+          lockedToolViewIdRef.current = null;
+          setToolTargetViewId(null);
+        }
+      } else if (hitView && (vp.activeTool === "select" || (!lockedToolViewIdRef.current && !isSheetSpace && !hatchSheetModeRef.current))) {
         if (hitView.id !== docStore.doc.activeViewId) {
           docStore.setActiveView(hitView.id);
           geometryStore.setActiveViewId(hitView.id);
@@ -1112,7 +1193,7 @@ export function CadViewport({
         setPreviewAnnotations([]);
         scheduleRenderRef.current();
         return;
-      } else if (vp.activeTool !== "select" && !isSheetSpace && !lockedToolViewIdRef.current) {
+      } else if (vp.activeTool !== "select" && !isSheetSpace && !lockedToolViewIdRef.current && !hatchSheetModeRef.current) {
         lockedToolViewIdRef.current = docStore.doc.activeViewId;
         setToolTargetViewId(docStore.doc.activeViewId);
         clickViewId = docStore.doc.activeViewId;
@@ -1128,6 +1209,7 @@ export function CadViewport({
       {
         worldMm: resolved.effectivePt,
         sheetMm: { x: resolved.pt.sheetX, y: resolved.pt.sheetY },
+        inSheetSpace: resolved.isSheetSpace,
         screenX: resolved.pt.localX,
         screenY: resolved.pt.localY,
         button: e.button,
@@ -1145,6 +1227,7 @@ export function CadViewport({
       !useViewportStore.getState().pendingViewPlacement
     ) {
       lockedToolViewIdRef.current = null;
+      hatchSheetModeRef.current = false;
       setToolTargetViewId(null);
     }
     setPreviewAnnotations(nextPreview);
@@ -1183,6 +1266,7 @@ export function CadViewport({
       {
         worldMm: resolved.effectivePt,
         sheetMm: { x: resolved.pt.sheetX, y: resolved.pt.sheetY },
+        inSheetSpace: resolved.isSheetSpace,
         screenX: resolved.pt.localX,
         screenY: resolved.pt.localY,
         button: ev.button,
@@ -1240,6 +1324,7 @@ export function CadViewport({
       {
         worldMm: resolved.effectivePt,
         sheetMm: { x: resolved.pt.sheetX, y: resolved.pt.sheetY },
+        inSheetSpace: resolved.isSheetSpace,
         screenX: resolved.pt.localX,
         screenY: resolved.pt.localY,
         button: e.button,
@@ -1269,6 +1354,7 @@ export function CadViewport({
       {
         worldMm: resolved.effectivePt,
         sheetMm: { x: resolved.pt.sheetX, y: resolved.pt.sheetY },
+        inSheetSpace: resolved.isSheetSpace,
         screenX: resolved.pt.localX,
         screenY: resolved.pt.localY,
         button: e.button,
@@ -1286,6 +1372,7 @@ export function CadViewport({
       !useViewportStore.getState().pendingViewPlacement
     ) {
       lockedToolViewIdRef.current = null;
+      hatchSheetModeRef.current = false;
       setToolTargetViewId(null);
     }
     setPreviewAnnotations(nextPreview);
@@ -1300,7 +1387,8 @@ export function CadViewport({
     const midStroke =
       vp.pendingViewPlacement !== null ||
       vp.activeTool === "projected_view" ||
-      (vp.activeTool === "section_view" && (tool.getOverlaySegments?.().length ?? 0) > 0);
+      (vp.activeTool === "section_view" && (tool.getOverlaySegments?.().length ?? 0) > 0) ||
+      (vp.activeTool === "sketch_hatch" && (tool.getPreviewAnnotations?.().length ?? 0) > 0);
     if (midStroke) return;
 
     const docStore = useDocumentStore.getState();

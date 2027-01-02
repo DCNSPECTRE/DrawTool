@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,14 @@ struct ShapeProtoData {
   uint32_t triangle_count = 0;
   BBox3D local_bbox;
   std::vector<format::Edge3DRecord> edges;
+  // Runtime lazy caches (not serialized to .edrawcache)
+  mutable bool mesh_attempted = false;
+  mutable double meshed_lin_defl = 0.0;
+  mutable bool curved_checked = false;
+  mutable bool has_curved_faces = false;
+  mutable bool fallback_rgba_checked = false;
+  mutable uint32_t cached_fallback_rgba = 0;
+  mutable std::shared_ptr<void> cached_curved_mesh;
 };
 
 struct SceneInstanceData {

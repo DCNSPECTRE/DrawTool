@@ -94,7 +94,7 @@ class GltfImporter final : public IModelImporter {
 
     RWGltf_CafReader reader;
     reader.SetDocument(doc);
-    reader.SetSystemLengthUnit(1.0);
+    reader.SetSystemLengthUnit(0.001);
     const std::string path_str = options.source_path.string();
     if (!reader.Perform(TCollection_AsciiString(path_str.c_str()),
                         Message_ProgressRange())) {

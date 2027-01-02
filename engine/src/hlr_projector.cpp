@@ -33,12 +33,16 @@ namespace {
 struct HlrInstanceRec {
   TopoDS_Shape shape;
   size_t scene_inst_idx = 0;
+  uint32_t proto_id = 0;
   bool has_curved = false;
   uint32_t node_id = 0;
   uint32_t rgba = 0xFFD0D5DDu;
   uint32_t layer_id = 0;
   double bbox2d[4]{0.0, 0.0, 0.0, 0.0};
+  double z_min = 0.0;
+  double z_max = 0.0;
   bool bbox_valid = false;
+  bool mirrored = false;
 };
 
 HLRAlgo_Projector buildHlrProjector(const std::array<double, 16>& m) {
@@ -76,13 +80,17 @@ void computeProjectedBBox2D(const ShapeProtoData& proto,
                             const std::array<double, 16>& inst_m,
                             const std::array<double, 16>& view_m,
                             double out_bbox[4],
-                            bool& out_valid) {
+                            bool& out_valid,
+                            double* out_z_min = nullptr,
+                            double* out_z_max = nullptr) {
   out_valid = proto.local_bbox.valid;
   if (!out_valid) return;
   double min_x = std::numeric_limits<double>::infinity();
   double min_y = std::numeric_limits<double>::infinity();
   double max_x = -std::numeric_limits<double>::infinity();
   double max_y = -std::numeric_limits<double>::infinity();
+  double min_z = std::numeric_limits<double>::infinity();
+  double max_z = -std::numeric_limits<double>::infinity();
   for (int ix = 0; ix < 2; ++ix) {
     const double x = ix ? proto.local_bbox.max[0] : proto.local_bbox.min[0];
     for (int iy = 0; iy < 2; ++iy) {
@@ -94,10 +102,13 @@ void computeProjectedBBox2D(const ShapeProtoData& proto,
         const double wz = inst_m[8] * x + inst_m[9] * y + inst_m[10] * z + inst_m[11];
         const double vx = view_m[0] * wx + view_m[1] * wy + view_m[2] * wz + view_m[3];
         const double vy = view_m[4] * wx + view_m[5] * wy + view_m[6] * wz + view_m[7];
+        const double vz = view_m[8] * wx + view_m[9] * wy + view_m[10] * wz + view_m[11];
         min_x = std::min(min_x, vx);
         min_y = std::min(min_y, vy);
         max_x = std::max(max_x, vx);
         max_y = std::max(max_y, vy);
+        min_z = std::min(min_z, vz);
+        max_z = std::max(max_z, vz);
       }
     }
   }
@@ -105,6 +116,8 @@ void computeProjectedBBox2D(const ShapeProtoData& proto,
   out_bbox[1] = min_y;
   out_bbox[2] = max_x;
   out_bbox[3] = max_y;
+  if (out_z_min) *out_z_min = min_z;
+  if (out_z_max) *out_z_max = max_z;
 }
 
 bool bboxesOverlap2D(const double a[4], const double b[4], double eps = 1e-2) {
@@ -435,12 +448,15 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
   const bool cull_detail =
       !has_break && options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6;
 
-  std::vector<HlrInstanceRec> visible_instances;
-  visible_instances.reserve(options.live_scene->instances.size());
-  std::unordered_set<uint32_t> unique_protos;
-  std::unordered_set<size_t> fallback_inst_indices;
-  std::unordered_set<size_t> missing_sil_indices;
+  auto matDet3x3 = [](const std::array<double, 16>& m) -> double {
+    return m[0] * (m[5] * m[10] - m[6] * m[9]) -
+           m[1] * (m[4] * m[10] - m[6] * m[8]) +
+           m[2] * (m[4] * m[9] - m[5] * m[8]);
+  };
 
+  std::vector<size_t> candidate_indices;
+  candidate_indices.reserve(options.live_scene->instances.size());
+  std::unordered_set<uint32_t> unique_protos;
   for (size_t idx = 0; idx < options.live_scene->instances.size(); ++idx) {
     if (cancel_flag.load(std::memory_order_relaxed)) {
       result.ok = true;
@@ -453,15 +469,57 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
     const auto& proto = options.live_scene->protos[inst.proto_id];
     if (proto.shape.IsNull()) continue;
     if (!instanceIntersectsZCut(proto, inst.matrix, options.z_cut)) continue;
-
-    double inst_bbox2d[4]{0.0, 0.0, 0.0, 0.0};
-    bool inst_bbox_valid = false;
     if (cull_detail) {
+      double inst_bbox2d[4]{0.0, 0.0, 0.0, 0.0};
+      bool inst_bbox_valid = false;
       computeProjectedBBox2D(proto, inst.matrix, options.view_matrix, inst_bbox2d,
                              inst_bbox_valid);
       if (inst_bbox_valid && !detailClipOverlapsBBox2D(options.detail_clip, inst_bbox2d)) {
         continue;
       }
+    }
+    candidate_indices.push_back(idx);
+    unique_protos.insert(inst.proto_id);
+  }
+
+  // Lazy curvature-aware prototype triangulation BEFORE makeLocatedOrTransformedShape
+  if (options.on_progress && !unique_protos.empty()) {
+    options.on_progress(10.0f, "Triangulating visible prototypes for HLR Poly...");
+  }
+  size_t meshed_count = 0;
+  for (uint32_t pid : unique_protos) {
+    if (cancel_flag.load(std::memory_order_relaxed)) {
+      result.ok = true;
+      result.cancelled = true;
+      return result;
+    }
+    detail::ensurePrototypeMeshed(options.live_scene->protos[pid], 0.0, 0.0, large_assembly);
+    ++meshed_count;
+    if (options.on_progress && (meshed_count % 8 == 0 || meshed_count == unique_protos.size())) {
+      const float pct = 10.0f + 25.0f * static_cast<float>(meshed_count) /
+                                    static_cast<float>(std::max<size_t>(1, unique_protos.size()));
+      options.on_progress(pct, "Triangulating visible prototypes...");
+    }
+  }
+
+  std::vector<HlrInstanceRec> visible_instances;
+  visible_instances.reserve(candidate_indices.size());
+  std::unordered_set<size_t> fallback_inst_indices;
+  std::unordered_set<size_t> missing_sil_indices;
+
+  for (size_t idx : candidate_indices) {
+    if (cancel_flag.load(std::memory_order_relaxed)) {
+      result.ok = true;
+      result.cancelled = true;
+      return result;
+    }
+    const auto& inst = options.live_scene->instances[idx];
+    const auto& proto = options.live_scene->protos[inst.proto_id];
+    double inst_bbox2d[4]{0.0, 0.0, 0.0, 0.0};
+    bool inst_bbox_valid = false;
+    if (cull_detail) {
+      computeProjectedBBox2D(proto, inst.matrix, options.view_matrix, inst_bbox2d,
+                             inst_bbox_valid);
     }
 
     TopoDS_Shape placed;
@@ -469,20 +527,31 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
       fallback_inst_indices.insert(idx);
       continue;
     }
+    const bool mirrored = matDet3x3(inst.matrix) < 0.0;
+    if (mirrored) {
+      // Mirrored (det < 0) shapes are deep-copied by BRepBuilderAPI_Transform and need meshing
+      detail::ensurePrototypeMeshed(placed, 0.0, 0.0, large_assembly);
+    }
+
+    if (!proto.curved_checked) {
+      proto.has_curved_faces = detail::shapeHasCurvedFaces(proto.shape);
+      proto.curved_checked = true;
+    }
 
     HlrInstanceRec rec;
     rec.shape = std::move(placed);
     rec.scene_inst_idx = idx;
-    rec.has_curved = detail::shapeHasCurvedFaces(proto.shape);
+    rec.proto_id = inst.proto_id;
+    rec.has_curved = proto.has_curved_faces;
     rec.node_id = inst.node_id;
     rec.rgba = inst.rgba;
     rec.layer_id = inst.layer_id;
+    rec.mirrored = mirrored;
     if (inst_bbox_valid) {
       for (int k = 0; k < 4; ++k) rec.bbox2d[k] = inst_bbox2d[k];
       rec.bbox_valid = true;
     }
     visible_instances.push_back(std::move(rec));
-    unique_protos.insert(inst.proto_id);
   }
 
   if (visible_instances.empty() && fallback_inst_indices.empty()) {
@@ -495,26 +564,6 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
     std::error_code rm_ec;
     std::filesystem::remove(output_ed2d_path.string() + ".shade", rm_ec);
     return result;
-  }
-
-  // Lazy curvature-aware prototype triangulation before HLRBRep_PolyAlgo
-  if (options.on_progress) {
-    options.on_progress(10.0f, "Triangulating visible prototypes for HLR Poly...");
-  }
-  size_t meshed_count = 0;
-  for (uint32_t pid : unique_protos) {
-    if (cancel_flag.load(std::memory_order_relaxed)) {
-      result.ok = true;
-      result.cancelled = true;
-      return result;
-    }
-    detail::ensurePrototypeMeshed(options.live_scene->protos[pid].shape, 0.0, 0.0, large_assembly);
-    ++meshed_count;
-    if (options.on_progress && (meshed_count % 8 == 0 || meshed_count == unique_protos.size())) {
-      const float pct = 10.0f + 25.0f * static_cast<float>(meshed_count) /
-                                    static_cast<float>(std::max<size_t>(1, unique_protos.size()));
-      options.on_progress(pct, "Triangulating visible prototypes...");
-    }
   }
 
   std::vector<format::Segment2DRecord> segments;
@@ -617,10 +666,19 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
                                  false, /*apply_post_clips=*/false);
     supplementMissingHlrGeometry(scene, options, hidden_set, missing_sil_indices,
                                  fallback_inst_indices, cancel_flag, shaded_tris, segments);
+    if (options.z_cut.enabled && options.live_scene != nullptr) {
+      detail::extractZCutLoops(options, hidden_set, cancel_flag,
+                               result.cut_loops, result.cut_loops_json);
+    }
   }
 
   detail::applyBreakViewCompression(segments, options.break_view);
   detail::clipSegmentsDetailCircle(segments, options.detail_clip);
+  if (!result.cut_loops.empty() && options.break_view.axis != BreakAxis::None &&
+      !options.break_view.intervals.empty()) {
+    detail::applyBreakViewCompressionToCutLoops(result.cut_loops, options.break_view);
+    result.cut_loops_json = detail::serializeCutLoopsJson(result.cut_loops);
+  }
   detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
   detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
 
@@ -658,6 +716,11 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
     return dispatchSectionOrFallbackFast(scene, options, output_ed2d_path, cancel_flag);
   }
 
+  // Exact analytic HLR is O(N^2); auto-route large assemblies (>800 instances) to Poly HLR
+  if (options.live_scene->instances.size() > 800) {
+    return PolyHlrProjector{}.projectToBuffer(scene, options, output_ed2d_path, cancel_flag);
+  }
+
   const auto hidden_set =
       detail::buildHiddenNodeSet(*options.live_scene, options.hidden_node_ids);
   const bool has_break = (options.break_view.axis != BreakAxis::None &&
@@ -684,9 +747,10 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
     if (!instanceIntersectsZCut(proto, inst.matrix, options.z_cut)) continue;
 
     double inst_bbox2d[4]{0.0, 0.0, 0.0, 0.0};
+    double z_min = 0.0, z_max = 0.0;
     bool inst_bbox_valid = false;
     computeProjectedBBox2D(proto, inst.matrix, options.view_matrix, inst_bbox2d,
-                           inst_bbox_valid);
+                           inst_bbox_valid, &z_min, &z_max);
     if (cull_detail && inst_bbox_valid &&
         !detailClipOverlapsBBox2D(options.detail_clip, inst_bbox2d)) {
       continue;
@@ -698,13 +762,21 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
       continue;
     }
 
+    if (!proto.curved_checked) {
+      proto.has_curved_faces = detail::shapeHasCurvedFaces(proto.shape);
+      proto.curved_checked = true;
+    }
+
     HlrInstanceRec rec;
     rec.shape = std::move(placed);
     rec.scene_inst_idx = idx;
-    rec.has_curved = detail::shapeHasCurvedFaces(proto.shape);
+    rec.proto_id = inst.proto_id;
+    rec.has_curved = proto.has_curved_faces;
     rec.node_id = inst.node_id;
     rec.rgba = inst.rgba;
     rec.layer_id = inst.layer_id;
+    rec.z_min = z_min;
+    rec.z_max = z_max;
     if (inst_bbox_valid) {
       for (int k = 0; k < 4; ++k) rec.bbox2d[k] = inst_bbox2d[k];
       rec.bbox_valid = true;
@@ -776,9 +848,10 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
               return result;
             }
             const auto& rec_j = loaded_instances[static_cast<size_t>(j - 1)];
-            if (rec_i.bbox_valid && rec_j.bbox_valid &&
-                !bboxesOverlap2D(rec_i.bbox2d, rec_j.bbox2d)) {
-              continue;
+            if (rec_i.bbox_valid && rec_j.bbox_valid) {
+              if (!bboxesOverlap2D(rec_i.bbox2d, rec_j.bbox2d)) continue;
+              // Skip if occluder j lies completely behind shape i
+              if (rec_j.z_max <= rec_i.z_min - 1e-2) continue;
             }
             try {
               hlr->Hide(i, j);
