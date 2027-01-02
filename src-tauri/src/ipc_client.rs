@@ -97,6 +97,19 @@ pub enum LocalStream {
     Pipe(std::fs::File),
 }
 
+impl LocalStream {
+    pub fn set_timeouts(&mut self, timeout: Option<Duration>) {
+        #[cfg(unix)]
+        {
+            let LocalStream::Unix(s) = self;
+            let _ = s.set_read_timeout(timeout);
+            let _ = s.set_write_timeout(timeout);
+        }
+        #[cfg(windows)]
+        let _ = timeout;
+    }
+}
+
 impl Read for LocalStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
@@ -198,6 +211,7 @@ impl IpcClient {
     pub fn send_cancel_to_ctl(endpoint: &str, job_id: u64) -> Result<bool, IpcError> {
         let ctl_endpoint = format!("{endpoint}-ctl");
         let mut client = Self::connect_with_retry(&ctl_endpoint, Duration::from_secs(2))?;
+        client.stream.set_timeouts(Some(Duration::from_secs(2)));
         let req_id = client.next_id.fetch_add(1, Ordering::Relaxed);
         let mut fbb = flatbuffers::FlatBufferBuilder::with_capacity(128);
         let req = fb::CancelJobRequest::create(&mut fbb, &fb::CancelJobRequestArgs { job_id });
@@ -261,12 +275,26 @@ impl IpcClient {
         }
     }
 
+    #[allow(dead_code)]
     pub fn import_model(
         &mut self,
         source_path: &str,
         meta_json_path: Option<&str>,
         cache_dir: &str,
     ) -> Result<EngineModelInfo, IpcError> {
+        self.import_model_with_progress(source_path, meta_json_path, cache_dir, |_| {})
+    }
+
+    pub fn import_model_with_progress<F>(
+        &mut self,
+        source_path: &str,
+        meta_json_path: Option<&str>,
+        cache_dir: &str,
+        mut on_progress: F,
+    ) -> Result<EngineModelInfo, IpcError>
+    where
+        F: FnMut(ProjectionProgressDto),
+    {
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut fbb = flatbuffers::FlatBufferBuilder::with_capacity(512);
         let src = fbb.create_string(source_path);
@@ -292,8 +320,23 @@ impl IpcClient {
         );
         fbb.finish(env, None);
 
-        let resp_bytes = self.send_and_recv(fbb.finished_data())?;
-        self.parse_model_loaded(&resp_bytes)
+        self.write_frame(fbb.finished_data())?;
+        loop {
+            let resp_bytes = self.read_frame()?;
+            let msg = fb::root_as_ipc_message(&resp_bytes)?;
+            if msg.body_type() == fb::IpcBody::ProgressEvent {
+                if let Some(ev) = msg.body_as_progress_event() {
+                    on_progress(ProjectionProgressDto {
+                        job_id: ev.job_id(),
+                        stage: ev.stage().unwrap_or_default().to_string(),
+                        percent: ev.percent(),
+                        message: ev.message().unwrap_or_default().to_string(),
+                    });
+                }
+                continue;
+            }
+            return self.parse_model_loaded(&resp_bytes);
+        }
     }
 
     pub fn load_cache(&mut self, cache_path: &str) -> Result<EngineModelInfo, IpcError> {
@@ -581,6 +624,7 @@ impl IpcClient {
     }
 
     pub fn shutdown(&mut self) -> Result<(), IpcError> {
+        let _ = self.stream.set_timeouts(Some(Duration::from_millis(500)));
         let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut fbb = flatbuffers::FlatBufferBuilder::with_capacity(64);
         let req = fb::ShutdownRequest::create(&mut fbb, &fb::ShutdownRequestArgs {});

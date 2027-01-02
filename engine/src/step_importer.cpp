@@ -5,6 +5,11 @@
 #include <BRepBndLib.hxx>
 #include <Interface_Static.hxx>
 #include <Standard_Failure.hxx>
+#include <Standard_Version.hxx>
+#if OCC_VERSION_HEX >= 0x070500
+#include <Message_ProgressIndicator.hxx>
+#include <Message_ProgressRange.hxx>
+#endif
 #include <STEPCAFControl_Reader.hxx>
 #include <TCollection_AsciiString.hxx>
 #include <TCollection_ExtendedString.hxx>
@@ -30,8 +35,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <sstream>
 #include <unordered_map>
@@ -499,28 +506,42 @@ class XcafTraverser {
     if (!XCAFDoc_ShapeTool::GetShape(target_label, proto_shape) || proto_shape.IsNull()) {
       return;
     }
+    const std::string proto_key = readLabelEntry(target_label);
     if (rgba == inherited_rgba && !color_tool_.IsNull()) {
-      Quantity_Color shape_col;
-      if (color_tool_->GetColor(proto_shape, XCAFDoc_ColorSurf, shape_col) ||
-          color_tool_->GetColor(proto_shape, XCAFDoc_ColorGen, shape_col) ||
-          color_tool_->GetColor(proto_shape, XCAFDoc_ColorCurv, shape_col)) {
-        rgba = occt::packSrgbColor(shape_col, 255);
+      auto fit = proto_fallback_rgba_.find(proto_key);
+      if (fit != proto_fallback_rgba_.end()) {
+        if (fit->second != 0) rgba = fit->second;
       } else {
-        int checked_faces = 0;
-        for (TopExp_Explorer fexp(proto_shape, TopAbs_FACE);
-             fexp.More() && checked_faces < 32;
-             fexp.Next(), ++checked_faces) {
-          Quantity_Color face_col;
-          if (color_tool_->GetColor(fexp.Current(), XCAFDoc_ColorSurf, face_col) ||
-              color_tool_->GetColor(fexp.Current(), XCAFDoc_ColorGen, face_col)) {
-            rgba = occt::packSrgbColor(face_col, 255);
-            break;
+        uint32_t found = 0;
+        Quantity_Color shape_col;
+        if (color_tool_->GetColor(proto_shape, XCAFDoc_ColorSurf, shape_col) ||
+            color_tool_->GetColor(proto_shape, XCAFDoc_ColorGen, shape_col) ||
+            color_tool_->GetColor(proto_shape, XCAFDoc_ColorCurv, shape_col)) {
+          found = occt::packSrgbColor(shape_col, 255);
+        } else {
+          int checked_faces = 0;
+          for (TopExp_Explorer fexp(proto_shape, TopAbs_FACE);
+               fexp.More() && checked_faces < 32;
+               fexp.Next(), ++checked_faces) {
+            Quantity_Color face_col;
+            if (color_tool_->GetColor(fexp.Current(), XCAFDoc_ColorSurf, face_col) ||
+                color_tool_->GetColor(fexp.Current(), XCAFDoc_ColorGen, face_col)) {
+              found = occt::packSrgbColor(face_col, 255);
+              break;
+            }
           }
         }
+        proto_fallback_rgba_[proto_key] = found;
+        if (found != 0) rgba = found;
       }
       scene_.nodes[node_id].rgba = rgba;
     }
-    // Strip the prototype's own location if it was already incorporated into current_trsf.
+    // Only compose the prototype's own location for referenced shapes; when target_label == label,
+    // GetLocation(label) already supplied proto_shape's location in current_trsf.
+    const gp_Trsf inst_trsf =
+        (target_label != label && !proto_shape.Location().IsIdentity())
+            ? (current_trsf * proto_shape.Location().Transformation())
+            : current_trsf;
     TopoDS_Shape unlocated_shape = proto_shape.Located(TopLoc_Location());
     uint32_t proto_id = internProto(target_label, unlocated_shape);
 
@@ -529,7 +550,7 @@ class XcafTraverser {
     inst.node_id = node_id;
     inst.rgba = rgba;
     inst.layer_id = internLayer(layer);
-    inst.matrix = trsfToRowMajor(current_trsf);
+    inst.matrix = trsfToRowMajor(inst_trsf);
 
     const BBox3D& lb = scene_.protos[proto_id].local_bbox;
     if (lb.valid) {
@@ -559,6 +580,7 @@ class XcafTraverser {
   const FusionMetaMap& overrides_;
   XcafScene& scene_;
   std::unordered_map<std::string, uint32_t> proto_map_;
+  std::unordered_map<std::string, uint32_t> proto_fallback_rgba_;
   std::unordered_map<std::string, uint32_t> layer_ids_;
 };
 
@@ -669,7 +691,39 @@ class StepImporter final : public IModelImporter {
       options.on_progress(45.0f, "Transferring STEP assembly hierarchy into XCAF");
     }
 
-    if (!reader.Transfer(doc)) {
+#if OCC_VERSION_HEX >= 0x070500
+    struct StepProgressIndicator final : public Message_ProgressIndicator {
+      std::function<void(float, const std::string&)> cb;
+      std::chrono::steady_clock::time_point last_time = std::chrono::steady_clock::now();
+      float last_pct = 45.0f;
+      explicit StepProgressIndicator(std::function<void(float, const std::string&)> fn)
+          : cb(std::move(fn)) {}
+      void Show(const Message_ProgressScope& theScope,
+                const Standard_Boolean /*isForce*/) override {
+        if (!cb) return;
+        const double pos = GetPosition();
+        const float pct = static_cast<float>(45.0 + 30.0 * std::clamp(pos, 0.0, 1.0));
+        const auto now = std::chrono::steady_clock::now();
+        const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now - last_time)
+                            .count();
+        if (dt >= 100 || (pct - last_pct) >= 5.0f || pos >= 0.999) {
+          last_time = now;
+          last_pct = pct;
+          const char* nm = theScope.Name();
+          std::string msg = (nm && nm[0] != '\0')
+                                ? std::string("Transferring STEP: ") + nm
+                                : "Transferring STEP assembly hierarchy into XCAF";
+          cb(pct, msg);
+        }
+      }
+    };
+    Handle(StepProgressIndicator) pi = new StepProgressIndicator(options.on_progress);
+    const Standard_Boolean transferred = reader.Transfer(doc, pi->Start());
+#else
+    const Standard_Boolean transferred = reader.Transfer(doc);
+#endif
+    if (!transferred) {
       app->Close(doc);
       res.error_message = "STEPCAFControl_Reader::Transfer failed";
       return res;

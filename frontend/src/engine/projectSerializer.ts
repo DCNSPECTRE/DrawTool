@@ -1,7 +1,7 @@
 import type { CadDocumentData } from "@/store/documentStore";
 
 export function buildEdrawSavePayload(doc: CadDocumentData): string {
-  return JSON.stringify(doc, null, 2);
+  return JSON.stringify(doc);
 }
 
 export function deriveDefaultProjectFilename(projectName: string, ext: string): string {

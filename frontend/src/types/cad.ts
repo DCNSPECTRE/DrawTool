@@ -689,12 +689,14 @@ export interface HatchRegion {
   id: string;
   sheetId: string;
   viewId?: number;
+  space?: "model" | "sheet";
   layerId: number;
   boundary: Point2DMm[];
   pattern: "SOLID" | "ANSI31" | "ANSI32" | "ISO_STEEL" | "CONCRETE";
   scale: number;
   angleDeg: number;
   rgba: number;
+  opacity?: number;
 }
 
 export interface SymbolBlockDefinition {
@@ -972,6 +974,7 @@ export interface VectorExportLine {
   layerId: number;
   lineweightMm: number;
   linetype: LinetypeId;
+  clipViewIndex?: number;
 }
 
 export interface VectorExportPolyline {
@@ -981,6 +984,7 @@ export interface VectorExportPolyline {
   layerId: number;
   lineweightMm: number;
   linetype: LinetypeId;
+  clipViewIndex?: number;
 }
 
 export interface VectorExportCircle {
@@ -1010,6 +1014,8 @@ export interface VectorExportPolygon {
   fillRgba: number | null;
   strokeRgba: number | null;
   layerId: number;
+  lineweightMm?: number;
+  clipViewIndex?: number;
 }
 
 export type VectorExportTextAlign = "left" | "center" | "right";
@@ -1021,11 +1027,25 @@ export interface VectorExportText {
   heightMm: number;
   rotationDeg: number;
   align: VectorExportTextAlign;
+  vAlign?: "baseline" | "middle" | "central";
   rgba: number;
   layerId: number;
   fontFamily?: string;
   bold?: boolean;
   italic?: boolean;
+  clipRectMm?: [number, number, number, number];
+}
+
+export interface VectorExportImage {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  format: "jpeg" | "rgb_flate";
+  pixelWidth: number;
+  pixelHeight: number;
+  dataBase64: string;
+  alphaBase64?: string;
 }
 
 export type PdfExportQuality = "draft" | "standard" | "high" | "maximum";
@@ -1071,4 +1091,5 @@ export interface VectorExportOverlayPayload {
   arcs: VectorExportArc[];
   polygons: VectorExportPolygon[];
   texts: VectorExportText[];
+  images?: VectorExportImage[];
 }

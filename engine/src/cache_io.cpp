@@ -23,14 +23,32 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace drawtool {
 namespace {
+
+std::filesystem::path makeUniqueTempPath(const std::filesystem::path& target) {
+  static std::atomic<uint64_t> seq{0};
+  const uint64_t id = ++seq;
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+  const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+  return target.string() + "." + std::to_string(pid) + "." + std::to_string(id) + ".tmp";
+}
 
 inline format::Edge3DRecord makeEdgeRecord(const gp_Pnt& p0,
                                            const gp_Pnt& p1,
@@ -210,14 +228,22 @@ CacheWriteResult writeSceneCache(XcafScene& scene,
   }
 
   std::string string_table;
+  std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> string_intern;
   std::vector<format::XcafNodeRecord> node_records;
   node_records.reserve(scene.nodes.size());
 
   auto appendStr = [&](const std::string& s, uint32_t& out_off,
                        uint32_t& out_len) {
+    auto it = string_intern.find(s);
+    if (it != string_intern.end()) {
+      out_off = it->second.first;
+      out_len = it->second.second;
+      return;
+    }
     out_off = static_cast<uint32_t>(string_table.size());
     out_len = static_cast<uint32_t>(s.size());
     string_table.append(s);
+    string_intern.emplace(s, std::make_pair(out_off, out_len));
   };
 
   for (const auto& node : scene.nodes) {
@@ -241,7 +267,7 @@ CacheWriteResult writeSceneCache(XcafScene& scene,
   std::vector<format::Edge3DRecord> flat_edges;
   flat_edges.reserve(total_edge_reserve);
 
-  for (const auto& proto : scene.protos) {
+  for (auto& proto : scene.protos) {
     format::ShapeProtoRecord rec{};
     rec.proto_id = proto.proto_id;
     rec.edge_start = static_cast<uint32_t>(flat_edges.size());
@@ -249,6 +275,7 @@ CacheWriteResult writeSceneCache(XcafScene& scene,
     rec.triangle_count = proto.triangle_count;
     proto_records.push_back(rec);
     flat_edges.insert(flat_edges.end(), proto.edges.begin(), proto.edges.end());
+    std::vector<format::Edge3DRecord>().swap(proto.edges);
   }
 
   std::vector<format::InstanceRecord> instance_records;
@@ -301,8 +328,7 @@ CacheWriteResult writeSceneCache(XcafScene& scene,
   if (cache_path.has_parent_path()) {
     std::filesystem::create_directories(cache_path.parent_path(), ec);
   }
-  const std::filesystem::path tmp_path =
-      cache_path.string() + ".tmp";
+  const std::filesystem::path tmp_path = makeUniqueTempPath(cache_path);
 
   {
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
@@ -394,7 +420,7 @@ CacheWriteResult writeSceneCache(XcafScene& scene,
     };
     const std::string bom_bytes = bom_doc.dump();
     const std::filesystem::path bom_path = cache_path.string() + ".bom.json";
-    const std::filesystem::path bom_tmp = bom_path.string() + ".tmp";
+    const std::filesystem::path bom_tmp = makeUniqueTempPath(bom_path);
     std::ofstream bofs(bom_tmp, std::ios::binary | std::ios::trunc);
     if (!bofs.is_open()) {
       result.error_message =

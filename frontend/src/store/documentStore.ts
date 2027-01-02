@@ -54,7 +54,9 @@ import {
   computeDetailFrameSizeForScale,
   computeSheetLayout,
   computeViewFrameSizeForScale,
+  computeViewSheetRects,
   resizeViewRectKeepingCenter,
+  type SheetRectMm,
 } from "@/engine/sheetLayout";
 
 /**
@@ -74,6 +76,8 @@ function deepClone<T>(value: T): T {
   }
   return out as T;
 }
+
+const MAX_UNDO_DEPTH = 60;
 
 function normalizeNodeIds(nodeIds: number[]): number[] {
   return Array.from(new Set(nodeIds)).sort((a, b) => a - b);
@@ -468,8 +472,8 @@ export interface DocumentStoreState {
   // Assembly node visibility
   setHiddenNodeIds: (nodeIds: number[]) => void;
   toggleNodesVisibility: (nodeIds: number[], hidden?: boolean, viewId?: number) => void;
-  isolateNodes: (visibleNodeIds: number[]) => void;
-  showAllNodes: () => void;
+  isolateNodes: (visibleNodeIds: number[], viewId?: number) => void;
+  showAllNodes: (viewId?: number) => void;
 
   // Views, orientations, tiers & derived views
   setActiveView: (viewId: number) => void;
@@ -598,7 +602,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
     executeCommand: (cmd) =>
       set((state) => {
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -615,7 +619,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         const cmd = state.redoStack.pop();
         if (!cmd) return;
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
       }),
 
     setEdrawProjectPath: (path) =>
@@ -649,7 +653,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -899,7 +903,10 @@ export const useDocumentStore = create<DocumentStoreState>()(
         state.doc.sourceModelPath = info.sourceModelPath;
         state.doc.cachePath = info.cachePath;
         state.doc.sourceSha256 = info.sourceSha256;
-        if (info.xcafNodes) state.doc.xcafNodes = deepClone(info.xcafNodes);
+        if (info.xcafNodes) {
+          const frozenNodes = info.xcafNodes.map((n) => Object.freeze(deepClone(n)));
+          state.doc.xcafNodes = Object.freeze(frozenNodes) as XcafTreeNode[];
+        }
       }),
 
     toggleLayerVisibility: (layerId) =>
@@ -918,7 +925,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -939,7 +946,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -974,7 +981,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       });
       return createdId;
@@ -997,7 +1004,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1017,7 +1024,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1036,7 +1043,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1077,7 +1084,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1114,7 +1121,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1151,7 +1158,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1189,7 +1196,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1226,7 +1233,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1263,7 +1270,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1303,7 +1310,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1342,7 +1349,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1398,7 +1405,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => writeAll(d, prev),
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1421,7 +1428,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1450,7 +1457,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1469,7 +1476,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1490,7 +1497,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1509,7 +1516,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1552,19 +1559,40 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
-    isolateNodes: (visibleNodeIds) =>
+    isolateNodes: (visibleNodeIds, viewId) =>
       set((state) => {
         const visibleSet = new Set(visibleNodeIds);
-        const prev = deepClone(state.doc.hiddenNodeIds);
         const next = normalizeNodeIds(
           state.doc.xcafNodes
             .filter((n) => !visibleSet.has(n.nodeId))
             .map((n) => n.nodeId)
         );
+        if (viewId !== undefined) {
+          const target = state.doc.views.find((v) => v.id === viewId);
+          if (!target) return;
+          const prev = deepClone(target.hiddenNodeIds ?? []);
+          if (sameNumberArray(prev, next)) return;
+          const cmd: DocumentCommand = {
+            label: `Isolate nodes in ${target.name}`,
+            apply: (d) => {
+              const v = d.views.find((x) => x.id === viewId);
+              if (v) v.hiddenNodeIds = deepClone(next);
+            },
+            revert: (d) => {
+              const v = d.views.find((x) => x.id === viewId);
+              if (v) v.hiddenNodeIds = deepClone(prev);
+            },
+          };
+          cmd.apply(state.doc);
+          state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
+          state.redoStack = [];
+          return;
+        }
+        const prev = deepClone(state.doc.hiddenNodeIds);
         if (sameNumberArray(prev, next)) return;
         const cmd: DocumentCommand = {
           label: "Isolate assembly nodes",
@@ -1576,12 +1604,32 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
-    showAllNodes: () =>
+    showAllNodes: (viewId) =>
       set((state) => {
+        if (viewId !== undefined) {
+          const target = state.doc.views.find((v) => v.id === viewId);
+          if (!target || !target.hiddenNodeIds || target.hiddenNodeIds.length === 0) return;
+          const prev = deepClone(target.hiddenNodeIds);
+          const cmd: DocumentCommand = {
+            label: `Show all nodes in ${target.name}`,
+            apply: (d) => {
+              const v = d.views.find((x) => x.id === viewId);
+              if (v) v.hiddenNodeIds = [];
+            },
+            revert: (d) => {
+              const v = d.views.find((x) => x.id === viewId);
+              if (v) v.hiddenNodeIds = deepClone(prev);
+            },
+          };
+          cmd.apply(state.doc);
+          state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
+          state.redoStack = [];
+          return;
+        }
         if (state.doc.hiddenNodeIds.length === 0) return;
         const prev = deepClone(state.doc.hiddenNodeIds);
         const cmd: DocumentCommand = {
@@ -1594,7 +1642,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1624,7 +1672,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1665,7 +1713,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1687,7 +1735,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1730,7 +1778,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       });
       return createdId;
@@ -1755,7 +1803,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1774,10 +1822,14 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (idx === -1) return;
         const prev = deepClone(state.doc.views[idx]);
         const prevActiveViewId = state.doc.activeViewId;
+        const removedHatches = deepClone(
+          state.doc.hatches.filter((h) => h.viewId === viewId)
+        );
         const cmd: DocumentCommand = {
           label: `Delete view ${prev.name}`,
           apply: (d) => {
             d.views = d.views.filter((v) => v.id !== viewId);
+            d.hatches = d.hatches.filter((h) => h.viewId !== viewId);
             if (d.activeViewId === viewId && d.views.length > 0) {
               d.activeViewId = d.views[0].id;
             }
@@ -1785,11 +1837,14 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => {
             const insertAt = Math.min(idx, d.views.length);
             d.views.splice(insertAt, 0, deepClone(prev));
+            for (const h of removedHatches) {
+              if (!d.hatches.some((x) => x.id === h.id)) d.hatches.push(deepClone(h));
+            }
             d.activeViewId = prevActiveViewId;
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1797,6 +1852,12 @@ export const useDocumentStore = create<DocumentStoreState>()(
       set((state) => {
         if (state.doc.sheets.some((s) => s.id === sheetId)) {
           state.doc.activeSheetId = sheetId;
+          const firstOnSheet = state.doc.views.find(
+            (v) => v.sheetId === sheetId && !v.suppressed
+          );
+          if (firstOnSheet) {
+            state.doc.activeViewId = firstOnSheet.id;
+          }
         }
       }),
 
@@ -1824,19 +1885,25 @@ export const useDocumentStore = create<DocumentStoreState>()(
           titleBlock: clonedTb,
         };
         const prevActiveSheetId = state.doc.activeSheetId;
+        const prevActiveViewId = state.doc.activeViewId;
         const cmd: DocumentCommand = {
           label: `Add sheet ${name}`,
           apply: (d) => {
             d.sheets.push(deepClone(newSheet));
             d.activeSheetId = id;
+            const firstOnSheet = d.views.find((v) => v.sheetId === id && !v.suppressed);
+            if (firstOnSheet) {
+              d.activeViewId = firstOnSheet.id;
+            }
           },
           revert: (d) => {
             d.sheets = d.sheets.filter((s) => s.id !== id);
             d.activeSheetId = prevActiveSheetId;
+            d.activeViewId = prevActiveViewId;
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       });
       return createdId;
@@ -1867,7 +1934,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1890,7 +1957,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1901,10 +1968,14 @@ export const useDocumentStore = create<DocumentStoreState>()(
         if (idx === -1) return;
         const prev = deepClone(state.doc.sheets[idx]);
         const prevActiveSheetId = state.doc.activeSheetId;
+        const removedHatches = deepClone(
+          state.doc.hatches.filter((h) => h.sheetId === sheetId)
+        );
         const cmd: DocumentCommand = {
           label: `Delete sheet ${prev.number}`,
           apply: (d) => {
             d.sheets = d.sheets.filter((s) => s.id !== sheetId);
+            d.hatches = d.hatches.filter((h) => h.sheetId !== sheetId);
             if (d.activeSheetId === sheetId && d.sheets.length > 0) {
               d.activeSheetId = d.sheets[0].id;
             }
@@ -1912,11 +1983,14 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => {
             const insertAt = Math.min(idx, d.sheets.length);
             d.sheets.splice(insertAt, 0, deepClone(prev));
+            for (const h of removedHatches) {
+              if (!d.hatches.some((x) => x.id === h.id)) d.hatches.push(deepClone(h));
+            }
             d.activeSheetId = prevActiveSheetId;
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1951,7 +2025,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1974,7 +2048,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -1994,7 +2068,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2029,7 +2103,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2052,7 +2126,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2072,7 +2146,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2107,7 +2181,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2130,7 +2204,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2150,7 +2224,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2184,7 +2258,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2204,7 +2278,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2233,7 +2307,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2268,7 +2342,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2291,7 +2365,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2311,7 +2385,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2346,7 +2420,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2374,7 +2448,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2397,7 +2471,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2416,7 +2490,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2433,7 +2507,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2456,7 +2530,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2475,7 +2549,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2492,7 +2566,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2515,7 +2589,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2534,7 +2608,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2562,7 +2636,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2579,7 +2653,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2605,7 +2679,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2627,7 +2701,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2644,7 +2718,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2670,7 +2744,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2692,7 +2766,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2709,7 +2783,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2735,7 +2809,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2757,7 +2831,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2774,7 +2848,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2800,7 +2874,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2822,7 +2896,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2854,7 +2928,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2876,7 +2950,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2908,7 +2982,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2930,7 +3004,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2944,7 +3018,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { d.projectionStandard = prev; },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2958,7 +3032,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { d.displayUnits = prev; },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -2992,6 +3066,12 @@ export const useDocumentStore = create<DocumentStoreState>()(
             height: Math.max(40, H - mT - mB - tbH - 12),
           };
         })();
+        const autoRects = (() => {
+          if (!sheet) return new Map<number, SheetRectMm>();
+          const sheetViews = state.doc.views.filter((v) => v.sheetId === sheet.id && !v.suppressed);
+          const layout = computeSheetLayout(sheet, state.doc, target);
+          return computeViewSheetRects(layout, sheetViews.length > 0 ? sheetViews : [target]);
+        })();
 
         // Collect target + any alignment-locked orthogonal children transitively
         const movedIds: number[] = [viewId];
@@ -3020,7 +3100,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         });
         const nextRects = movedIds.map((id) => {
           const v = state.doc.views.find((x) => x.id === id)!;
-          const base = v.viewportRectMm ?? fallbackRect;
+          const base = v.viewportRectMm ?? autoRects.get(id) ?? fallbackRect;
           const d = deltas.get(id)!;
           return {
             id,
@@ -3049,7 +3129,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -3088,7 +3168,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -3188,7 +3268,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -3276,7 +3356,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { d.projectionSymbols = (d.projectionSymbols ?? []).filter((x) => x.id !== item.id); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     updateProjectionSymbol: (id, patch) =>
@@ -3292,7 +3372,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.projectionSymbols ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     deleteProjectionSymbol: (id) =>
@@ -3307,7 +3387,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.projectionSymbols ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.projectionSymbols = arr; },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -3320,7 +3400,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { d.centerMarks = (d.centerMarks ?? []).filter((x) => x.id !== item.id); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     updateCenterMark: (id, patch) =>
@@ -3336,7 +3416,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.centerMarks ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     deleteCenterMark: (id) =>
@@ -3351,7 +3431,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.centerMarks ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.centerMarks = arr; },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -3364,7 +3444,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { d.centerlines = (d.centerlines ?? []).filter((x) => x.id !== item.id); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     updateCenterline: (id, patch) =>
@@ -3380,7 +3460,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.centerlines ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     deleteCenterline: (id) =>
@@ -3395,7 +3475,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.centerlines ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.centerlines = arr; },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -3408,7 +3488,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { d.textNotes = (d.textNotes ?? []).filter((x) => x.id !== item.id); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     updateTextNote: (id, patch) =>
@@ -3424,7 +3504,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.textNotes ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     deleteTextNote: (id) =>
@@ -3439,7 +3519,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.textNotes ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.textNotes = arr; },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -3452,7 +3532,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { d.leaderNotes = (d.leaderNotes ?? []).filter((x) => x.id !== item.id); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     updateLeaderNote: (id, patch) =>
@@ -3468,7 +3548,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.leaderNotes ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     deleteLeaderNote: (id) =>
@@ -3483,7 +3563,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.leaderNotes ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.leaderNotes = arr; },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -3496,7 +3576,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { d.revisionClouds = (d.revisionClouds ?? []).filter((x) => x.id !== item.id); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     updateRevisionCloud: (id, patch) =>
@@ -3512,7 +3592,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.revisionClouds ?? []; const i = arr.findIndex((x) => x.id === id); if (i !== -1) arr[i] = deepClone(prev); },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     deleteRevisionCloud: (id) =>
@@ -3527,7 +3607,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.revisionClouds ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.revisionClouds = arr; },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 
@@ -3559,7 +3639,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
     deleteGeneralTable: (id) =>
@@ -3574,7 +3654,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
           revert: (d) => { const arr = d.generalTables ?? []; arr.splice(Math.min(idx, arr.length), 0, deepClone(prev)); d.generalTables = arr; },
         };
         cmd.apply(state.doc);
-        state.undoStack.push(cmd);
+        state.undoStack.push(cmd); if (state.undoStack.length > MAX_UNDO_DEPTH) state.undoStack.splice(0, state.undoStack.length - MAX_UNDO_DEPTH);
         state.redoStack = [];
       }),
 

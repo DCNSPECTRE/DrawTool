@@ -5,7 +5,7 @@ use crate::project_db::ProjectDb;
 use crate::sidecar::SidecarManager;
 use crate::PendingLaunchState;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::ipc::Response;
@@ -23,15 +23,6 @@ pub struct ImportedModelDto {
     pub bbox_mm: Vec<f64>,
     pub nodes: Vec<XcafNodeDto>,
     pub elapsed_ms: f64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DocumentMetaHeader {
-    pub project_name: Option<String>,
-    pub source_model_path: Option<String>,
-    pub source_sha256: Option<String>,
-    pub cache_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +85,52 @@ fn resolve_cache_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(base)
 }
 
+pub(crate) fn prune_cache_dir(cache_dir: &Path, max_bytes: u64) {
+    let rd = match std::fs::read_dir(cache_dir) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    let mut entries: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_ascii_lowercase(),
+            None => continue,
+        };
+        let is_cache_file = name.ends_with(".edrawcache")
+            || name.ends_with(".ed2d")
+            || name.ends_with(".shade")
+            || name.ends_with(".bom.json");
+        if !is_cache_file {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        entries.push((mtime, len, path));
+    }
+    if total_bytes <= max_bytes {
+        return;
+    }
+    entries.sort_by_key(|(mtime, _, _)| *mtime);
+    for (_, len, path) in entries {
+        if total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn engine_ping(
     sidecar: State<'_, Arc<SidecarManager>>,
@@ -115,11 +152,15 @@ pub async fn import_3d_model(
     tauri::async_runtime::spawn_blocking(move || {
         let started = Instant::now();
         let cache_dir = resolve_cache_dir(&app)?;
+        let app_handle = app.clone();
         let info = sidecar
-            .import_model(
+            .import_model_with_progress(
                 &source_path,
                 meta_json_path.as_deref(),
                 &cache_dir.to_string_lossy(),
+                move |ev| {
+                    let _ = app_handle.emit("drawtool://projection-progress", ev);
+                },
             )
             .map_err(|e| e.to_string())?;
 
@@ -303,14 +344,8 @@ pub async fn cancel_projection(
 #[tauri::command]
 pub async fn save_edraw_project(project_path: String, document_json: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let meta: DocumentMetaHeader =
-            serde_json::from_str(&document_json).map_err(|e| e.to_string())?;
-        ProjectDb::save_document_json(
+        ProjectDb::save_document_json_auto(
             PathBuf::from(&project_path).as_path(),
-            meta.project_name.as_deref().unwrap_or("Untitled DrawTool"),
-            meta.source_model_path.as_deref(),
-            meta.source_sha256.as_deref(),
-            meta.cache_path.as_deref(),
             &document_json,
         )
         .map_err(|e| e.to_string())
@@ -553,6 +588,35 @@ fn convert_dxf_to_dwg(
     )
 }
 
+fn resolve_ed2d_fallback(cache_dir: &Path, view_id: u32) -> String {
+    let suffix = format!("_view_{view_id}.ed2d");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(&suffix) {
+                    let mtime = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                        best = Some((mtime, p));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((_, p)) = best {
+        return p.to_string_lossy().into_owned();
+    }
+    let candidate = cache_dir.join(format!("view_{view_id}.ed2d"));
+    if candidate.exists() {
+        return candidate.to_string_lossy().into_owned();
+    }
+    String::new()
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn export_vector(
@@ -572,12 +636,7 @@ pub async fn export_vector(
             Some(p) => p,
             None => {
                 let cache_dir = resolve_cache_dir(&app)?;
-                let candidate = cache_dir.join(format!("view_{}.ed2d", view_id.unwrap_or(1)));
-                if candidate.exists() {
-                    candidate.to_string_lossy().into_owned()
-                } else {
-                    String::new()
-                }
+                resolve_ed2d_fallback(&cache_dir, view_id.unwrap_or(1))
             }
         };
 
@@ -625,7 +684,7 @@ pub async fn export_vector(
 
 #[tauri::command]
 pub fn take_pending_launch_target(state: State<'_, PendingLaunchState>) -> Option<LaunchTarget> {
-    state.0.lock().expect("pending launch mutex poisoned").take()
+    state.0.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 const MAX_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -896,6 +955,51 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].file_name, "My Custom A1.edtb.json");
         assert!(listed[0].content.contains("My Custom A1"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_resolve_ed2d_fallback_and_prune_cache_dir() {
+        use super::{prune_cache_dir, resolve_ed2d_fallback};
+        let base = std::env::temp_dir().join(format!(
+            "drawtool-cache-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        assert_eq!(resolve_ed2d_fallback(&base, 2), "");
+        let fallback = base.join("view_2.ed2d");
+        std::fs::write(&fallback, vec![1u8; 64]).unwrap();
+        assert_eq!(
+            resolve_ed2d_fallback(&base, 2),
+            fallback.to_string_lossy()
+        );
+
+        let old_p = base.join("aaa_view_2.ed2d");
+        std::fs::write(&old_p, vec![2u8; 100]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let new_p = base.join("bbb_view_2.ed2d");
+        std::fs::write(&new_p, vec![3u8; 100]).unwrap();
+        assert_eq!(resolve_ed2d_fallback(&base, 2), new_p.to_string_lossy());
+
+        // Add unrelated file that must never be pruned
+        let keep = base.join("notes.txt");
+        std::fs::write(&keep, vec![9u8; 200]).unwrap();
+        let shade = base.join("old.shade");
+        std::fs::write(&shade, vec![4u8; 100]).unwrap();
+
+        // Total cache bytes = 64 + 100 + 100 + 100 = 364; prune to 150 bytes
+        prune_cache_dir(&base, 150);
+        assert!(keep.exists());
+        let mut remaining_cache_bytes = 0u64;
+        for entry in std::fs::read_dir(&base).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with(".ed2d") || name.ends_with(".shade") {
+                remaining_cache_bytes += entry.metadata().unwrap().len();
+            }
+        }
+        assert!(remaining_cache_bytes <= 150);
 
         let _ = std::fs::remove_dir_all(&base);
     }

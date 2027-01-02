@@ -32,7 +32,7 @@ pub fn run() {
 
             if let Some(target) = parse_cli_args(std::env::args()) {
                 if let Some(pending) = handle.try_state::<PendingLaunchState>() {
-                    *pending.0.lock().expect("pending launch mutex poisoned") =
+                    *pending.0.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(target.clone());
                 }
                 let _ = handle.emit("drawtool://open-model", target);
@@ -43,13 +43,19 @@ pub fn run() {
                 for url in event.urls() {
                     if let Some(target) = parse_edraw_uri(url.as_str()) {
                         if let Some(pending) = deep_handle.try_state::<PendingLaunchState>() {
-                            *pending.0.lock().expect("pending launch mutex poisoned") =
+                            *pending.0.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(target.clone());
                         }
                         let _ = deep_handle.emit("drawtool://open-model", target);
                     }
                 }
             });
+
+            if let Ok(cache_dir) = handle.path().app_cache_dir() {
+                std::thread::spawn(move || {
+                    commands::prune_cache_dir(&cache_dir, 2 * 1024 * 1024 * 1024);
+                });
+            }
 
             Ok(())
         })

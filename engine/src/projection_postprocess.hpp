@@ -44,6 +44,11 @@ void ensurePrototypeMeshed(const TopoDS_Shape& shape,
                            double ang_def = 0.35,
                            bool large_assembly = false);
 
+void ensurePrototypeMeshed(const ShapeProtoData& proto,
+                           double lin_def = 0.0,
+                           double ang_def = 0.35,
+                           bool large_assembly = false);
+
 struct SegmentWithZ {
   format::Segment2DRecord seg{};
   double z0 = 0.0;
@@ -75,6 +80,15 @@ void clipTrianglesDetailCircle(std::vector<RawShadeTri>& tris,
 
 void applyBreakViewCompressionToTriangles(std::vector<RawShadeTri>& tris,
                                           const BreakViewParams& brk);
+
+void applyBreakViewCompressionToCutLoops(std::vector<CutSectionLoop>& loops,
+                                         const BreakViewParams& brk);
+
+void extractZCutLoops(const ProjectionOptions& options,
+                      const std::unordered_set<uint32_t>& hidden_set,
+                      const std::atomic<bool>& cancel_flag,
+                      std::vector<CutSectionLoop>& out_cut_loops,
+                      std::string& out_cut_loops_json);
 
 bool runSectionProjection(const CachedScene& scene,
                           const ProjectionOptions& options,

@@ -34,6 +34,8 @@ export interface SnapCandidate {
 
 const GRID_DIM = 256;
 const CELL_COUNT = GRID_DIM * GRID_DIM;
+const COARSE_DIM = 32;
+const COARSE_CELL_COUNT = COARSE_DIM * COARSE_DIM;
 const MAX_CELLS_PER_SEG = 16;
 const HIGH_ZOOM_BUDGET_THRESHOLD = 25_000;
 const MAX_CANDIDATES_BUDGET = 8_192;
@@ -78,9 +80,13 @@ export class SpatialIndex {
   private maxY = 0;
   private invCellW = 1;
   private invCellH = 1;
+  private invCoarseW = 1;
+  private invCoarseH = 1;
 
   private cellOffsets: Uint32Array = new Uint32Array(CELL_COUNT + 1);
   private cellItems: Uint32Array = new Uint32Array(0);
+  private coarseOffsets: Uint32Array = new Uint32Array(COARSE_CELL_COUNT + 1);
+  private coarseItems: Uint32Array = new Uint32Array(0);
   private largeSegs: Uint32Array = new Uint32Array(0);
   private visitStamp: Uint32Array = new Uint32Array(0);
   private stampId = 0;
@@ -96,6 +102,8 @@ export class SpatialIndex {
     if (n === 0) {
       this.cellOffsets.fill(0);
       this.cellItems = new Uint32Array(0);
+      this.coarseOffsets.fill(0);
+      this.coarseItems = new Uint32Array(0);
       this.largeSegs = new Uint32Array(0);
       this.visitStamp = new Uint32Array(0);
       return;
@@ -143,13 +151,18 @@ export class SpatialIndex {
     this.maxY = minY + spanY;
     this.invCellW = GRID_DIM / spanX;
     this.invCellH = GRID_DIM / spanY;
+    this.invCoarseW = COARSE_DIM / spanX;
+    this.invCoarseH = COARSE_DIM / spanY;
 
     const counts = new Uint32Array(CELL_COUNT);
+    const coarseCounts = new Uint32Array(COARSE_CELL_COUNT);
     const maxDim = GRID_DIM - 1;
+    const maxCoarseDim = COARSE_DIM - 1;
     let totalRefs = 0;
+    let totalCoarseRefs = 0;
     let largeCount = 0;
 
-    // Pass 1: count cell references + overflow large spanning segments
+    // Pass 1: count cell references + coarse-grid refs for larger segments + huge overflow
     for (let i = 0; i < n; i++) {
       const c = i * 4;
       const x0 = this.coordsMm[c];
@@ -169,7 +182,22 @@ export class SpatialIndex {
 
       const cellSpan = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
       if (cellSpan > MAX_CELLS_PER_SEG) {
-        largeCount++;
+        const kx0 = this.clampCell((sminX - this.minX) * this.invCoarseW, maxCoarseDim);
+        const kx1 = this.clampCell((smaxX - this.minX) * this.invCoarseW, maxCoarseDim);
+        const ky0 = this.clampCell((sminY - this.minY) * this.invCoarseH, maxCoarseDim);
+        const ky1 = this.clampCell((smaxY - this.minY) * this.invCoarseH, maxCoarseDim);
+        const coarseSpan = (kx1 - kx0 + 1) * (ky1 - ky0 + 1);
+        if (coarseSpan <= MAX_CELLS_PER_SEG * 2) {
+          totalCoarseRefs += coarseSpan;
+          for (let ky = ky0; ky <= ky1; ky++) {
+            const row = ky * COARSE_DIM;
+            for (let kx = kx0; kx <= kx1; kx++) {
+              coarseCounts[row + kx]++;
+            }
+          }
+        } else {
+          largeCount++;
+        }
         continue;
       }
       totalRefs += cellSpan;
@@ -190,12 +218,22 @@ export class SpatialIndex {
     }
     this.cellOffsets[CELL_COUNT] = running;
 
+    this.coarseOffsets = new Uint32Array(COARSE_CELL_COUNT + 1);
+    let coarseRunning = 0;
+    for (let cell = 0; cell < COARSE_CELL_COUNT; cell++) {
+      this.coarseOffsets[cell] = coarseRunning;
+      coarseRunning += coarseCounts[cell];
+    }
+    this.coarseOffsets[COARSE_CELL_COUNT] = coarseRunning;
+
     const writeCursor = this.cellOffsets.slice(0, CELL_COUNT);
+    const coarseWriteCursor = this.coarseOffsets.slice(0, COARSE_CELL_COUNT);
     this.cellItems = new Uint32Array(totalRefs);
+    this.coarseItems = new Uint32Array(totalCoarseRefs);
     this.largeSegs = new Uint32Array(largeCount);
     this.visitStamp = new Uint32Array(n);
 
-    // Pass 2: scatter segment indices into CSR buffer + largeSegs overflow
+    // Pass 2: scatter segment indices into fine CSR, coarse CSR, and huge overflow
     let largeIdx = 0;
     for (let i = 0; i < n; i++) {
       const c = i * 4;
@@ -216,7 +254,22 @@ export class SpatialIndex {
 
       const cellSpan = (cx1 - cx0 + 1) * (cy1 - cy0 + 1);
       if (cellSpan > MAX_CELLS_PER_SEG) {
-        this.largeSegs[largeIdx++] = i;
+        const kx0 = this.clampCell((sminX - this.minX) * this.invCoarseW, maxCoarseDim);
+        const kx1 = this.clampCell((smaxX - this.minX) * this.invCoarseW, maxCoarseDim);
+        const ky0 = this.clampCell((sminY - this.minY) * this.invCoarseH, maxCoarseDim);
+        const ky1 = this.clampCell((smaxY - this.minY) * this.invCoarseH, maxCoarseDim);
+        const coarseSpan = (kx1 - kx0 + 1) * (ky1 - ky0 + 1);
+        if (coarseSpan <= MAX_CELLS_PER_SEG * 2) {
+          for (let ky = ky0; ky <= ky1; ky++) {
+            const row = ky * COARSE_DIM;
+            for (let kx = kx0; kx <= kx1; kx++) {
+              const cell = row + kx;
+              this.coarseItems[coarseWriteCursor[cell]++] = i;
+            }
+          }
+        } else {
+          this.largeSegs[largeIdx++] = i;
+        }
         continue;
       }
       for (let cy = cy0; cy <= cy1; cy++) {
@@ -406,11 +459,6 @@ export class SpatialIndex {
       }
     };
 
-    // Always inspect large spanning segments first
-    for (let i = 0; i < this.largeSegs.length; i++) {
-      evaluateSegment(this.largeSegs[i]);
-    }
-
     const maxDim = GRID_DIM - 1;
     const cx0 = this.clampCell((qMinX - this.minX) * this.invCellW, maxDim);
     const cx1 = this.clampCell((qMaxX - this.minX) * this.invCellW, maxDim);
@@ -437,7 +485,7 @@ export class SpatialIndex {
       }
     };
 
-    // Visit cells outward in concentric square rings starting at the cursor's cell
+    // Visit fine cells outward in concentric square rings starting at the cursor's cell
     scanCell(centerX, centerY);
     for (let r = 1; r <= maxRing; r++) {
       if (useBudget && tested >= MAX_CANDIDATES_BUDGET) break;
@@ -461,6 +509,37 @@ export class SpatialIndex {
       }
     }
 
+    // Visit overlapping coarse cells (segments too big for fine cells)
+    if (!useBudget || tested < MAX_CANDIDATES_BUDGET) {
+      const maxCoarseDim = COARSE_DIM - 1;
+      const kx0 = this.clampCell((qMinX - this.minX) * this.invCoarseW, maxCoarseDim);
+      const kx1 = this.clampCell((qMaxX - this.minX) * this.invCoarseW, maxCoarseDim);
+      const ky0 = this.clampCell((qMinY - this.minY) * this.invCoarseH, maxCoarseDim);
+      const ky1 = this.clampCell((qMaxY - this.minY) * this.invCoarseH, maxCoarseDim);
+      for (let ky = ky0; ky <= ky1; ky++) {
+        if (useBudget && tested >= MAX_CANDIDATES_BUDGET) break;
+        const row = ky * COARSE_DIM;
+        for (let kx = kx0; kx <= kx1; kx++) {
+          const cell = row + kx;
+          const start = this.coarseOffsets[cell];
+          const end = this.coarseOffsets[cell + 1];
+          for (let k = start; k < end; k++) {
+            evaluateSegment(this.coarseItems[k]);
+            if (useBudget && tested >= MAX_CANDIDATES_BUDGET) break;
+          }
+          if (useBudget && tested >= MAX_CANDIDATES_BUDGET) break;
+        }
+      }
+    }
+
+    // Inspect huge overflow segments under the same candidate budget
+    if (!useBudget || tested < MAX_CANDIDATES_BUDGET) {
+      for (let i = 0; i < this.largeSegs.length; i++) {
+        evaluateSegment(this.largeSegs[i]);
+        if (useBudget && tested >= MAX_CANDIDATES_BUDGET) break;
+      }
+    }
+
     return best;
   }
 
@@ -479,7 +558,7 @@ export const spatialIndex = new SpatialIndex();
 const emptySpatialIndex = new SpatialIndex();
 
 interface CachedViewSpatialIndex {
-  revision: number;
+  linesRevision: number;
   segmentCount: number;
   index: SpatialIndex;
 }
@@ -494,10 +573,11 @@ export function getSpatialIndexForView(
     viewSpatialIndexes.delete(viewId);
     return emptySpatialIndex;
   }
+  const linesRev = snapshot.linesRevision ?? snapshot.revision;
   const existing = viewSpatialIndexes.get(viewId);
   if (
     existing &&
-    existing.revision === snapshot.revision &&
+    existing.linesRevision === linesRev &&
     existing.segmentCount === snapshot.segmentCount
   ) {
     return existing.index;
@@ -505,7 +585,7 @@ export function getSpatialIndexForView(
   const index = new SpatialIndex();
   index.rebuild(snapshot);
   viewSpatialIndexes.set(viewId, {
-    revision: snapshot.revision,
+    linesRevision: linesRev,
     segmentCount: snapshot.segmentCount,
     index,
   });

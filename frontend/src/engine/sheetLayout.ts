@@ -39,6 +39,7 @@ export interface SheetTextMm {
   italic?: boolean;
   fontFamily?: string;
   rgba?: number;
+  textStylePresetId?: string;
 }
 
 export interface SheetLogoGeometry {
@@ -112,6 +113,7 @@ export function computeSheetLayout(
   sheet: DrawingSheet,
   doc: Pick<CadDocumentData, "projectName" | "author" | "revision" | "documentDateIso"> & {
     sheets?: readonly DrawingSheet[];
+    textSettings?: CadDocumentData["textSettings"];
   },
   activeView?: Pick<DrawingView, "scale">
 ): SheetLayoutGeometry {
@@ -315,18 +317,19 @@ export function computeSheetLayout(
       y: tbY + f.yMm * scaleY,
       text: resolveTitleBlockTokens(f.templateText, tokenCtx),
       label: f.label,
-      heightMm: Math.max(1.5, (f.fontSizeMm || 3.2) * minScale),
+      heightMm: Math.max(1.5, (f.fontSizeMm || doc.textSettings?.defaults?.titleBlock?.fontSizeMm || 3.2) * minScale),
       align: f.align ?? "left",
       bold: f.bold,
       italic: f.italic,
       fontFamily: f.fontFamily,
       rgba: f.rgba,
+      textStylePresetId: f.textStylePresetId,
     }));
     titleBlockFields = indexedVisibleFields.map(({ field: f, index }) => {
       const fx = tbX + f.xMm * scaleX;
       const fy = tbY + f.yMm * scaleY;
       const resolvedText = resolveTitleBlockTokens(f.templateText, tokenCtx);
-      const effH = Math.max(1.5, (f.fontSizeMm || 3.2) * minScale);
+      const effH = Math.max(1.5, (f.fontSizeMm || doc.textSettings?.defaults?.titleBlock?.fontSizeMm || 3.2) * minScale);
       let box: SheetRectMm;
       if (f.widthMm && f.heightMm) {
         const w = f.widthMm * scaleX;

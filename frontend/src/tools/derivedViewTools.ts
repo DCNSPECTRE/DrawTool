@@ -158,7 +158,7 @@ export class SectionViewTool implements ICadTool {
               zMinMm: 0,
               zMaxMm: 1000,
               cutFillHatchPattern: "ANSI31",
-              cutFillRgba: 0xff94a3b8,
+              cutFillRgba: 0xffb8a394,
             },
         parentViewId: parent?.id,
         cuttingPlanePolyline: [...this.points],
@@ -223,7 +223,7 @@ export class SectionViewTool implements ICadTool {
             zMinMm: 0,
             zMaxMm: 1000,
             cutFillHatchPattern: "ANSI31",
-            cutFillRgba: 0xff94a3b8,
+            cutFillRgba: 0xffb8a394,
           },
       parentViewId: parent?.id,
       cuttingPlanePolyline: [...this.points],
@@ -330,13 +330,13 @@ export class SectionViewTool implements ICadTool {
   getOverlaySegments(): ToolOverlaySegment[] {
     const segs: ToolOverlaySegment[] = [];
     for (let i = 0; i + 1 < this.points.length; i++) {
-      segs.push({ p0: this.points[i], p1: this.points[i + 1], rgba: 0xff0f172a, dashed: true });
+      segs.push({ p0: this.points[i], p1: this.points[i + 1], rgba: 0xff2a170f, dashed: true });
     }
     if (this.phase === "draw" && this.points.length > 0 && this.current) {
       segs.push({
         p0: this.points[this.points.length - 1],
         p1: this.current,
-        rgba: 0xff0f172a,
+        rgba: 0xff2a170f,
         dashed: true,
       });
     }
@@ -364,7 +364,7 @@ export class SectionViewTool implements ICadTool {
         space: "sheet",
         closed: false,
         dashed: true,
-        rgba: 0xff0f172a,
+        rgba: 0xff2a170f,
         points: this.cutSheetPoints.map((p) => ({ ...p })),
       });
       const makeArrow = (pt: Point2DMm, other: Point2DMm, isStart: boolean) => {
@@ -384,15 +384,15 @@ export class SectionViewTool implements ICadTool {
             kind: "polyline",
             space: "sheet",
             closed: false,
-            rgba: 0xff0f172a,
+            rgba: 0xff2a170f,
             points: [{ ...pt }, tip],
           },
           {
             kind: "polyline",
             space: "sheet",
             closed: true,
-            rgba: 0xff0f172a,
-            fillRgba: 0xff0f172a,
+            rgba: 0xff2a170f,
+            fillRgba: 0xff2a170f,
             points: [
               tip,
               { x: tip.x - nx * arrowLen + ux * arrowW, y: tip.y - ny * arrowLen + uy * arrowW },
@@ -429,7 +429,7 @@ export class SectionViewTool implements ICadTool {
         space: "sheet",
         closed: true,
         dashed: true,
-        rgba: 0xff0f172a,
+        rgba: 0xff2a170f,
         fillRgba: 0x180f172a,
         points: [
           { x: c.x - hw, y: c.y - hh },
@@ -444,7 +444,7 @@ export class SectionViewTool implements ICadTool {
         positionMm: { x: c.x, y: c.y },
         text: `SECTION ${this.pendingLabel}-${this.pendingLabel}`,
         fontSizeMm: 3.5,
-        rgba: 0xff0f172a,
+        rgba: 0xff2a170f,
       }
     );
     return annotations;
@@ -531,7 +531,7 @@ export class DetailViewTool implements ICadTool {
             zMinMm: 0,
             zMaxMm: 1000,
             cutFillHatchPattern: "ANSI31",
-            cutFillRgba: 0xff94a3b8,
+            cutFillRgba: 0xffb8a394,
           },
       parentViewId: parent?.id,
       detailCenterMm: this.center ?? undefined,
@@ -609,7 +609,7 @@ export class DetailViewTool implements ICadTool {
                 zMinMm: 0,
                 zMaxMm: 1000,
                 cutFillHatchPattern: "ANSI31",
-                cutFillRgba: 0xff94a3b8,
+                cutFillRgba: 0xffb8a394,
               },
           parentViewId: parent?.id,
           detailCenterMm: this.center,
@@ -673,7 +673,7 @@ export class DetailViewTool implements ICadTool {
             space: "sheet",
             closed: true,
             dashed: true,
-            rgba: 0xff0f172a,
+            rgba: 0xff2a170f,
             fillRgba: 0x180f172a,
             points: [
               { x: c.x - rSheet, y: c.y - rSheet },
@@ -688,26 +688,26 @@ export class DetailViewTool implements ICadTool {
             positionMm: { x: c.x, y: c.y },
             text: `DETAIL ${this.pendingLabel}`,
             fontSizeMm: 3.5,
-            rgba: 0xff0f172a,
+            rgba: 0xff2a170f,
           },
         ];
       }
       return [
-        { kind: "circle", space: "sheet", center: c, radiusMm: rSheet, rgba: 0xff0f172a, dashed: true },
+        { kind: "circle", space: "sheet", center: c, radiusMm: rSheet, rgba: 0xff2a170f, dashed: true },
         {
           kind: "text",
           space: "sheet",
           positionMm: { x: c.x, y: c.y },
           text: `DETAIL ${this.pendingLabel}`,
           fontSizeMm: 3.5,
-          rgba: 0xff0f172a,
+          rgba: 0xff2a170f,
         },
       ];
     }
     if (!this.center || !this.current) return [];
     const r = Math.hypot(this.current.x - this.center.x, this.current.y - this.center.y);
     if (r <= 1e-3) return [];
-    return [{ kind: "circle", center: this.center, radiusMm: r, rgba: 0xff0f172a, dashed: true }];
+    return [{ kind: "circle", center: this.center, radiusMm: r, rgba: 0xff2a170f, dashed: true }];
   }
 }
 
@@ -801,7 +801,7 @@ export class BreakViewTool implements ICadTool {
               zMinMm: 0,
               zMaxMm: 1000,
               cutFillHatchPattern: "ANSI31",
-              cutFillRgba: 0xff94a3b8,
+              cutFillRgba: 0xffb8a394,
             },
         parentViewId: parent?.id,
         breakAxis: axis,
@@ -833,7 +833,7 @@ export class BreakViewTool implements ICadTool {
 
   getOverlaySegments(): ToolOverlaySegment[] {
     if (!this.start || !this.current) return [];
-    return [{ p0: this.start, p1: this.current, rgba: 0xff0f172a, dashed: true }];
+    return [{ p0: this.start, p1: this.current, rgba: 0xff2a170f, dashed: true }];
   }
 
   getPreviewAnnotations(): ToolPreviewAnnotation[] {
@@ -868,7 +868,7 @@ export class BreakViewTool implements ICadTool {
         kind: "polyline",
         closed: true,
         dashed: true,
-        rgba: 0xff0f172a,
+        rgba: 0xff2a170f,
         fillRgba: 0x3308b3ea,
         points: pts,
       },

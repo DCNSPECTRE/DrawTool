@@ -452,11 +452,30 @@ export class SketchHatchTool implements ICadTool {
   readonly shortcut = "K";
   private boundary: Point2DMm[] = [];
   private current: Point2DMm | null = null;
+  private space: "model" | "sheet" = "model";
+  private targetViewId: number | undefined;
 
   onActivate(ctx: ToolContext): void {
     this.boundary = [];
     this.current = null;
+    this.space = "model";
+    this.targetViewId = undefined;
     ctx.setStatusMessage?.("Hatch: click 3+ boundary vertices (Enter/RMB=Commit, Esc=Cancel)");
+  }
+
+  onDeactivate(): void {
+    this.boundary = [];
+    this.current = null;
+    this.space = "model";
+    this.targetViewId = undefined;
+  }
+
+  private computeInitialScale(ctx: ToolContext): number {
+    if (this.space === "sheet" || ctx.getWorkspaceMode?.() !== "sheet") return 1;
+    const vid = this.targetViewId ?? ctx.getActiveViewId?.();
+    const view = ctx.getViews?.()?.find((v) => v.id === vid);
+    const viewScale = view?.scale && view.scale > 1e-6 ? view.scale : 1;
+    return viewScale < 0.25 ? Math.max(1, Math.round((0.7 / viewScale) * 10) / 10) : 1;
   }
 
   private commit(ctx: ToolContext): void {
@@ -464,17 +483,20 @@ export class SketchHatchTool implements ICadTool {
       ctx.addHatchRegion?.({
         id: makeId("hatch"),
         sheetId: ctx.getActiveSheetId?.() ?? "sheet-1",
-        viewId: ctx.getActiveViewId?.(),
+        viewId: this.space === "sheet" ? undefined : (this.targetViewId ?? ctx.getActiveViewId?.()),
+        space: this.space,
         layerId: ctx.getActiveLayerId?.() ?? 0,
         boundary: [...this.boundary],
         pattern: "ANSI31",
-        scale: 1,
+        scale: this.computeInitialScale(ctx),
         angleDeg: 45,
-        rgba: 0xff94a3b8,
+        rgba: 0xffb8a394,
       });
     }
     this.boundary = [];
     this.current = null;
+    this.space = "model";
+    this.targetViewId = undefined;
     ctx.requestRender?.();
   }
 
@@ -484,21 +506,34 @@ export class SketchHatchTool implements ICadTool {
       return;
     }
     if (ev.button !== 0) return;
+
+    if (this.boundary.length === 0) {
+      if (ctx.getWorkspaceMode?.() === "sheet" && ev.inSheetSpace) {
+        this.space = "sheet";
+        this.targetViewId = undefined;
+      } else {
+        this.space = "model";
+        this.targetViewId = ctx.getActiveViewId?.();
+      }
+    }
+
+    const pt = this.space === "sheet" ? (ev.sheetMm ?? ev.worldMm) : ev.worldMm;
     if (this.boundary.length >= 3) {
       const start = this.boundary[0];
       const tolMm = 12 / Math.max(ctx.getPxPerMm?.() ?? 0.1, 1e-6);
-      if (Math.hypot(ev.worldMm.x - start.x, ev.worldMm.y - start.y) <= tolMm) {
+      if (Math.hypot(pt.x - start.x, pt.y - start.y) <= tolMm) {
         this.commit(ctx);
         return;
       }
     }
-    this.boundary.push({ ...ev.worldMm });
-    this.current = { ...ev.worldMm };
+    this.boundary.push({ ...pt });
+    this.current = { ...pt };
   }
 
   onPointerMove(ev: PointerEventMm): void {
     if (this.boundary.length === 0) return;
-    this.current = { ...ev.worldMm };
+    const pt = this.space === "sheet" ? (ev.sheetMm ?? ev.worldMm) : ev.worldMm;
+    this.current = { ...pt };
   }
 
   onKeyDown(ev: KeyEventInfo, ctx: ToolContext): boolean {
@@ -509,11 +544,18 @@ export class SketchHatchTool implements ICadTool {
     }
     if (ev.key === "Backspace") {
       this.boundary.pop();
+      if (this.boundary.length === 0) {
+        this.current = null;
+        this.space = "model";
+        this.targetViewId = undefined;
+      }
       return true;
     }
     if (ev.key === "Escape") {
       this.boundary = [];
       this.current = null;
+      this.space = "model";
+      this.targetViewId = undefined;
       return true;
     }
     return false;
@@ -536,6 +578,7 @@ export class SketchHatchTool implements ICadTool {
         rgba: 0xfff59e0b,
         fillRgba: 0x33f59e0b,
         dashed: true,
+        ...(this.space === "sheet" ? { space: "sheet" as const } : {}),
       },
     ];
   }

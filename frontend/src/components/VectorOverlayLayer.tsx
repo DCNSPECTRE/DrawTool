@@ -53,7 +53,8 @@ import { computeAlignedViewPosition } from "@/engine/viewAlignment";
 import { formatScaleRatio } from "@/engine/viewPresets";
 import { useDocumentStore } from "@/store/documentStore";
 import { useViewportStore } from "@/store/viewportStore";
-import type { DrawingView, LinetypeId, Point2DMm } from "@/types/cad";
+import { translateSketchEntity } from "@/tools/modifyTools";
+import type { DrawingView, LinetypeId, Point2DMm, SketchEntity } from "@/types/cad";
 import type { ToolPreviewAnnotation } from "@/types/tools";
 
 export interface VectorOverlayLayerProps {
@@ -110,6 +111,9 @@ type DragTarget =
   | { kind: "surface_finish"; id: string; viewId: number; basePos: Point2DMm }
   | { kind: "weld"; id: string; viewId: number; basePos: Point2DMm }
   | { kind: "center_mark"; id: string; viewId: number; basePos: Point2DMm }
+  | { kind: "centerline"; id: string; viewId: number; baseP0: Point2DMm; baseP1: Point2DMm }
+  | { kind: "sketch"; id: string; viewId?: number; baseEntity: SketchEntity }
+  | { kind: "hatch"; id: string; viewId?: number; space?: "view" | "sheet"; baseBoundary: Point2DMm[] }
   | { kind: "title_block"; sheetId: string; baseOffset: Point2DMm };
 
 interface ActiveDragState {
@@ -118,6 +122,7 @@ interface ActiveDragState {
   startClientY: number;
   dxSheetMm: number;
   dySheetMm: number;
+  activated: boolean;
   shiftKey?: boolean;
 }
 
@@ -186,6 +191,48 @@ function buildSplineSvgPath(
     d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2x.toFixed(1)} ${p2y.toFixed(1)}`;
   }
   return d;
+}
+
+function buildHatchPathD(
+  segs: ReadonlyArray<{ p0: Point2DMm; p1: Point2DMm }>,
+  ptFn: (x: number, y: number) => { x: number; y: number }
+): string {
+  if (segs.length === 0) return "";
+  let d = "";
+  for (let i = 0; i < segs.length; i++) {
+    const a = ptFn(segs[i].p0.x, segs[i].p0.y);
+    const b = ptFn(segs[i].p1.x, segs[i].p1.y);
+    d += `M${a.x.toFixed(1)},${a.y.toFixed(1)}L${b.x.toFixed(1)},${b.y.toFixed(1)}`;
+  }
+  return d;
+}
+
+function expandHiddenNodeIds(
+  nodes: ReadonlyArray<{ nodeId: number; parentId: number | null }>,
+  hiddenIds: readonly number[]
+): Set<number> {
+  if (hiddenIds.length === 0) return new Set();
+  const hidden = new Set<number>(hiddenIds);
+  const children = new Map<number, number[]>();
+  for (const n of nodes) {
+    if (n.parentId === null) continue;
+    const list = children.get(n.parentId);
+    if (list) list.push(n.nodeId);
+    else children.set(n.parentId, [n.nodeId]);
+  }
+  const stack = Array.from(hidden);
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    const kids = children.get(cur);
+    if (!kids) continue;
+    for (const k of kids) {
+      if (!hidden.has(k)) {
+        hidden.add(k);
+        stack.push(k);
+      }
+    }
+  }
+  return hidden;
 }
 
 function clampViewDeltaForLock(
@@ -267,6 +314,9 @@ export function VectorOverlayLayer({
   const updateSurfaceFinish = useDocumentStore((s) => s.updateSurfaceFinish);
   const updateWeldSymbol = useDocumentStore((s) => s.updateWeldSymbol);
   const updateCenterMark = useDocumentStore((s) => s.updateCenterMark);
+  const updateCenterline = useDocumentStore((s) => s.updateCenterline);
+  const updateSketchEntity = useDocumentStore((s) => s.updateSketchEntity);
+  const updateHatchRegion = useDocumentStore((s) => s.updateHatchRegion);
   const updateTitleBlock = useDocumentStore((s) => s.updateTitleBlock);
 
   const cameraCenterXMm = useViewportStore((s) => s.cameraCenterXMm);
@@ -293,6 +343,7 @@ export function VectorOverlayLayer({
 
   const [dragState, setDragState] = useState<ActiveDragState | null>(null);
   const dragRef = useRef<ActiveDragState | null>(null);
+  const dragRafRef = useRef<number | null>(null);
   const pxPerMmRef = useRef(pxPerMm);
   pxPerMmRef.current = pxPerMm;
   const viewScaleMapRef = useRef<Map<number, number>>(new Map());
@@ -304,6 +355,7 @@ export function VectorOverlayLayer({
   const isSheet = workspaceMode === "sheet" && !!activeSheet;
   isSheetRef.current = isSheet;
   const displayUnits = doc.displayUnits ?? "mm";
+  const generalFontFamily = resolveEntityTextStyle(doc.textSettings, "general").fontFamily;
 
   const toSx = (xMm: number) => (xMm - cameraCenterXMm) * pxPerMm + widthPx * 0.5;
   const toSy = (yMm: number) => heightPx * 0.5 - (yMm - cameraCenterYMm) * pxPerMm;
@@ -311,13 +363,47 @@ export function VectorOverlayLayer({
   const sheetLayout = useMemo(() => {
     if (!isSheet || !activeSheet) return null;
     return computeSheetLayout(activeSheet, doc, activeView);
-  }, [isSheet, activeSheet, doc, activeView]);
+    // Narrow deps to fields actually read by computeSheetLayout so sketch/annotation edits don't rebuild sheetLayout
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isSheet,
+    activeSheet,
+    activeView,
+    doc.projectName,
+    doc.author,
+    doc.revision,
+    doc.documentDateIso,
+    doc.sheets.length,
+    doc.textSettings,
+  ]);
 
   const sheetViews = useMemo(() => {
     if (!isSheet || !activeSheet) return [];
-    const onSheet = doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
-    return onSheet.length > 0 ? onSheet : activeView && !activeView.suppressed ? [activeView] : [];
-  }, [isSheet, activeSheet, doc.views, activeView]);
+    return doc.views.filter((v) => v.sheetId === activeSheet.id && !v.suppressed);
+  }, [isSheet, activeSheet, doc.views]);
+
+  const userHatchLinesMap = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof generateHatchLines>>();
+    for (const h of doc.hatches) {
+      map.set(
+        h.id,
+        h.pattern === "SOLID" ? [] : generateHatchLines(h.boundary, h.pattern, h.scale, h.angleDeg)
+      );
+    }
+    return map;
+  }, [doc.hatches]);
+
+  const hiddenNodeSetsByView = useMemo(() => {
+    const map = new Map<number, Set<number>>();
+    for (const v of doc.views) {
+      const ids =
+        v.hiddenNodeIds && v.hiddenNodeIds.length > 0
+          ? [...doc.hiddenNodeIds, ...v.hiddenNodeIds]
+          : doc.hiddenNodeIds;
+      map.set(v.id, expandHiddenNodeIds(doc.xcafNodes, ids));
+    }
+    return map;
+  }, [doc.views, doc.xcafNodes, doc.hiddenNodeIds]);
 
   const baseViewRects = useMemo(() => {
     if (!sheetLayout) return new Map<number, SheetRectMm>();
@@ -416,8 +502,9 @@ export function VectorOverlayLayer({
       const rect = previewRects.get(sv.id) ?? sheetLayout?.viewportRect;
       if (!rect) continue;
       const snap = geometryStore.getViewSnapshot(sv.id);
+      const hasShaded = Boolean(snap?.shadedMesh && snap.shadedMesh.triangleCount > 0);
       const bbox =
-        snap && snap.segmentCount > 0
+        snap && (snap.segmentCount > 0 || hasShaded)
           ? snap.bbox2d
           : sv.id === activeView?.id
           ? modelBbox2d
@@ -437,6 +524,56 @@ export function VectorOverlayLayer({
     return map;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sheetViews, previewRects, sheetLayout, isSheet, activeView, modelBbox2d, geoRev]);
+
+  const cutLoopHatchesByView = useMemo(() => {
+    const map = new Map<
+      number,
+      Array<{
+        rgba: number;
+        boundary: Point2DMm[];
+        isSolid: boolean;
+        lines: ReturnType<typeof generateHatchLines>;
+      }>
+    >();
+    for (const v of doc.views) {
+      if (!v.cutLoops || v.cutLoops.length === 0) continue;
+      const hiddenSet = hiddenNodeSetsByView.get(v.id);
+      const snap = geometryStore.getViewSnapshot(v.id);
+      const hasShaded = Boolean(snap?.shadedMesh && snap.shadedMesh.triangleCount > 0);
+      const bbox =
+        snap && (snap.segmentCount > 0 || hasShaded)
+          ? snap.bbox2d
+          : v.id === activeView?.id
+          ? modelBbox2d
+          : undefined;
+      const baseRect = baseViewRects.get(v.id) ?? sheetLayout?.viewportRect;
+      const vt =
+        isSheet && sheetLayout && baseRect
+          ? computeSheetViewportTransform(sheetLayout, v, bbox, baseRect)
+          : null;
+      const vScale = vt?.scale ?? (v.scale || 1);
+      const diag = bbox ? Math.hypot(bbox[2] - bbox[0], bbox[3] - bbox[1]) : 1000;
+      const cutHatchScale = isSheet
+        ? Math.max(0.05, 2.5 / (3.5 * Math.max(vScale, 1e-4)))
+        : Math.max(0.15, diag / 180);
+      const pat =
+        v.zCut.cutFillHatchPattern === "CROSS" ? "ANSI32" : v.zCut.cutFillHatchPattern;
+      const items = [];
+      for (const loop of v.cutLoops) {
+        if (hiddenSet && hiddenSet.has(loop.nodeId)) continue;
+        const boundary = loop.points.map(([x, y]) => ({ x, y }));
+        items.push({
+          rgba: v.zCut.cutFillRgba || loop.rgba,
+          boundary,
+          isSolid: pat === "SOLID",
+          lines: pat === "SOLID" ? [] : generateHatchLines(boundary, pat, cutHatchScale, 45),
+        });
+      }
+      map.set(v.id, items);
+    }
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc.views, hiddenNodeSetsByView, baseViewRects, sheetLayout, activeView?.id, modelBbox2d, isSheet, geoRev]);
 
   const getCoordHelpers = (viewId?: number) => {
     const resolvedId = viewId ?? activeView?.id;
@@ -469,29 +606,50 @@ export function VectorOverlayLayer({
 
   // Global window pointer handlers for reliable 60fps dragging across SVG/WebKit/WebView2
   useEffect(() => {
+    const DRAG_THRESHOLD_PX = 3;
+
+    const flushDragState = () => {
+      dragRafRef.current = null;
+      if (dragRef.current) {
+        setDragState(dragRef.current);
+      }
+    };
+
     const onMove = (e: PointerEvent) => {
       const d = dragRef.current;
       if (!d) return;
+      const dxPx = e.clientX - d.startClientX;
+      const dyPx = e.clientY - d.startClientY;
+      const activated = d.activated || Math.hypot(dxPx, dyPx) >= DRAG_THRESHOLD_PX;
+      if (!activated) return;
       const ppm = Math.max(1e-5, pxPerMmRef.current);
-      const dxSheetMm = (e.clientX - d.startClientX) / ppm;
-      const dySheetMm = (d.startClientY - e.clientY) / ppm;
-      const next: ActiveDragState = { ...d, dxSheetMm, dySheetMm, shiftKey: e.shiftKey };
+      const dxSheetMm = dxPx / ppm;
+      const dySheetMm = -dyPx / ppm;
+      const next: ActiveDragState = { ...d, dxSheetMm, dySheetMm, activated: true, shiftKey: e.shiftKey };
       dragRef.current = next;
-      setDragState(next);
+      if (dragRafRef.current === null) {
+        dragRafRef.current = requestAnimationFrame(flushDragState);
+      }
     };
 
     const onUp = () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
       const d = dragRef.current;
       if (!d) return;
       dragRef.current = null;
       setDragState(null);
+
+      if (!d.activated) return;
 
       const vp = useViewportStore.getState();
       const snapGrid = (val: number) =>
         vp.gridSnapEnabled ? Math.round(val / vp.gridSpacingMm) * vp.gridSpacingMm : val;
 
       const movedDist = Math.hypot(d.dxSheetMm, d.dySheetMm);
-      if (movedDist < 0.2) return;
+      if (movedDist < 1e-4) return;
 
       const ds = useDocumentStore.getState();
       const t = d.target;
@@ -902,6 +1060,40 @@ export function VectorOverlayLayer({
             y: Number((t.basePos.y + md.y).toFixed(2)),
           },
         });
+        return;
+      }
+      if (t.kind === "centerline") {
+        const md = sheetDeltaToModel(t.viewId);
+        updateCenterline(t.id, {
+          p0: {
+            x: Number((t.baseP0.x + md.x).toFixed(2)),
+            y: Number((t.baseP0.y + md.y).toFixed(2)),
+          },
+          p1: {
+            x: Number((t.baseP1.x + md.x).toFixed(2)),
+            y: Number((t.baseP1.y + md.y).toFixed(2)),
+          },
+        });
+        return;
+      }
+      if (t.kind === "sketch") {
+        const md = sheetDeltaToModel(t.viewId);
+        const dx = vp.gridSnapEnabled ? snapGrid(md.x) : Number(md.x.toFixed(3));
+        const dy = vp.gridSnapEnabled ? snapGrid(md.y) : Number(md.y.toFixed(3));
+        const moved = translateSketchEntity(t.baseEntity, dx, dy);
+        updateSketchEntity(t.id, moved);
+        return;
+      }
+      if (t.kind === "hatch") {
+        const delta = t.space === "sheet" ? { x: d.dxSheetMm, y: d.dySheetMm } : sheetDeltaToModel(t.viewId);
+        const dx = vp.gridSnapEnabled ? snapGrid(delta.x) : delta.x;
+        const dy = vp.gridSnapEnabled ? snapGrid(delta.y) : delta.y;
+        updateHatchRegion(t.id, {
+          boundary: t.baseBoundary.map((p) => ({
+            x: Number((p.x + dx).toFixed(2)),
+            y: Number((p.y + dy).toFixed(2)),
+          })),
+        });
       }
     };
 
@@ -909,6 +1101,10 @@ export function VectorOverlayLayer({
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
     return () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
@@ -934,12 +1130,17 @@ export function VectorOverlayLayer({
     updateSurfaceFinish,
     updateWeldSymbol,
     updateCenterMark,
+    updateCenterline,
+    updateSketchEntity,
+    updateHatchRegion,
     updateTitleBlock,
   ]);
 
   useEffect(() => {
-    if (editingTitleBlockFieldIndex === null || !activeSheet) return;
-    const f = activeSheet.titleBlock.fields[editingTitleBlockFieldIndex];
+    if (editingTitleBlockFieldIndex === null) return;
+    const ds = useDocumentStore.getState();
+    const sh = ds.doc.sheets.find((s) => s.id === ds.doc.activeSheetId) ?? ds.doc.sheets[0];
+    const f = sh?.titleBlock.fields[editingTitleBlockFieldIndex];
     if (!f) {
       setEditingTitleBlockFieldIndex(null);
       return;
@@ -950,7 +1151,7 @@ export function VectorOverlayLayer({
       inlineInputRef.current?.focus();
       inlineInputRef.current?.select?.();
     });
-  }, [editingTitleBlockFieldIndex, activeSheet, setEditingTitleBlockFieldIndex]);
+  }, [editingTitleBlockFieldIndex, activeSheet?.id, setEditingTitleBlockFieldIndex]);
 
   const canSelectSvg = activeTool === "select" && !titleBlockEditMode;
 
@@ -963,13 +1164,13 @@ export function VectorOverlayLayer({
       startClientY: e.clientY,
       dxSheetMm: 0,
       dySheetMm: 0,
+      activated: false,
     };
     dragRef.current = state;
-    setDragState(state);
   };
 
   const getSheetDragDelta = (kind: DragTarget["kind"], id: string): Point2DMm => {
-    if (!dragState) return { x: 0, y: 0 };
+    if (!dragState || !dragState.activated) return { x: 0, y: 0 };
     const t = dragState.target;
     if (t.kind === kind && "id" in t && t.id === id) {
       return { x: dragState.dxSheetMm, y: dragState.dySheetMm };
@@ -978,7 +1179,7 @@ export function VectorOverlayLayer({
   };
 
   const getModelDragDelta = (kind: DragTarget["kind"], id: string, viewScale: number): Point2DMm => {
-    if (!dragState) return { x: 0, y: 0 };
+    if (!dragState || !dragState.activated) return { x: 0, y: 0 };
     const t = dragState.target;
     if (t.kind === kind && "id" in t && t.id === id) {
       const s = isSheet ? Math.max(viewScale, 1e-5) : 1;
@@ -993,6 +1194,28 @@ export function VectorOverlayLayer({
       return { x: ux * c - uy * sn, y: ux * sn + uy * c };
     }
     return { x: 0, y: 0 };
+  };
+
+  const getDragTransformPx = (kind: DragTarget["kind"], id: string): string | undefined => {
+    if (!dragState || !dragState.activated) return undefined;
+    const t = dragState.target;
+    if (t.kind === kind && "id" in t && t.id === id) {
+      const dxPx = dragState.dxSheetMm * pxPerMm;
+      const dyPx = -dragState.dySheetMm * pxPerMm;
+      return `translate(${dxPx.toFixed(1)}, ${dyPx.toFixed(1)})`;
+    }
+    return undefined;
+  };
+
+  const isDraggingItem = (kind: DragTarget["kind"], id: string): boolean => {
+    if (!dragState || !dragState.activated) return false;
+    const t = dragState.target;
+    return t.kind === kind && "id" in t && t.id === id;
+  };
+
+  const pickableClass = (isSel: boolean, isDrag: boolean): string | undefined => {
+    if (!canSelectSvg) return undefined;
+    return `cad-pickable${isSel ? " is-selected" : ""}${isDrag ? " is-dragging" : ""}`;
   };
 
   if (widthPx <= 0 || heightPx <= 0) return null;
@@ -1198,11 +1421,17 @@ export function VectorOverlayLayer({
       const maxChars = Math.max(2, Math.floor((colW - 2.6) / Math.max(0.9, fontMm * 0.56)));
       return text.length > maxChars ? `${text.slice(0, Math.max(1, maxChars - 1))}…` : text;
     };
+    const colXOffsets: number[] = [];
+    let accX = x0;
+    for (let ci = 0; ci < Math.max(grid.headers.length, grid.colWidths.length); ci++) {
+      colXOffsets.push(accX);
+      accX += grid.colWidths[ci] ?? 20;
+    }
     return (
       <g
         key={key}
+        className={pickableClass(isSel, Math.abs(delta.x) > 0 || Math.abs(delta.y) > 0)}
         pointerEvents={canSelectSvg ? "auto" : "none"}
-        style={{ cursor: canSelectSvg ? "move" : "default" }}
         onPointerDown={onPointerDown}
       >
         <rect
@@ -1230,7 +1459,7 @@ export function VectorOverlayLayer({
         })}
         {grid.headers.map((h, ci) => {
           const colW = grid.colWidths[ci] ?? 20;
-          const cx = x0 + grid.colWidths.slice(0, ci).reduce((a, b) => a + b, 0);
+          const cx = colXOffsets[ci] ?? x0;
           return (
             <g key={`h-${ci}`}>
               {ci > 0 && (
@@ -1263,7 +1492,7 @@ export function VectorOverlayLayer({
             <g key={`row-${ri}`}>
               {cells.map((val, ci) => {
                 const colW = grid.colWidths[ci] ?? 20;
-                const cx = x0 + grid.colWidths.slice(0, ci).reduce((a, b) => a + b, 0);
+                const cx = colXOffsets[ci] ?? x0;
                 return (
                   <text
                     key={`c-${ci}`}
@@ -1296,14 +1525,48 @@ export function VectorOverlayLayer({
     mPx: number,
     mPts: (pts: readonly Point2DMm[]) => string,
     onPointerDown: (e: React.PointerEvent) => void,
-    dashed?: boolean
+    dashed?: boolean,
+    dragTransform?: string
   ) => (
     <g
       key={key}
+      className={pickableClass(isSel, Boolean(dragTransform))}
+      transform={dragTransform}
       pointerEvents={canSelectSvg ? "auto" : "none"}
       onPointerDown={onPointerDown}
-      style={{ cursor: canSelectSvg ? "move" : "default" }}
     >
+      {canSelectSvg &&
+        prims.lines.map((l, i) => {
+          const p0 = mPt(l.p0.x, l.p0.y);
+          const p1 = mPt(l.p1.x, l.p1.y);
+          return (
+            <line
+              key={`lh-${i}`}
+              className="cad-hit-halo"
+              x1={p0.x}
+              y1={p0.y}
+              x2={p1.x}
+              y2={p1.y}
+              strokeWidth={14}
+              pointerEvents="stroke"
+            />
+          );
+        })}
+      {canSelectSvg &&
+        prims.circles.map((c, i) => {
+          const cp = mPt(c.center.x, c.center.y);
+          return (
+            <circle
+              key={`ch-${i}`}
+              className="cad-hit-halo"
+              cx={cp.x}
+              cy={cp.y}
+              r={Math.max(2, c.radiusMm * mPx)}
+              strokeWidth={14}
+              pointerEvents="stroke"
+            />
+          );
+        })}
       {prims.lines.map((l, i) => {
         const p0 = mPt(l.p0.x, l.p0.y);
         const p1 = mPt(l.p1.x, l.p1.y);
@@ -1378,104 +1641,107 @@ export function VectorOverlayLayer({
     const belongsHere = (entityViewId?: number) =>
       entityViewId === undefined ? isPrimary : entityViewId === vid;
 
-    const cutHatchScale = isSheet ? Math.max(0.5, 2.5 / (3.5 * Math.max(scale, 1e-4))) : 20.0;
     const cutLoopHatches =
-      showClipped && view?.cutLoops && view.cutLoops.length > 0
-        ? view.cutLoops.map((loop) => {
-            const pat =
-              view.zCut.cutFillHatchPattern === "CROSS" ? "ANSI32" : view.zCut.cutFillHatchPattern;
-            const boundary = loop.points.map(([x, y]) => ({ x, y }));
-            return {
-              rgba: view.zCut.cutFillRgba || loop.rgba,
-              boundary,
-              isSolid: pat === "SOLID",
-              lines: pat === "SOLID" ? [] : generateHatchLines(boundary, pat, cutHatchScale, 45),
-            };
-          })
-        : [];
+      showClipped && vid !== undefined ? (cutLoopHatchesByView.get(vid) ?? []) : [];
 
     const symHeight = isSheet ? 7 / Math.max(scale, 1e-5) : 260;
 
     return (
       <>
-        {/* Clipped: Section Cut-Fill Loops */}
-        {showClipped && cutLoopHatches.map((cl, i) => (
-          <g key={`cut-${vid}-${i}`} pointerEvents="none">
-            <polygon
-              points={mPts(cl.boundary)}
-              fill={cl.isSolid ? rgbaToCss(cl.rgba, 0.35) : rgbaToCss(cl.rgba, 0.12)}
-              stroke={rgbaToCss(cl.rgba, 0.85)}
-              strokeWidth={1.6}
-            />
-            {cl.lines.map((seg, li) => {
-              const sp0 = mPt(seg.p0.x, seg.p0.y);
-              const sp1 = mPt(seg.p1.x, seg.p1.y);
-              return (
-                <line
-                  key={`cl-${li}`}
-                  x1={sp0.x}
-                  y1={sp0.y}
-                  x2={sp1.x}
-                  y2={sp1.y}
+        {/* Clipped: Section / Z-Cut Fill Loops */}
+        {showClipped && cutLoopHatches.map((cl, i) => {
+          const pathD = cl.isSolid ? "" : buildHatchPathD(cl.lines, mPt);
+          return (
+            <g key={`cut-${vid}-${i}`} pointerEvents="none">
+              <polygon
+                points={mPts(cl.boundary)}
+                fill={cl.isSolid ? rgbaToCss(cl.rgba, 0.35) : rgbaToCss(cl.rgba, 0.12)}
+                fillRule="evenodd"
+                stroke={rgbaToCss(cl.rgba, 0.85)}
+                strokeWidth={1.6}
+              />
+              {pathD && (
+                <path
+                  d={pathD}
+                  fill="none"
                   stroke={rgbaToCss(cl.rgba, 0.65)}
                   strokeWidth={1}
                 />
-              );
-            })}
-          </g>
-        ))}
+              )}
+            </g>
+          );
+        })}
 
-        {/* User 2D Hatch Regions */}
-        {showClipped && doc.hatches
-          .filter((h) => belongsHere(h.viewId))
+        {/* User 2D Hatch Regions (unclipped so hatches never vanish outside view box) */}
+        {showUnclipped && doc.hatches
+          .filter((h) => h.space !== "sheet" && belongsHere(h.viewId))
           .map((h) => {
             const layer = doc.layers[h.layerId];
             if (layer && (!layer.visible || layer.frozen)) return null;
             const isSel = selection?.kind === "hatch" && selection.id === h.id;
-            const col = isSel ? accentStroke : rgbaToCss(layer?.colorOverrideRgba ?? h.rgba, 0.8);
-            const lines = generateHatchLines(h.boundary, h.pattern, h.scale, h.angleDeg);
+            const dragTf = getDragTransformPx("hatch", h.id);
+            const baseRgba = layer?.colorOverrideRgba ?? h.rgba;
+            const op = h.opacity ?? 0.35;
+            const col = isSel ? accentStroke : rgbaToCss(baseRgba, Math.max(0.45, Math.min(1, op + 0.35)));
+            const lines = userHatchLinesMap.get(h.id) ?? [];
+            const pathD = h.pattern === "SOLID" ? "" : buildHatchPathD(lines, mPt);
+            const polyPts = mPts(h.boundary);
             return (
               <g
                 key={h.id}
+                className={pickableClass(isSel, Boolean(dragTf))}
+                transform={dragTf}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                onClick={(e) => {
+                onPointerDown={(e) => {
                   if (!canSelectSvg) return;
-                  e.stopPropagation();
                   setSelection({ kind: "hatch", id: h.id });
+                  startDrag(e, {
+                    kind: "hatch",
+                    id: h.id,
+                    viewId: h.viewId,
+                    space: "view",
+                    baseBoundary: h.boundary.map((p) => ({ ...p })),
+                  });
                 }}
               >
+                {canSelectSvg && (
+                  <polygon
+                    className="cad-hit-halo"
+                    points={polyPts}
+                    strokeWidth={12}
+                    pointerEvents="stroke"
+                  />
+                )}
                 <polygon
-                  points={mPts(h.boundary)}
-                  fill={h.pattern === "SOLID" ? rgbaToCss(h.rgba, 0.35) : "rgba(148,163,184,0.06)"}
+                  points={polyPts}
+                  fill={h.pattern === "SOLID" ? rgbaToCss(baseRgba, op) : rgbaToCss(baseRgba, Math.min(0.12, op * 0.25))}
+                  fillRule="evenodd"
                   stroke={col}
                   strokeWidth={isSel ? 2 : 1}
+                  pointerEvents={canSelectSvg ? "all" : "none"}
                 />
-                {lines.map((seg, li) => {
-                  const sp0 = mPt(seg.p0.x, seg.p0.y);
-                  const sp1 = mPt(seg.p1.x, seg.p1.y);
-                  return (
-                    <line
-                      key={li}
-                      x1={sp0.x}
-                      y1={sp0.y}
-                      x2={sp1.x}
-                      y2={sp1.y}
-                      stroke={col}
-                      strokeWidth={0.9}
-                    />
-                  );
-                })}
+                {pathD && (
+                  <path
+                    d={pathD}
+                    fill="none"
+                    stroke={col}
+                    strokeWidth={0.9}
+                    strokeOpacity={Math.max(0.15, Math.min(1, op + 0.4))}
+                    pointerEvents="none"
+                  />
+                )}
               </g>
             );
           })}
 
-        {/* 2D Sketch Entities (independent of view clip box) */}
+        {/* 2D Sketch Entities (independent of view clip box, with wide 14px pick halos + left-click drag) */}
         {showUnclipped && doc.sketchEntities
           .filter((sk) => belongsHere(sk.viewId))
           .map((sk) => {
             const layer = doc.layers[sk.layerId];
             if (layer && (!layer.visible || layer.frozen)) return null;
             const isSel = selection?.kind === "sketch" && selection.id === sk.id;
+            const dragTf = getDragTransformPx("sketch", sk.id);
             const stroke = isSel
               ? accentStroke
               : layer?.colorOverrideRgba
@@ -1484,28 +1750,51 @@ export function VectorOverlayLayer({
             const strokeOp = isSel ? 1 : (sk.opacity ?? layer?.opacity ?? 1);
             const sw = Math.max(1.2, (layer?.lineweightMm ?? 0.25) * 4) + (isSel ? 1.2 : 0);
             const dash = linetypeDash(sk.linetype ?? layer?.linetype ?? "Continuous");
-            const onClick = (e: React.MouseEvent) => {
+            const onSketchPointerDown = (e: React.PointerEvent) => {
               if (!canSelectSvg) return;
-              e.stopPropagation();
               setSelection({ kind: "sketch", id: sk.id });
+              startDrag(e, {
+                kind: "sketch",
+                id: sk.id,
+                viewId: sk.viewId,
+                baseEntity: sk,
+              });
             };
+            const groupCls = pickableClass(isSel, Boolean(dragTf));
             if (sk.kind === "line") {
               const p0 = mPt(sk.p0.x, sk.p0.y);
               const p1 = mPt(sk.p1.x, sk.p1.y);
               return (
-                <line
+                <g
                   key={sk.id}
-                  x1={p0.x}
-                  y1={p0.y}
-                  x2={p1.x}
-                  y2={p1.y}
-                  stroke={stroke}
-                  strokeOpacity={strokeOp}
-                  strokeWidth={sw}
-                  strokeDasharray={dash}
+                  className={groupCls}
+                  transform={dragTf}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
-                  onClick={onClick}
-                />
+                  onPointerDown={onSketchPointerDown}
+                >
+                  {canSelectSvg && (
+                    <line
+                      className="cad-hit-halo"
+                      x1={p0.x}
+                      y1={p0.y}
+                      x2={p1.x}
+                      y2={p1.y}
+                      strokeWidth={14}
+                      pointerEvents="stroke"
+                    />
+                  )}
+                  <line
+                    x1={p0.x}
+                    y1={p0.y}
+                    x2={p1.x}
+                    y2={p1.y}
+                    stroke={stroke}
+                    strokeOpacity={strokeOp}
+                    strokeWidth={sw}
+                    strokeDasharray={dash}
+                    pointerEvents="none"
+                  />
+                </g>
               );
             }
             if (sk.kind === "rectangle") {
@@ -1513,57 +1802,104 @@ export function VectorOverlayLayer({
               const xMax = Math.max(sk.p0.x, sk.p1.x);
               const yMin = Math.min(sk.p0.y, sk.p1.y);
               const yMax = Math.max(sk.p0.y, sk.p1.y);
+              const rectPts = mPts([
+                { x: xMin, y: yMin },
+                { x: xMax, y: yMin },
+                { x: xMax, y: yMax },
+                { x: xMin, y: yMax },
+              ]);
               return (
-                <polygon
+                <g
                   key={sk.id}
-                  points={mPts([
-                    { x: xMin, y: yMin },
-                    { x: xMax, y: yMin },
-                    { x: xMax, y: yMax },
-                    { x: xMin, y: yMax },
-                  ])}
-                  fill="none"
-                  stroke={stroke}
-                  strokeOpacity={strokeOp}
-                  strokeWidth={sw}
-                  strokeDasharray={dash}
+                  className={groupCls}
+                  transform={dragTf}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
-                  onClick={onClick}
-                />
+                  onPointerDown={onSketchPointerDown}
+                >
+                  {canSelectSvg && (
+                    <polygon
+                      className="cad-hit-halo"
+                      points={rectPts}
+                      strokeWidth={14}
+                      pointerEvents="stroke"
+                    />
+                  )}
+                  <polygon
+                    points={rectPts}
+                    fill="none"
+                    stroke={stroke}
+                    strokeOpacity={strokeOp}
+                    strokeWidth={sw}
+                    strokeDasharray={dash}
+                    pointerEvents="none"
+                  />
+                </g>
               );
             }
             if (sk.kind === "polyline") {
               const Tag = sk.closed ? "polygon" : "polyline";
+              const polyPts = mPts(sk.points);
               return (
-                <Tag
+                <g
                   key={sk.id}
-                  points={mPts(sk.points)}
-                  fill="none"
-                  stroke={stroke}
-                  strokeOpacity={strokeOp}
-                  strokeWidth={sw}
-                  strokeDasharray={dash}
+                  className={groupCls}
+                  transform={dragTf}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
-                  onClick={onClick}
-                />
+                  onPointerDown={onSketchPointerDown}
+                >
+                  {canSelectSvg && (
+                    <Tag
+                      className="cad-hit-halo"
+                      points={polyPts}
+                      strokeWidth={14}
+                      pointerEvents="stroke"
+                    />
+                  )}
+                  <Tag
+                    points={polyPts}
+                    fill="none"
+                    stroke={stroke}
+                    strokeOpacity={strokeOp}
+                    strokeWidth={sw}
+                    strokeDasharray={dash}
+                    pointerEvents="none"
+                  />
+                </g>
               );
             }
             if (sk.kind === "circle") {
               const cp = mPt(sk.center.x, sk.center.y);
+              const rPx = Math.max(1, sk.radiusMm * mPx);
               return (
-                <circle
+                <g
                   key={sk.id}
-                  cx={cp.x}
-                  cy={cp.y}
-                  r={Math.max(1, sk.radiusMm * mPx)}
-                  fill="none"
-                  stroke={stroke}
-                  strokeOpacity={strokeOp}
-                  strokeWidth={sw}
-                  strokeDasharray={dash}
+                  className={groupCls}
+                  transform={dragTf}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
-                  onClick={onClick}
-                />
+                  onPointerDown={onSketchPointerDown}
+                >
+                  {canSelectSvg && (
+                    <circle
+                      className="cad-hit-halo"
+                      cx={cp.x}
+                      cy={cp.y}
+                      r={rPx}
+                      strokeWidth={14}
+                      pointerEvents="stroke"
+                    />
+                  )}
+                  <circle
+                    cx={cp.x}
+                    cy={cp.y}
+                    r={rPx}
+                    fill="none"
+                    stroke={stroke}
+                    strokeOpacity={strokeOp}
+                    strokeWidth={sw}
+                    strokeDasharray={dash}
+                    pointerEvents="none"
+                  />
+                </g>
               );
             }
             if (sk.kind === "arc") {
@@ -1578,33 +1914,63 @@ export function VectorOverlayLayer({
               const rPx = Math.max(1, sk.radiusMm * mPx);
               const sweep = sk.endAngleRad - sk.startAngleRad;
               const largeArc = Math.abs(sweep) > Math.PI ? 1 : 0;
+              const arcD = `M ${sp.x} ${sp.y} A ${rPx} ${rPx} 0 ${largeArc} ${sweep >= 0 ? 0 : 1} ${ep.x} ${ep.y}`;
               return (
-                <path
+                <g
                   key={sk.id}
-                  d={`M ${sp.x} ${sp.y} A ${rPx} ${rPx} 0 ${largeArc} ${sweep >= 0 ? 0 : 1} ${ep.x} ${ep.y}`}
-                  fill="none"
-                  stroke={stroke}
-                  strokeOpacity={strokeOp}
-                  strokeWidth={sw}
-                  strokeDasharray={dash}
+                  className={groupCls}
+                  transform={dragTf}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
-                  onClick={onClick}
-                />
+                  onPointerDown={onSketchPointerDown}
+                >
+                  {canSelectSvg && (
+                    <path
+                      className="cad-hit-halo"
+                      d={arcD}
+                      strokeWidth={14}
+                      pointerEvents="stroke"
+                    />
+                  )}
+                  <path
+                    d={arcD}
+                    fill="none"
+                    stroke={stroke}
+                    strokeOpacity={strokeOp}
+                    strokeWidth={sw}
+                    strokeDasharray={dash}
+                    pointerEvents="none"
+                  />
+                </g>
               );
             }
             if (sk.kind === "spline" && sk.controlPoints.length >= 2) {
+              const splineD = buildSplineSvgPath(sk.controlPoints, mPt);
               return (
-                <path
+                <g
                   key={sk.id}
-                  d={buildSplineSvgPath(sk.controlPoints, mPt)}
-                  fill="none"
-                  stroke={stroke}
-                  strokeOpacity={strokeOp}
-                  strokeWidth={sw}
-                  strokeDasharray={dash}
+                  className={groupCls}
+                  transform={dragTf}
                   pointerEvents={canSelectSvg ? "stroke" : "none"}
-                  onClick={onClick}
-                />
+                  onPointerDown={onSketchPointerDown}
+                >
+                  {canSelectSvg && (
+                    <path
+                      className="cad-hit-halo"
+                      d={splineD}
+                      strokeWidth={14}
+                      pointerEvents="stroke"
+                    />
+                  )}
+                  <path
+                    d={splineD}
+                    fill="none"
+                    stroke={stroke}
+                    strokeOpacity={strokeOp}
+                    strokeWidth={sw}
+                    strokeDasharray={dash}
+                    pointerEvents="none"
+                  />
+                </g>
               );
             }
             return null;
@@ -1635,6 +2001,7 @@ export function VectorOverlayLayer({
           .filter((cl) => belongsHere(cl.viewId))
           .map((cl) => {
             const isSel = selection?.kind === "centerline" && selection.id === cl.id;
+            const dragTf = getDragTransformPx("centerline", cl.id);
             return renderSymbolPrimsModel(
               cl.id,
               buildCenterlinePrimitives(cl),
@@ -1644,10 +2011,17 @@ export function VectorOverlayLayer({
               mPx,
               mPts,
               (e) => {
-                e.stopPropagation();
                 setSelection({ kind: "centerline", id: cl.id });
+                startDrag(e, {
+                  kind: "centerline",
+                  id: cl.id,
+                  viewId: cl.viewId,
+                  baseP0: { ...cl.p0 },
+                  baseP1: { ...cl.p1 },
+                });
               },
-              true
+              true,
+              dragTf
             );
           })}
 
@@ -1675,8 +2049,8 @@ export function VectorOverlayLayer({
             return (
               <g
                 key={dim.id}
+                className={pickableClass(isSel, isDraggingItem("dimension", dim.id))}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
                   setSelection({ kind: "dimension", id: dim.id });
                   startDrag(e, {
@@ -1687,6 +2061,23 @@ export function VectorOverlayLayer({
                   });
                 }}
               >
+                {canSelectSvg &&
+                  prim.lines.map((l, i) => {
+                    const p0 = mPt(l.p0.x, l.p0.y);
+                    const p1 = mPt(l.p1.x, l.p1.y);
+                    return (
+                      <line
+                        key={`dlh-${i}`}
+                        className="cad-hit-halo"
+                        x1={p0.x}
+                        y1={p0.y}
+                        x2={p1.x}
+                        y2={p1.y}
+                        strokeWidth={14}
+                        pointerEvents="stroke"
+                      />
+                    );
+                  })}
                 {prim.lines.map((l, i) => {
                   const p0 = mPt(l.p0.x, l.p0.y);
                   const p1 = mPt(l.p1.x, l.p1.y);
@@ -1710,14 +2101,19 @@ export function VectorOverlayLayer({
                   const sp = mPt(a.center.x + a.radiusMm * Math.cos(sRad), a.center.y + a.radiusMm * Math.sin(sRad));
                   const ep = mPt(a.center.x + a.radiusMm * Math.cos(eRad), a.center.y + a.radiusMm * Math.sin(eRad));
                   const delta = a.endDeg - a.startDeg;
+                  const arcD = `M ${sp.x} ${sp.y} A ${rPx} ${rPx} 0 ${Math.abs(delta) > 180 ? 1 : 0} ${delta >= 0 ? 0 : 1} ${ep.x} ${ep.y}`;
                   return (
-                    <path
-                      key={`da-${i}`}
-                      d={`M ${sp.x} ${sp.y} A ${rPx} ${rPx} 0 ${Math.abs(delta) > 180 ? 1 : 0} ${delta >= 0 ? 0 : 1} ${ep.x} ${ep.y}`}
-                      fill="none"
-                      stroke={color}
-                      strokeWidth={isSel ? 1.8 : 1.05}
-                    />
+                    <g key={`da-${i}`}>
+                      {canSelectSvg && (
+                        <path className="cad-hit-halo" d={arcD} strokeWidth={14} pointerEvents="stroke" />
+                      )}
+                      <path
+                        d={arcD}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth={isSel ? 1.8 : 1.05}
+                      />
+                    </g>
                   );
                 })}
                 {prim.polygons.map((pg, i) => (
@@ -1730,10 +2126,11 @@ export function VectorOverlayLayer({
                     : dimStyle.colorRgba !== undefined
                     ? rgbaToCss(dimStyle.colorRgba)
                     : color;
-                  const dimFs =
-                    dim.fontSizeMm !== undefined
-                      ? Math.max(7, dim.fontSizeMm * pxPerMm)
-                      : Math.max(8.5, Math.min(18, prim.text.heightMm * mPx));
+                  const dimFs = isSheet
+                    ? Math.max(4, (dim.fontSizeMm ?? dimStyle.fontSizeMm) * pxPerMm)
+                    : dim.fontSizeMm !== undefined
+                    ? Math.max(4, dim.fontSizeMm * pxPerMm)
+                    : Math.max(4, Math.min(18, prim.text.heightMm * mPx));
                   const tp = mPt(prim.text.x, prim.text.y);
                   const totalRotDeg = resolveDimensionTextAngleDeg(
                     prim.text.rotationDeg,
@@ -1814,8 +2211,8 @@ export function VectorOverlayLayer({
             return (
               <g
                 key={b.id}
+                className={pickableClass(isSel, isDraggingItem("balloon", b.id))}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
                   setSelection({ kind: "balloon", id: b.id });
                   startDrag(e, {
@@ -1838,6 +2235,17 @@ export function VectorOverlayLayer({
                   }
                 }}
               >
+                {canSelectSvg && (
+                  <line
+                    className="cad-hit-halo"
+                    x1={lx}
+                    y1={ly}
+                    x2={ex}
+                    y2={ey}
+                    strokeWidth={14}
+                    pointerEvents="stroke"
+                  />
+                )}
                 <line x1={lx} y1={ly} x2={ex} y2={ey} stroke={color} strokeWidth={isSel ? 1.8 : 1.2} />
                 {b.leaderStyle === "dot" ? (
                   <circle cx={lx} cy={ly} r={Math.max(2.5, r * 0.22)} fill={color} />
@@ -1884,10 +2292,11 @@ export function VectorOverlayLayer({
                     : balStyle.colorRgba !== undefined
                     ? rgbaToCss(balStyle.colorRgba)
                     : color;
-                  const balFs =
-                    b.fontSizeMm !== undefined
-                      ? Math.max(7, b.fontSizeMm * pxPerMm)
-                      : Math.max(8, Math.min(13, r * 0.88));
+                  const balFs = isSheet
+                    ? Math.max(4, (b.fontSizeMm ?? balStyle.fontSizeMm) * pxPerMm)
+                    : b.fontSizeMm !== undefined
+                    ? Math.max(4, b.fontSizeMm * pxPerMm)
+                    : Math.max(4, Math.min(13, r * 0.88));
                   return (
                     <>
                       <text
@@ -2004,7 +2413,7 @@ export function VectorOverlayLayer({
                           fontSize={11}
                           fontWeight={700}
                           textAnchor="middle"
-                          fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                          fontFamily={generalFontFamily}
                           pointerEvents={canSelectSvg ? "auto" : "none"}
                           style={{ cursor: isDraggingCallout ? "grabbing" : canSelectSvg ? "move" : "default" }}
                           onPointerDown={startCalloutLabelDrag}
@@ -2058,7 +2467,7 @@ export function VectorOverlayLayer({
                       paintOrder={isSheet ? "stroke" : undefined}
                       fontSize={10.5}
                       fontWeight={700}
-                      fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                      fontFamily={generalFontFamily}
                       pointerEvents={canSelectSvg ? "auto" : "none"}
                       style={{ cursor: isDraggingCallout ? "grabbing" : canSelectSvg ? "move" : "default" }}
                       onPointerDown={startCalloutLabelDrag}
@@ -2442,7 +2851,9 @@ export function VectorOverlayLayer({
             const anchor =
               tt.align === "center" ? "middle" : tt.align === "right" ? "end" : "start";
             const tbStyle = resolveEntityTextStyle(doc.textSettings, "titleBlock", {
+              textStylePresetId: tt.textStylePresetId,
               fontFamily: tt.fontFamily ?? tb.defaultFontFamily,
+              bold: tt.bold,
               italic: tt.italic,
             });
             const fs = Math.max(1.2, tt.heightMm * pxPerMm);
@@ -2480,7 +2891,7 @@ export function VectorOverlayLayer({
                       fontSize={fs}
                       textAnchor={anchor}
                       fontFamily={tbStyle.fontFamily}
-                      fontWeight={tt.bold || tbStyle.bold ? 700 : 400}
+                      fontWeight={tbStyle.bold ? 700 : 400}
                       fontStyle={tbStyle.italic ? "italic" : undefined}
                     >
                       {ln}
@@ -2946,9 +3357,9 @@ export function VectorOverlayLayer({
           const capYMm = (isCircularDetail ? cySheet - rSheet - 5.0 : vr.y - 5.0) + labelOffY;
           const capX = toSx(capXMm);
           const capY = toSy(capYMm);
-          const line1Fs = Math.max(9, Math.min(13, 3.2 * pxPerMm));
-          const line2Fs = Math.max(7.5, Math.min(11, 2.4 * pxPerMm));
-          const line2Dy = Math.max(8, 3.8 * pxPerMm);
+          const line1Fs = Math.max(4.5, 3.2 * pxPerMm);
+          const line2Fs = Math.max(4, 2.4 * pxPerMm);
+          const line2Dy = Math.max(5.5, 3.8 * pxPerMm);
           const hitW = Math.max(
             44,
             Math.max(captionLine1.length * line1Fs * 0.62, captionLine2.length * line2Fs * 0.56) + 12
@@ -3086,7 +3497,7 @@ export function VectorOverlayLayer({
                     fontSize={line1Fs}
                     fontWeight={700}
                     textAnchor="middle"
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontFamily={generalFontFamily}
                   >
                     {captionLine1}
                   </text>
@@ -3097,7 +3508,7 @@ export function VectorOverlayLayer({
                     fontSize={line2Fs}
                     fontWeight={500}
                     textAnchor="middle"
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontFamily={generalFontFamily}
                   >
                     {captionLine2}
                   </text>
@@ -3199,6 +3610,77 @@ export function VectorOverlayLayer({
           : renderViewContent(activeView, "both")}
       </g>
 
+      {/* Sheet-Space User 2D Hatch Regions (drawn outside views or on empty sheets) */}
+      {isSheet &&
+        doc.hatches
+          .filter((h) => h.space === "sheet" && h.sheetId === activeSheet?.id)
+          .map((h) => {
+            const layer = doc.layers[h.layerId];
+            if (layer && (!layer.visible || layer.frozen)) return null;
+            const isSel = selection?.kind === "hatch" && selection.id === h.id;
+            const dragTf = getDragTransformPx("hatch", h.id);
+            const baseRgba = layer?.colorOverrideRgba ?? h.rgba;
+            const op = h.opacity ?? 0.35;
+            const col = isSel ? accentStroke : rgbaToCss(baseRgba, Math.max(0.45, Math.min(1, op + 0.35)));
+            const lines = userHatchLinesMap.get(h.id) ?? [];
+            const pathD =
+              h.pattern === "SOLID"
+                ? ""
+                : buildHatchPathD(lines, (x, y) => ({ x: toSx(x), y: toSy(y) }));
+            const ptsStr = h.boundary
+              .map((p) => `${toSx(p.x).toFixed(1)},${toSy(p.y).toFixed(1)}`)
+              .join(" ");
+            return (
+              <g
+                key={h.id}
+                className={`sheet-hatch-region${canSelectSvg ? ` ${pickableClass(isSel, Boolean(dragTf))}` : ""}`}
+                transform={dragTf}
+                pointerEvents={canSelectSvg ? "auto" : "none"}
+                onPointerDown={(e) => {
+                  if (!canSelectSvg) return;
+                  setSelection({ kind: "hatch", id: h.id });
+                  startDrag(e, {
+                    kind: "hatch",
+                    id: h.id,
+                    space: "sheet",
+                    baseBoundary: h.boundary.map((p) => ({ ...p })),
+                  });
+                }}
+              >
+                {canSelectSvg && (
+                  <polygon
+                    className="cad-hit-halo"
+                    points={ptsStr}
+                    strokeWidth={12}
+                    pointerEvents="stroke"
+                  />
+                )}
+                <polygon
+                  points={ptsStr}
+                  fill={
+                    h.pattern === "SOLID"
+                      ? rgbaToCss(baseRgba, op)
+                      : rgbaToCss(baseRgba, Math.min(0.12, op * 0.25))
+                  }
+                  fillRule="evenodd"
+                  stroke={col}
+                  strokeWidth={isSel ? 2 : 1}
+                  pointerEvents={canSelectSvg ? "all" : "none"}
+                />
+                {pathD && (
+                  <path
+                    d={pathD}
+                    fill="none"
+                    stroke={col}
+                    strokeWidth={0.9}
+                    strokeOpacity={Math.max(0.15, Math.min(1, op + 0.4))}
+                    pointerEvents="none"
+                  />
+                )}
+              </g>
+            );
+          })}
+
       {/* Sheet-Space Movable ISO 128-30 Projection Angle Symbols */}
       {isSheet &&
         (doc.projectionSymbols ?? [])
@@ -3219,9 +3701,8 @@ export function VectorOverlayLayer({
             return (
               <g
                 key={ps.id}
-                className="projection-symbol-group"
+                className={`projection-symbol-group${canSelectSvg ? ` ${pickableClass(isSel, isDraggingItem("projection_symbol", ps.id))}` : ""}`}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
                   setSelection({ kind: "projection_symbol", id: ps.id });
                   startDrag(e, { kind: "projection_symbol", id: ps.id, basePos: ps.positionMm });
@@ -3278,7 +3759,7 @@ export function VectorOverlayLayer({
                     fontSize={Math.max(4.5, Math.min(11, t.heightMm * pxPerMm))}
                     fontWeight={700}
                     textAnchor="middle"
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontFamily={generalFontFamily}
                   >
                     {t.text}
                   </text>
@@ -3302,12 +3783,15 @@ export function VectorOverlayLayer({
               : tnStyle.colorRgba !== undefined
               ? rgbaToCss(tnStyle.colorRgba)
               : "#0f172a";
-            const fs = Math.max(8, (tn.fontSizeMm ?? tnStyle.fontSizeMm) * pxPerMm);
+            const fs = Math.max(4, (tn.fontSizeMm ?? tnStyle.fontSizeMm) * pxPerMm);
+            const noteLines = tn.text.replace(/\r\n/g, "\n").split("\n");
+            const lineStepPx = fs * 1.45;
+            const maxLineLen = Math.max(4, ...noteLines.map((ln) => ln.length));
             return (
               <g
                 key={tn.id}
+                className={pickableClass(isSel, isDraggingItem("text_note", tn.id))}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                style={{ cursor: canSelectSvg ? "move" : "default" }}
                 transform={tn.rotationDeg ? `rotate(${-tn.rotationDeg} ${toSx(x)} ${toSy(y)})` : undefined}
                 onPointerDown={(e) => {
                   setSelection({ kind: "text_note", id: tn.id });
@@ -3318,8 +3802,8 @@ export function VectorOverlayLayer({
                   <rect
                     x={toSx(x) - 4}
                     y={toSy(y) - fs - 2}
-                    width={Math.max(24, tn.text.length * fs * 0.62 + 8)}
-                    height={fs + 7}
+                    width={Math.max(24, maxLineLen * fs * 0.62 + 8)}
+                    height={noteLines.length * lineStepPx + 5}
                     fill="rgba(255,255,255,0.9)"
                     stroke={isSel ? accentStroke : "#0f172a"}
                     strokeWidth={isSel ? 1.5 : 0.9}
@@ -3335,7 +3819,11 @@ export function VectorOverlayLayer({
                   textAnchor={tn.align === "center" ? "middle" : tn.align === "right" ? "end" : "start"}
                   fontFamily={tnStyle.fontFamily}
                 >
-                  {tn.text}
+                  {noteLines.map((ln, li) => (
+                    <tspan key={li} x={toSx(x)} dy={li === 0 ? 0 : lineStepPx}>
+                      {ln || "\u00a0"}
+                    </tspan>
+                  ))}
                 </text>
               </g>
             );
@@ -3364,15 +3852,15 @@ export function VectorOverlayLayer({
               : col;
             const strokeOp = isSel ? 1 : (ln.opacity ?? 1);
             const dash = linetypeDash(ln.linetype ?? "Continuous");
-            const fs = Math.max(8, (ln.fontSizeMm ?? lnStyle.fontSizeMm) * pxPerMm);
+            const fs = Math.max(4, (ln.fontSizeMm ?? lnStyle.fontSizeMm) * pxPerMm);
             const sxTip = toSx(moved.arrowTipMm.x);
             const syTip = toSy(moved.arrowTipMm.y);
             return (
               <g
                 key={ln.id}
+                className={pickableClass(isSel, isDraggingItem("leader_note", ln.id) || isDraggingItem("leader_tip", ln.id))}
                 opacity={strokeOp}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
                   setSelection({ kind: "leader_note", id: ln.id });
                   startDrag(e, {
@@ -3384,6 +3872,19 @@ export function VectorOverlayLayer({
                   });
                 }}
               >
+                {canSelectSvg &&
+                  geom.leaderLines.map((l, i) => (
+                    <line
+                      key={`llh-${i}`}
+                      className="cad-hit-halo"
+                      x1={toSx(l.p0.x)}
+                      y1={toSy(l.p0.y)}
+                      x2={toSx(l.p1.x)}
+                      y2={toSy(l.p1.y)}
+                      strokeWidth={14}
+                      pointerEvents="stroke"
+                    />
+                  ))}
                 {geom.leaderLines.map((l, i) => (
                   <line
                     key={`ll-${i}`}
@@ -3487,9 +3988,9 @@ export function VectorOverlayLayer({
             return (
               <g
                 key={rc.id}
+                className={pickableClass(isSel, isDraggingItem("revision_cloud", rc.id))}
                 opacity={strokeOp}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
                   setSelection({ kind: "revision_cloud", id: rc.id });
                   startDrag(e, {
@@ -3502,6 +4003,14 @@ export function VectorOverlayLayer({
                   });
                 }}
               >
+                {canSelectSvg && (
+                  <polyline
+                    className="cad-hit-halo"
+                    points={polyStr}
+                    strokeWidth={14}
+                    pointerEvents="stroke"
+                  />
+                )}
                 <polyline
                   points={polyStr}
                   fill={moved.inverted ? "rgba(239,68,68,0.04)" : "rgba(220,38,38,0.04)"}
@@ -3516,7 +4025,7 @@ export function VectorOverlayLayer({
                     fill={col}
                     fontSize={Math.max(9, 3.2 * pxPerMm)}
                     fontWeight={700}
-                    fontFamily="Inter, -apple-system, BlinkMacSystemFont, sans-serif"
+                    fontFamily={generalFontFamily}
                   >
                     {moved.label}
                   </text>
@@ -3648,8 +4157,8 @@ export function VectorOverlayLayer({
             return (
               <g
                 key={`ct-${table.id}`}
+                className={pickableClass(isSel, isDraggingItem("custom_table", table.id))}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
                   setSelection({ kind: "custom_table", id: table.id });
                   startDrag(e, { kind: "custom_table", id: table.id, basePos: table.originMm });
@@ -3659,18 +4168,6 @@ export function VectorOverlayLayer({
                   onEditTable?.(table.id);
                 }}
               >
-                <defs>
-                  {lay.colWidthsMm.map((cw, ci) => (
-                    <clipPath key={`cp-${table.id}-${ci}`} id={`ct-col-${table.id}-${ci}`}>
-                      <rect
-                        x={toSx(lay.colXsMm[ci] + d.x)}
-                        y={toSy(headerYTop)}
-                        width={Math.max(1, cw * pxPerMm)}
-                        height={Math.max(1, (headerYTop - yBottom) * pxPerMm)}
-                      />
-                    </clipPath>
-                  ))}
-                </defs>
                 {/* White opaque sheet backing + outer frame */}
                 <rect
                   x={toSx(x0)}
@@ -3836,9 +4333,8 @@ export function VectorOverlayLayer({
             return (
               <g
                 key={bar.id}
-                className="scale-bar-group"
+                className={`scale-bar-group${canSelectSvg ? ` ${pickableClass(isSel, isDraggingItem("scale_bar", bar.id))}` : ""}`}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
                   setSelection({ kind: "scale_bar", id: bar.id });
                   startDrag(e, { kind: "scale_bar", id: bar.id, basePos: bar.originMm });
@@ -3908,9 +4404,8 @@ export function VectorOverlayLayer({
             return (
               <g
                 key={cmp.id}
-                className="compass-group"
+                className={`compass-group${canSelectSvg ? ` ${pickableClass(isSel, isDraggingItem("compass", cmp.id))}` : ""}`}
                 pointerEvents={canSelectSvg ? "auto" : "none"}
-                style={{ cursor: canSelectSvg ? "move" : "default" }}
                 onPointerDown={(e) => {
                   setSelection({ kind: "compass", id: cmp.id });
                   startDrag(e, { kind: "compass", id: cmp.id, basePos: cmp.originMm });
@@ -4031,7 +4526,9 @@ export function VectorOverlayLayer({
 
       {/* Draggable On-Sheet Hole Tables */}
       {isSheet &&
-        (doc.holeTables ?? []).map((ht) => {
+        (doc.holeTables ?? [])
+          .filter((ht) => sheetViews.some((v) => v.id === ht.viewId))
+          .map((ht) => {
           const d = getSheetDragDelta("hole_table", ht.id);
           const baseGrid = buildHoleTableGrid(ht);
           const preview = getPreviewGridTable(

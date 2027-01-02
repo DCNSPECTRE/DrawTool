@@ -676,9 +676,12 @@ export function PropertyInspector({
   } else if (selection?.kind === "hatch") {
     const h = doc.hatches.find((x) => x.id === selection.id);
     if (h) {
+      const curOpacity = h.opacity ?? 0.35;
       body = (
         <div className="insp-body">
-          <div className="insp-title">Hatch Region</div>
+          <div className="insp-title">
+            Hatch Region{h.space === "sheet" ? " (Sheet)" : ""}
+          </div>
           <label className="insp-row">
             Pattern
             <select
@@ -699,7 +702,12 @@ export function PropertyInspector({
               min={0.1}
               step={0.1}
               value={h.scale}
-              onChange={(e) => updateHatchRegion(h.id, { scale: Math.max(0.1, Number(e.target.value)) })}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v)) {
+                  updateHatchRegion(h.id, { scale: Math.max(0.1, v) });
+                }
+              }}
             />
           </label>
           <label className="insp-row">
@@ -708,7 +716,37 @@ export function PropertyInspector({
               type="number"
               step={5}
               value={h.angleDeg}
-              onChange={(e) => updateHatchRegion(h.id, { angleDeg: Number(e.target.value) })}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v)) {
+                  updateHatchRegion(h.id, { angleDeg: v });
+                }
+              }}
+            />
+          </label>
+          <label className="insp-row">
+            Color
+            <input
+              type="color"
+              className="ctx-color-input"
+              value={rgbaToHex(h.rgba)}
+              onChange={(e) => updateHatchRegion(h.id, { rgba: hexToRgba(e.target.value) })}
+            />
+          </label>
+          <label className="insp-row">
+            Opacity ({Math.round(curOpacity * 100)}%)
+            <input
+              type="range"
+              min={0.05}
+              max={1}
+              step={0.05}
+              value={curOpacity}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v)) {
+                  updateHatchRegion(h.id, { opacity: Math.max(0.05, Math.min(1, v)) });
+                }
+              }}
             />
           </label>
           {renderLayerSelect(h.layerId, (layerId) => updateHatchRegion(h.id, { layerId }))}
@@ -2401,6 +2439,43 @@ export function PropertyInspector({
               )}
           </div>
         )}
+        <div className="insp-subsection">
+          <div className="insp-subtitle">Cut / Z-Cut Hatch</div>
+          <label className="insp-row">
+            Pattern
+            <select
+              value={inspectedView.zCut.cutFillHatchPattern}
+              onChange={(e) =>
+                updateView(inspectedView.id, {
+                  zCut: {
+                    ...inspectedView.zCut,
+                    cutFillHatchPattern: e.target.value as typeof inspectedView.zCut.cutFillHatchPattern,
+                  },
+                })
+              }
+            >
+              {(["SOLID", "ANSI31", "ANSI32", "ISO_STEEL", "CONCRETE", "CROSS"] as const).map((p) => (
+                <option key={p} value={p}>{p}</option>
+              ))}
+            </select>
+          </label>
+          <label className="insp-row">
+            Color
+            <input
+              type="color"
+              className="ctx-color-input"
+              value={rgbaToHex(inspectedView.zCut.cutFillRgba || 0xffb8a394)}
+              onChange={(e) =>
+                updateView(inspectedView.id, {
+                  zCut: {
+                    ...inspectedView.zCut,
+                    cutFillRgba: hexToRgba(e.target.value),
+                  },
+                })
+              }
+            />
+          </label>
+        </div>
         <div className="insp-meta">
           <div>Kind: {inspectedView.kind} · Angle: {doc.projectionStandard === "first_angle" ? "1st" : "3rd"}</div>
           <div>Sketches: {doc.sketchEntities.length} · Dims: {doc.dimensions.length}</div>

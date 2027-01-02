@@ -101,7 +101,20 @@ struct SidecarSession {
 impl Drop for SidecarSession {
     fn drop(&mut self) {
         let _ = self.client.shutdown();
-        let _ = self.child.wait();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    break;
+                }
+            }
+        }
         #[cfg(unix)]
         {
             let _ = std::fs::remove_file(&self.endpoint);
@@ -171,11 +184,28 @@ impl SidecarManager {
                     cmd.env("DYLD_LIBRARY_PATH", joined);
                 }
             }
+            #[cfg(target_os = "linux")]
+            {
+                let mut paths = existing_dirs.clone();
+                if let Some(cur) = std::env::var_os("LD_LIBRARY_PATH") {
+                    paths.extend(std::env::split_paths(&cur));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("LD_LIBRARY_PATH", joined);
+                }
+            }
         }
 
-        let child = cmd.spawn()?;
-        let client = IpcClient::connect_with_retry(&endpoint, Duration::from_secs(5))?;
-        *self.active_endpoint.lock().expect("endpoint mutex poisoned") = Some(endpoint.clone());
+        let mut child = cmd.spawn()?;
+        let client = match IpcClient::connect_with_retry(&endpoint, Duration::from_secs(5)) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
+        };
+        *self.active_endpoint.lock().unwrap_or_else(|e| e.into_inner()) = Some(endpoint.clone());
         Ok(SidecarSession {
             child,
             client,
@@ -206,14 +236,14 @@ impl SidecarManager {
     where
         F: FnMut(&mut IpcClient) -> Result<T, IpcError>,
     {
-        let mut guard = self.session.lock().expect("sidecar mutex poisoned");
+        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_live_session(&mut guard)?;
         let res = f(&mut guard.as_mut().expect("session initialized").client);
         match res {
             Err(IpcError::Io(_)) => {
-                // Auto-recover once from a crashed sidecar
+                // Auto-recover once from a crashed sidecar on lightweight calls
                 *guard = None;
-                *self.active_endpoint.lock().expect("endpoint mutex poisoned") = None;
+                *self.active_endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let fresh = self.spawn_session()?;
                 *guard = Some(fresh);
                 Ok(f(&mut guard.as_mut().expect("session restarted").client)?)
@@ -222,26 +252,48 @@ impl SidecarManager {
         }
     }
 
-    fn with_client_once<F, T>(&self, f: F) -> Result<T, SidecarError>
+    fn with_client_no_retry<F, T>(&self, f: F) -> Result<T, SidecarError>
     where
         F: FnOnce(&mut IpcClient) -> Result<T, IpcError>,
     {
-        let mut guard = self.session.lock().expect("sidecar mutex poisoned");
+        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure_live_session(&mut guard)?;
-        Ok(f(&mut guard.as_mut().expect("session initialized").client)?)
+        let res = f(&mut guard.as_mut().expect("session initialized").client);
+        if matches!(res, Err(IpcError::Io(_))) {
+            // Clear dead session so the next request spawns fresh without repeating an OOM job
+            *guard = None;
+            *self.active_endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        Ok(res?)
     }
 
     pub fn ping(&self) -> Result<EnginePongInfo, SidecarError> {
         self.with_client(|c| c.ping())
     }
 
+    #[allow(dead_code)]
     pub fn import_model(
         &self,
         source_path: &str,
         meta_json_path: Option<&str>,
         cache_dir: &str,
     ) -> Result<EngineModelInfo, SidecarError> {
-        self.with_client(|c| c.import_model(source_path, meta_json_path, cache_dir))
+        self.import_model_with_progress(source_path, meta_json_path, cache_dir, |_| {})
+    }
+
+    pub fn import_model_with_progress<F>(
+        &self,
+        source_path: &str,
+        meta_json_path: Option<&str>,
+        cache_dir: &str,
+        on_progress: F,
+    ) -> Result<EngineModelInfo, SidecarError>
+    where
+        F: FnMut(ProjectionProgressDto),
+    {
+        self.with_client_no_retry(|c| {
+            c.import_model_with_progress(source_path, meta_json_path, cache_dir, on_progress)
+        })
     }
 
     pub fn load_cache(&self, cache_path: &str) -> Result<EngineModelInfo, SidecarError> {
@@ -259,7 +311,7 @@ impl SidecarManager {
         z_max_mm: f64,
         output_ed2d_path: &str,
     ) -> Result<EngineProjectionInfo, SidecarError> {
-        self.with_client_once(|c| {
+        self.with_client_no_retry(|c| {
             c.project_view(
                 cache_path,
                 view_id,
@@ -275,12 +327,12 @@ impl SidecarManager {
     pub fn project_view_ext<F>(
         &self,
         params: &ProjectViewRequestParams<'_>,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<EngineProjectionInfo, SidecarError>
     where
         F: FnMut(ProjectionProgressDto),
     {
-        self.with_client(|c| c.project_view_ext(params, &mut on_progress))
+        self.with_client_no_retry(|c| c.project_view_ext(params, on_progress))
     }
 
     /// Sends CancelJobRequest over the dedicated <endpoint>-ctl channel without
@@ -289,7 +341,7 @@ impl SidecarManager {
         let ep_opt = self
             .active_endpoint
             .lock()
-            .expect("endpoint mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         match ep_opt {
             Some(ep) => Ok(IpcClient::send_cancel_to_ctl(&ep, job_id)?),

@@ -588,6 +588,7 @@ interface ViewGpuBuffers {
   shadeOriginX: number;
   shadeOriginY: number;
   shadeRevision: number;
+  shadeHasTranslucent: boolean;
 }
 
 export class WebGL2CadRenderer {
@@ -609,24 +610,45 @@ export class WebGL2CadRenderer {
 
   private readonly layerLutTex: WebGLTexture;
   private readonly layerLutData = new Uint32Array(MAX_LUT_LAYERS * 4);
+  private lastLayersRef: LayerTable | null = null;
+  private hasTranslucentLayer = false;
   private readonly f32Scratch = new Float32Array(1);
   private readonly u32Scratch = new Uint32Array(this.f32Scratch.buffer);
 
   private readonly entityStateTex: WebGLTexture;
   private entityStateHeight = 1;
   private entityStateMaxId = 0;
-  private lastEntityKey = "";
+  private lastHiddenArr: readonly number[] | null = null;
+  private lastExtraHiddenArr: readonly number[] | null = null;
+  private lastHighlightedArr: readonly number[] | null = null;
+  private lastSelectedId: number | null | undefined = undefined;
 
   private readonly entityOverrideTex: WebGLTexture;
   private entityOverrideHeight = 1;
   private entityOverrideMaxId = 0;
-  private lastOverrideKey = "";
+  private lastGlobalLayerOv: Record<number, number> | undefined = undefined;
+  private lastLocalLayerOv: Record<number, number> | undefined = undefined;
+  private lastGlobalColorOv: Record<number, number> | undefined = undefined;
+  private lastLocalColorOv: Record<number, number> | undefined = undefined;
+  private hasUploadedOverrideInit = false;
+  private hasTranslucentColorOverride = false;
 
   private readonly entityStyleTex: WebGLTexture;
   private entityStyleHeight = 1;
   private entityStyleMaxId = 0;
-  private lastStyleKey = "";
+  private lastGlobalOpOv: Record<number, number> | undefined = undefined;
+  private lastLocalOpOv: Record<number, number> | undefined = undefined;
+  private lastGlobalFillOpOv: Record<number, number> | undefined = undefined;
+  private lastLocalFillOpOv: Record<number, number> | undefined = undefined;
+  private lastGlobalLwOv: Record<number, number> | undefined = undefined;
+  private lastLocalLwOv: Record<number, number> | undefined = undefined;
+  private lastGlobalLtOv: Record<number, LinetypeId> | undefined = undefined;
+  private lastLocalLtOv: Record<number, LinetypeId> | undefined = undefined;
+  private lastGlobalDsOv: Record<number, BodyDisplayOverride> | undefined = undefined;
+  private lastLocalDsOv: Record<number, BodyDisplayOverride> | undefined = undefined;
+  private hasUploadedStyleInit = false;
   private hasPerNodeShaded = false;
+  private hasTranslucentStyleOverride = false;
 
   // Line shader uniforms
   private readonly uViewportSizePx: WebGLUniformLocation | null;
@@ -848,6 +870,7 @@ export class WebGL2CadRenderer {
       uploadedCount: 0,
       shadeVao, shadePosVbo, shadeRgbaVbo, shadeEntVbo, shadeLayVbo,
       shadeVertCount: 0, shadeOriginX: 0, shadeOriginY: 0, shadeRevision: -1,
+      shadeHasTranslucent: false,
     };
     this.viewCache.set(viewId, entry);
     return entry;
@@ -905,6 +928,9 @@ export class WebGL2CadRenderer {
   }
 
   private uploadLayerLut(layers: LayerTable): void {
+    if (layers === this.lastLayersRef) return;
+    this.lastLayersRef = layers;
+
     this.f32Scratch[0] = 0.25;
     const defaultWidthBits = this.u32Scratch[0];
     for (let i = 0; i < MAX_LUT_LAYERS; i++) {
@@ -914,17 +940,24 @@ export class WebGL2CadRenderer {
       this.layerLutData[o + 2] = defaultWidthBits;
       this.layerLutData[o + 3] = 255 << 8;
     }
+    let anyTranslucent = false;
     for (const entry of Object.values(layers)) {
       if (entry.id >= 0 && entry.id < MAX_LUT_LAYERS) {
         const o = entry.id * 4;
         this.layerLutData[o] = entry.visible && !entry.frozen ? 1 : 0;
-        this.layerLutData[o + 1] = (entry.colorOverrideRgba ?? 0) >>> 0;
+        const colOverride = entry.colorOverrideRgba !== null ? (entry.colorOverrideRgba >>> 0) : 0;
+        this.layerLutData[o + 1] = colOverride;
         this.f32Scratch[0] = Math.max(0.13, entry.lineweightMm || 0.25);
         this.layerLutData[o + 2] = this.u32Scratch[0];
         const opByte = Math.max(0, Math.min(255, Math.round((entry.opacity ?? 1.0) * 255)));
         this.layerLutData[o + 3] = (linetypeToCode(entry.linetype) & 0xff) | (opByte << 8);
+        if (opByte < 252) anyTranslucent = true;
+        if (entry.colorOverrideRgba !== null && ((colOverride >>> 24) & 0xff) < 252) {
+          anyTranslucent = true;
+        }
       }
     }
+    this.hasTranslucentLayer = anyTranslucent;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.layerLutTex);
@@ -934,24 +967,71 @@ export class WebGL2CadRenderer {
     );
   }
 
+  private numArrayEqual(a: readonly number[] | null | undefined, b: readonly number[] | null | undefined): boolean {
+    if (a === b) return true;
+    const al = a ? a.length : 0;
+    const bl = b ? b.length : 0;
+    if (al === 0 && bl === 0) return true;
+    if (!a || !b || al !== bl) return false;
+    for (let i = 0; i < al; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
   private uploadEntityStates(
     hidden: readonly number[],
+    extraHidden: readonly number[] | undefined,
     highlighted: readonly number[],
     selected: number | null
   ): void {
-    const key = `${hidden.join(",")}|${highlighted.join(",")}|${selected ?? ""}`;
-    if (key === this.lastEntityKey) return;
-    this.lastEntityKey = key;
+    if (
+      this.lastSelectedId === selected &&
+      this.numArrayEqual(this.lastHiddenArr, hidden) &&
+      this.numArrayEqual(this.lastExtraHiddenArr, extraHidden) &&
+      this.numArrayEqual(this.lastHighlightedArr, highlighted)
+    ) {
+      return;
+    }
+    this.lastHiddenArr = hidden;
+    this.lastExtraHiddenArr = extraHidden ?? null;
+    this.lastHighlightedArr = highlighted;
+    this.lastSelectedId = selected;
 
+    const maxCap = ENTITY_TEX_W * ENTITY_TEX_MAX_H;
     let maxId = 0;
-    for (const id of hidden) if (id >= 0 && id < ENTITY_TEX_W * ENTITY_TEX_MAX_H && id > maxId) maxId = id;
-    for (const id of highlighted) if (id >= 0 && id < ENTITY_TEX_W * ENTITY_TEX_MAX_H && id > maxId) maxId = id;
-    if (selected !== null && selected >= 0 && selected < ENTITY_TEX_W * ENTITY_TEX_MAX_H && selected > maxId) maxId = selected;
+    for (let i = 0; i < hidden.length; i++) {
+      const id = hidden[i];
+      if (id >= 0 && id < maxCap && id > maxId) maxId = id;
+    }
+    if (extraHidden) {
+      for (let i = 0; i < extraHidden.length; i++) {
+        const id = extraHidden[i];
+        if (id >= 0 && id < maxCap && id > maxId) maxId = id;
+      }
+    }
+    for (let i = 0; i < highlighted.length; i++) {
+      const id = highlighted[i];
+      if (id >= 0 && id < maxCap && id > maxId) maxId = id;
+    }
+    if (selected !== null && selected >= 0 && selected < maxCap && selected > maxId) maxId = selected;
 
     const needH = Math.min(ENTITY_TEX_MAX_H, Math.max(1, Math.ceil((maxId + 1) / ENTITY_TEX_W)));
     const buf = new Uint8Array(ENTITY_TEX_W * needH);
-    for (const id of hidden) if (id >= 0 && id < buf.length) buf[id] |= 1;
-    for (const id of highlighted) if (id >= 0 && id < buf.length) buf[id] |= 2;
+    for (let i = 0; i < hidden.length; i++) {
+      const id = hidden[i];
+      if (id >= 0 && id < buf.length) buf[id] |= 1;
+    }
+    if (extraHidden) {
+      for (let i = 0; i < extraHidden.length; i++) {
+        const id = extraHidden[i];
+        if (id >= 0 && id < buf.length) buf[id] |= 1;
+      }
+    }
+    for (let i = 0; i < highlighted.length; i++) {
+      const id = highlighted[i];
+      if (id >= 0 && id < buf.length) buf[id] |= 2;
+    }
     if (selected !== null && selected >= 0 && selected < buf.length) buf[selected] |= 2;
 
     this.entityStateMaxId = buf.length - 1;
@@ -968,49 +1048,81 @@ export class WebGL2CadRenderer {
   }
 
   private uploadEntityOverrides(
-    layerOverrides: Record<number, number> | undefined,
-    colorOverrides: Record<number, number> | undefined
+    globalLayer: Record<number, number> | undefined,
+    localLayer: Record<number, number> | undefined,
+    globalColor: Record<number, number> | undefined,
+    localColor: Record<number, number> | undefined
   ): void {
-    const lEntries = layerOverrides ? Object.entries(layerOverrides) : [];
-    const cEntries = colorOverrides ? Object.entries(colorOverrides) : [];
-    const key =
-      lEntries.map(([k, v]) => `${k}:${v}`).join(",") +
-      "|" +
-      cEntries.map(([k, v]) => `${k}:${v >>> 0}`).join(",");
-    if (key === this.lastOverrideKey) return;
-    this.lastOverrideKey = key;
+    if (
+      this.hasUploadedOverrideInit &&
+      this.lastGlobalLayerOv === globalLayer &&
+      this.lastLocalLayerOv === localLayer &&
+      this.lastGlobalColorOv === globalColor &&
+      this.lastLocalColorOv === localColor
+    ) {
+      return;
+    }
+    this.hasUploadedOverrideInit = true;
+    this.lastGlobalLayerOv = globalLayer;
+    this.lastLocalLayerOv = localLayer;
+    this.lastGlobalColorOv = globalColor;
+    this.lastLocalColorOv = localColor;
 
     let maxId = 0;
     const maxCap = ENTITY_TEX_W * ENTITY_TEX_MAX_H;
-    for (const [k] of lEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
-    }
-    for (const [k] of cEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
-    }
+    const scanMax = (rec: Record<number, number> | undefined) => {
+      if (!rec) return;
+      for (const k in rec) {
+        const id = Number(k);
+        if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
+      }
+    };
+    scanMax(globalLayer);
+    scanMax(localLayer);
+    scanMax(globalColor);
+    scanMax(localColor);
 
     const needH = Math.min(ENTITY_TEX_MAX_H, Math.max(1, Math.ceil((maxId + 1) / ENTITY_TEX_W)));
-    const buf = new Uint32Array(ENTITY_TEX_W * needH * 4);
-    for (const [k, v] of lEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
-        const o = id * 4;
-        buf[o] = 1;
-        buf[o + 1] = v >>> 0;
+    const len = ENTITY_TEX_W * needH;
+    const buf = new Uint32Array(len * 4);
+    const applyLayer = (rec: Record<number, number> | undefined) => {
+      if (!rec) return;
+      for (const k in rec) {
+        const id = Number(k);
+        if (Number.isFinite(id) && id >= 0 && id < len) {
+          const o = id * 4;
+          buf[o] = 1;
+          buf[o + 1] = rec[id] >>> 0;
+        }
+      }
+    };
+    let anyTranslucent = false;
+    const applyColor = (rec: Record<number, number> | undefined) => {
+      if (!rec) return;
+      for (const k in rec) {
+        const id = Number(k);
+        if (Number.isFinite(id) && id >= 0 && id < len) {
+          const o = id * 4;
+          const col = rec[id] >>> 0;
+          buf[o + 2] = 1;
+          buf[o + 3] = col;
+        }
+      }
+    };
+    applyLayer(globalLayer);
+    applyLayer(localLayer);
+    applyColor(globalColor);
+    applyColor(localColor);
+    for (let id = 0; id <= maxId && id < len; id++) {
+      const o = id * 4;
+      if (buf[o + 2] !== 0 && ((buf[o + 3] >>> 24) & 0xff) < 252) {
+        anyTranslucent = true;
+        break;
       }
     }
-    for (const [k, v] of cEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
-        const o = id * 4;
-        buf[o + 2] = 1;
-        buf[o + 3] = v >>> 0;
-      }
-    }
+    this.hasTranslucentColorOverride = anyTranslucent;
 
-    this.entityOverrideMaxId = ENTITY_TEX_W * needH - 1;
+    this.entityOverrideMaxId = len - 1;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.entityOverrideTex);
@@ -1029,89 +1141,153 @@ export class WebGL2CadRenderer {
   }
 
   private uploadEntityStyles(
-    opacityOverrides: Record<number, number> | undefined,
-    fillOpacityOverrides: Record<number, number> | undefined,
-    lineweightOverrides: Record<number, number> | undefined,
-    linetypeOverrides: Record<number, LinetypeId> | undefined,
-    displayStyleOverrides: Record<number, BodyDisplayOverride> | undefined
+    globalOp: Record<number, number> | undefined,
+    localOp: Record<number, number> | undefined,
+    globalFillOp: Record<number, number> | undefined,
+    localFillOp: Record<number, number> | undefined,
+    globalLw: Record<number, number> | undefined,
+    localLw: Record<number, number> | undefined,
+    globalLt: Record<number, LinetypeId> | undefined,
+    localLt: Record<number, LinetypeId> | undefined,
+    globalDs: Record<number, BodyDisplayOverride> | undefined,
+    localDs: Record<number, BodyDisplayOverride> | undefined
   ): void {
-    const oEntries = opacityOverrides ? Object.entries(opacityOverrides) : [];
-    const fEntries = fillOpacityOverrides ? Object.entries(fillOpacityOverrides) : [];
-    const wEntries = lineweightOverrides ? Object.entries(lineweightOverrides) : [];
-    const tEntries = linetypeOverrides ? Object.entries(linetypeOverrides) : [];
-    const dEntries = displayStyleOverrides ? Object.entries(displayStyleOverrides) : [];
-    const key =
-      oEntries.map(([k, v]) => `${k}:${v}`).join(",") +
-      "|" +
-      fEntries.map(([k, v]) => `${k}:${v}`).join(",") +
-      "|" +
-      wEntries.map(([k, v]) => `${k}:${v}`).join(",") +
-      "|" +
-      tEntries.map(([k, v]) => `${k}:${v}`).join(",") +
-      "|" +
-      dEntries.map(([k, v]) => `${k}:${v}`).join(",");
-    if (key === this.lastStyleKey) return;
-    this.lastStyleKey = key;
+    if (
+      this.hasUploadedStyleInit &&
+      this.lastGlobalOpOv === globalOp &&
+      this.lastLocalOpOv === localOp &&
+      this.lastGlobalFillOpOv === globalFillOp &&
+      this.lastLocalFillOpOv === localFillOp &&
+      this.lastGlobalLwOv === globalLw &&
+      this.lastLocalLwOv === localLw &&
+      this.lastGlobalLtOv === globalLt &&
+      this.lastLocalLtOv === localLt &&
+      this.lastGlobalDsOv === globalDs &&
+      this.lastLocalDsOv === localDs
+    ) {
+      return;
+    }
+    this.hasUploadedStyleInit = true;
+    this.lastGlobalOpOv = globalOp;
+    this.lastLocalOpOv = localOp;
+    this.lastGlobalFillOpOv = globalFillOp;
+    this.lastLocalFillOpOv = localFillOp;
+    this.lastGlobalLwOv = globalLw;
+    this.lastLocalLwOv = localLw;
+    this.lastGlobalLtOv = globalLt;
+    this.lastLocalLtOv = localLt;
+    this.lastGlobalDsOv = globalDs;
+    this.lastLocalDsOv = localDs;
 
     let maxId = 0;
     const maxCap = ENTITY_TEX_W * ENTITY_TEX_MAX_H;
-    for (const arr of [oEntries, fEntries, wEntries, tEntries, dEntries]) {
-      for (const [k] of arr) {
+    const scanMax = (rec: Record<number, unknown> | undefined) => {
+      if (!rec) return;
+      for (const k in rec) {
         const id = Number(k);
         if (Number.isFinite(id) && id >= 0 && id < maxCap && id > maxId) maxId = id;
       }
-    }
+    };
+    scanMax(globalOp);
+    scanMax(localOp);
+    scanMax(globalFillOp);
+    scanMax(localFillOp);
+    scanMax(globalLw);
+    scanMax(localLw);
+    scanMax(globalLt);
+    scanMax(localLt);
+    scanMax(globalDs);
+    scanMax(localDs);
 
     const needH = Math.min(ENTITY_TEX_MAX_H, Math.max(1, Math.ceil((maxId + 1) / ENTITY_TEX_W)));
-    const buf = new Uint32Array(ENTITY_TEX_W * needH * 4);
-    for (const [k, v] of oEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
-        const o = id * 4;
-        buf[o] |= 1;
-        const b = Math.max(0, Math.min(255, Math.round(v * 255))) & 0xff;
-        buf[o + 1] = (buf[o + 1] & ~0xff) | b;
+    const len = ENTITY_TEX_W * needH;
+    const buf = new Uint32Array(len * 4);
+    const applyOp = (rec: Record<number, number> | undefined) => {
+      if (!rec) return;
+      for (const k in rec) {
+        const id = Number(k);
+        if (Number.isFinite(id) && id >= 0 && id < len) {
+          const o = id * 4;
+          buf[o] |= 1;
+          const b = Math.max(0, Math.min(255, Math.round(rec[id] * 255))) & 0xff;
+          buf[o + 1] = (buf[o + 1] & ~0xff) | b;
+        }
       }
-    }
-    for (const [k, v] of fEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
-        const o = id * 4;
-        buf[o] |= 8;
-        const b = Math.max(0, Math.min(255, Math.round(v * 255))) & 0xff;
-        buf[o + 1] = (buf[o + 1] & ~(0xff << 8)) | (b << 8);
+    };
+    const applyFillOp = (rec: Record<number, number> | undefined) => {
+      if (!rec) return;
+      for (const k in rec) {
+        const id = Number(k);
+        if (Number.isFinite(id) && id >= 0 && id < len) {
+          const o = id * 4;
+          buf[o] |= 8;
+          const b = Math.max(0, Math.min(255, Math.round(rec[id] * 255))) & 0xff;
+          buf[o + 1] = (buf[o + 1] & ~(0xff << 8)) | (b << 8);
+        }
       }
-    }
-    for (const [k, v] of wEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
-        const o = id * 4;
-        buf[o] |= 2;
-        this.f32Scratch[0] = Math.max(0.05, Number(v) || 0.25);
-        buf[o + 2] = this.u32Scratch[0];
+    };
+    const applyLw = (rec: Record<number, number> | undefined) => {
+      if (!rec) return;
+      for (const k in rec) {
+        const id = Number(k);
+        if (Number.isFinite(id) && id >= 0 && id < len) {
+          const o = id * 4;
+          buf[o] |= 2;
+          this.f32Scratch[0] = Math.max(0.05, Number(rec[id]) || 0.25);
+          buf[o + 2] = this.u32Scratch[0];
+        }
       }
-    }
-    for (const [k, v] of tEntries) {
-      const id = Number(k);
-      if (Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
-        const o = id * 4;
-        buf[o] |= 4;
-        buf[o + 3] = linetypeToCode(v);
+    };
+    const applyLt = (rec: Record<number, LinetypeId> | undefined) => {
+      if (!rec) return;
+      for (const k in rec) {
+        const id = Number(k);
+        if (Number.isFinite(id) && id >= 0 && id < len) {
+          const o = id * 4;
+          buf[o] |= 4;
+          buf[o + 3] = linetypeToCode(rec[id]);
+        }
       }
-    }
+    };
+    const applyDs = (rec: Record<number, BodyDisplayOverride> | undefined) => {
+      if (!rec) return;
+      for (const k in rec) {
+        const id = Number(k);
+        const code = bodyDisplayStyleToCode(rec[id]);
+        if (code > 0 && Number.isFinite(id) && id >= 0 && id < len) {
+          const o = id * 4;
+          buf[o + 1] = (buf[o + 1] & ~(0x0f << 16)) | ((code & 0x0f) << 16);
+        }
+      }
+    };
+    applyOp(globalOp);
+    applyOp(localOp);
+    applyFillOp(globalFillOp);
+    applyFillOp(localFillOp);
+    applyLw(globalLw);
+    applyLw(localLw);
+    applyLt(globalLt);
+    applyLt(localLt);
+    applyDs(globalDs);
+    applyDs(localDs);
+
     let hasShaded = false;
-    for (const [k, v] of dEntries) {
-      const id = Number(k);
-      const code = bodyDisplayStyleToCode(v);
-      if (code > 0 && Number.isFinite(id) && id >= 0 && id < ENTITY_TEX_W * needH) {
-        const o = id * 4;
-        buf[o + 1] = (buf[o + 1] & ~(0x0f << 16)) | ((code & 0x0f) << 16);
-        if (code === 4 || code === 5) hasShaded = true;
+    let anyTranslucent = false;
+    for (let id = 0; id <= maxId && id < len; id++) {
+      const o = id * 4;
+      const flags = buf[o];
+      if ((flags & 8) !== 0 && ((buf[o + 1] >>> 8) & 0xff) < 252) {
+        anyTranslucent = true;
+      } else if ((flags & 1) !== 0 && (buf[o + 1] & 0xff) < 252) {
+        anyTranslucent = true;
       }
+      const dsCode = (buf[o + 1] >>> 16) & 0x0f;
+      if (dsCode === 4 || dsCode === 5) hasShaded = true;
     }
     this.hasPerNodeShaded = hasShaded;
+    this.hasTranslucentStyleOverride = anyTranslucent;
 
-    this.entityStyleMaxId = ENTITY_TEX_W * needH - 1;
+    this.entityStyleMaxId = len - 1;
     const gl = this.gl;
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, this.entityStyleTex);
@@ -1127,16 +1303,6 @@ export class WebGL2CadRenderer {
         gl.RGBA_INTEGER, gl.UNSIGNED_INT, buf
       );
     }
-  }
-
-  private mergeMap<T>(
-    globalMap: Record<number, T> | undefined,
-    localMap: Record<number, T> | undefined
-  ): Record<number, T> | undefined {
-    if (!globalMap && !localMap) return undefined;
-    if (!localMap) return globalMap;
-    if (!globalMap) return localMap;
-    return { ...globalMap, ...localMap };
   }
 
   private drawViewPass(
@@ -1163,8 +1329,9 @@ export class WebGL2CadRenderer {
     const rotRad = ((rotationDeg ?? vt?.rotationDeg ?? 0) * Math.PI) / 180;
     const modeCode = displayStyleToCode(displayStyle ?? vt?.displayStyle);
 
-    // Upload line geometry if needed
-    if (buf.rebaser.needsRebase(effectiveCamX, effectiveCamY, snapshot.revision)) {
+    // Upload line geometry only when linesRevision or RTC origin drifts
+    const linesRev = snapshot.linesRevision ?? snapshot.revision;
+    if (buf.rebaser.needsRebase(effectiveCamX, effectiveCamY, linesRev)) {
       const gpu = buf.rebaser.rebase(snapshot, effectiveCamX, effectiveCamY);
       buf.uploadedCount = gpu.segmentCount;
       gl.bindBuffer(gl.ARRAY_BUFFER, buf.endpointsVbo);
@@ -1179,10 +1346,11 @@ export class WebGL2CadRenderer {
       gl.bufferData(gl.ARRAY_BUFFER, gpu.entityIds, gl.STATIC_DRAW);
     }
 
-    // Upload shaded triangle mesh if needed (interleaving vec3 [x, y, zNorm])
+    // Upload shaded triangle mesh only when shadeRevision changes
+    const shadeRev = snapshot.shadeRevision ?? snapshot.revision;
     const shade = snapshot.shadedMesh;
-    if (shade && shade.triangleCount > 0 && buf.shadeRevision !== snapshot.revision) {
-      buf.shadeRevision = snapshot.revision;
+    if (shade && shade.triangleCount > 0 && buf.shadeRevision !== shadeRev) {
+      buf.shadeRevision = shadeRev;
       buf.shadeOriginX = shade.originXMm;
       buf.shadeOriginY = shade.originYMm;
       const nt = shade.triangleCount;
@@ -1193,8 +1361,10 @@ export class WebGL2CadRenderer {
       const layExp = new Uint32Array(vertCount);
       const hasZ = Boolean(shade.zRelF32 && shade.zRelF32.length >= vertCount);
       const denom = Math.max(nt - 1, 1);
+      let anyShadeTranslucent = false;
       for (let i = 0; i < nt; i++) {
         const c = shade.rgba[i];
+        if (((c >>> 24) & 0xff) < 252) anyShadeTranslucent = true;
         const e = shade.entityIds[i];
         const l = shade.layerIds[i];
         const v = i * 3;
@@ -1210,6 +1380,7 @@ export class WebGL2CadRenderer {
         entExp[v] = entExp[v + 1] = entExp[v + 2] = e;
         layExp[v] = layExp[v + 1] = layExp[v + 2] = l;
       }
+      buf.shadeHasTranslucent = anyShadeTranslucent;
       gl.bindBuffer(gl.ARRAY_BUFFER, buf.shadePosVbo);
       gl.bufferData(gl.ARRAY_BUFFER, pos3, gl.STATIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, buf.shadeRgbaVbo);
@@ -1221,7 +1392,8 @@ export class WebGL2CadRenderer {
       buf.shadeVertCount = vertCount;
     } else if (!shade || shade.triangleCount === 0) {
       buf.shadeVertCount = 0;
-      buf.shadeRevision = snapshot.revision;
+      buf.shadeHasTranslucent = false;
+      buf.shadeRevision = shadeRev;
     }
 
     let scissored = false;
@@ -1300,10 +1472,17 @@ export class WebGL2CadRenderer {
       gl.uniform1i(this.usOpacityPass, 0);
       gl.drawArrays(gl.TRIANGLES, 0, buf.shadeVertCount);
 
-      // Pass 1B: translucent faces depth-test against opaque solids without occluding internals
-      gl.depthMask(false);
-      gl.uniform1i(this.usOpacityPass, 1);
-      gl.drawArrays(gl.TRIANGLES, 0, buf.shadeVertCount);
+      // Pass 1B: translucent faces (skipped when every layer/override/triangle is opaque)
+      if (
+        this.hasTranslucentLayer ||
+        this.hasTranslucentColorOverride ||
+        this.hasTranslucentStyleOverride ||
+        buf.shadeHasTranslucent
+      ) {
+        gl.depthMask(false);
+        gl.uniform1i(this.usOpacityPass, 1);
+        gl.drawArrays(gl.TRIANGLES, 0, buf.shadeVertCount);
+      }
 
       gl.depthMask(true);
       gl.disable(gl.POLYGON_OFFSET_FILL);
@@ -1395,31 +1574,36 @@ export class WebGL2CadRenderer {
     const highlighted = params.highlightedNodeIds ?? [];
     const selected = params.selectedEntityId ?? null;
 
-    if (params.views && params.views.length > 0) {
-      // Prune stale cached views
-      const liveIds = new Set(params.views.map((v) => v.viewId));
-      for (const [vid, entry] of this.viewCache.entries()) {
-        if (!liveIds.has(vid)) {
-          this.disposeViewBuffers(entry);
-          this.viewCache.delete(vid);
+    if (params.views !== undefined) {
+      // Prune stale cached views when non-empty (or over cap) so empty-sheet flips keep VBOs warm
+      if (params.views.length > 0 || this.viewCache.size > 8) {
+        const liveIds = new Set(params.views.map((v) => v.viewId));
+        for (const [vid, entry] of this.viewCache.entries()) {
+          if (!liveIds.has(vid)) {
+            this.disposeViewBuffers(entry);
+            this.viewCache.delete(vid);
+          }
         }
       }
       for (const pass of params.views) {
-        const mergedHidden =
-          pass.hiddenNodeIds && pass.hiddenNodeIds.length > 0
-            ? [...baseHidden, ...pass.hiddenNodeIds]
-            : baseHidden;
-        this.uploadEntityStates(mergedHidden, highlighted, selected);
+        this.uploadEntityStates(baseHidden, pass.hiddenNodeIds, highlighted, selected);
         this.uploadEntityOverrides(
-          this.mergeMap(params.nodeLayerOverrides, pass.nodeLayerOverrides),
-          this.mergeMap(params.nodeColorOverrides, pass.nodeColorOverrides)
+          params.nodeLayerOverrides,
+          pass.nodeLayerOverrides,
+          params.nodeColorOverrides,
+          pass.nodeColorOverrides
         );
         this.uploadEntityStyles(
-          this.mergeMap(params.nodeOpacityOverrides, pass.nodeOpacityOverrides),
-          this.mergeMap(params.nodeFillOpacityOverrides, pass.nodeFillOpacityOverrides),
-          this.mergeMap(params.nodeLineweightOverrides, pass.nodeLineweightOverrides),
-          this.mergeMap(params.nodeLinetypeOverrides, pass.nodeLinetypeOverrides),
-          this.mergeMap(params.nodeDisplayStyleOverrides, pass.nodeDisplayStyleOverrides)
+          params.nodeOpacityOverrides,
+          pass.nodeOpacityOverrides,
+          params.nodeFillOpacityOverrides,
+          pass.nodeFillOpacityOverrides,
+          params.nodeLineweightOverrides,
+          pass.nodeLineweightOverrides,
+          params.nodeLinetypeOverrides,
+          pass.nodeLinetypeOverrides,
+          params.nodeDisplayStyleOverrides,
+          pass.nodeDisplayStyleOverrides
         );
         this.drawViewPass(
           pass.viewId,
@@ -1437,17 +1621,36 @@ export class WebGL2CadRenderer {
         );
       }
     } else {
-      this.uploadEntityStates(baseHidden, highlighted, selected);
-      this.uploadEntityOverrides(params.nodeLayerOverrides, params.nodeColorOverrides);
+      const activeVid = snapshot.viewId ?? 1;
+      if (this.viewCache.size > 8) {
+        for (const [vid, entry] of this.viewCache.entries()) {
+          if (vid === activeVid) continue;
+          this.disposeViewBuffers(entry);
+          this.viewCache.delete(vid);
+          if (this.viewCache.size <= 8) break;
+        }
+      }
+      this.uploadEntityStates(baseHidden, undefined, highlighted, selected);
+      this.uploadEntityOverrides(
+        params.nodeLayerOverrides,
+        undefined,
+        params.nodeColorOverrides,
+        undefined
+      );
       this.uploadEntityStyles(
         params.nodeOpacityOverrides,
+        undefined,
         params.nodeFillOpacityOverrides,
+        undefined,
         params.nodeLineweightOverrides,
+        undefined,
         params.nodeLinetypeOverrides,
-        params.nodeDisplayStyleOverrides
+        undefined,
+        params.nodeDisplayStyleOverrides,
+        undefined
       );
       this.drawViewPass(
-        snapshot.viewId ?? 1,
+        activeVid,
         snapshot,
         params.viewTransform ?? null,
         params.displayStyle,

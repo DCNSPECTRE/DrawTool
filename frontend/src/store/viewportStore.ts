@@ -572,8 +572,12 @@ export const useViewportStore = create<ViewportState>((set) => ({
             : s.projectionProgress,
     })),
   setProjectionProgress: (projectionProgress) =>
-    set({
+    set((s) => ({
+      activeProjectionJobId:
+        projectionProgress && projectionProgress.jobId > 0
+          ? projectionProgress.jobId
+          : s.activeProjectionJobId,
       projectionProgress: projectionProgress ? { ...projectionProgress } : null,
-    }),
+    })),
   resetForTests: () => set(createInitialViewportState()),
 }));

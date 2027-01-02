@@ -31,18 +31,36 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <utility>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace drawtool::detail {
 namespace {
 
 using Vec3 = std::array<double, 3>;
+
+std::filesystem::path makeUniqueTempPath(const std::filesystem::path& target) {
+  static std::atomic<uint64_t> seq{0};
+  const uint64_t id = ++seq;
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+  const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+  return target.string() + "." + std::to_string(pid) + "." + std::to_string(id) + ".tmp";
+}
 
 inline double dot3(const Vec3& a, const Vec3& b) {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -338,6 +356,48 @@ std::vector<CutSectionLoop> stitchCutLoops(
         static_cast<int64_t>(std::llround(p[1] * 20.0)),
     };
   };
+  auto quantizeTol = [](const std::array<double, 2>& p) -> QPoint2 {
+    constexpr double kInvCell = 1.0 / 0.15;
+    return {
+        static_cast<int64_t>(std::llround(p[0] * kInvCell)),
+        static_cast<int64_t>(std::llround(p[1] * kInvCell)),
+    };
+  };
+  auto dist2 = [](const std::array<double, 2>& a, const std::array<double, 2>& b) -> double {
+    const double dx = a[0] - b[0];
+    const double dy = a[1] - b[1];
+    return dx * dx + dy * dy;
+  };
+  auto emitLoop = [&](uint32_t node_id, uint32_t rgba,
+                      const std::vector<std::array<double, 2>>& poly) {
+    if (poly.size() < 3) return;
+    // Remove near-colinear consecutive vertices (< 0.05 mm perpendicular deviation)
+    std::vector<std::array<double, 2>> simplified;
+    simplified.reserve(poly.size());
+    const size_t n = poly.size();
+    for (size_t i = 0; i < n; ++i) {
+      const auto& prev = poly[(i + n - 1) % n];
+      const auto& cur = poly[i];
+      const auto& next = poly[(i + 1) % n];
+      const double vx = next[0] - prev[0];
+      const double vy = next[1] - prev[1];
+      const double vlen = std::hypot(vx, vy);
+      if (vlen > 1e-6) {
+        const double perp =
+            std::abs((cur[0] - prev[0]) * vy - (cur[1] - prev[1]) * vx) / vlen;
+        if (perp < 0.05) continue;
+      }
+      simplified.push_back(cur);
+    }
+    const auto& final_poly = simplified.size() >= 3 ? simplified : poly;
+    if (std::abs(computePolygonArea(final_poly)) > 1e-2) {
+      CutSectionLoop loop;
+      loop.node_id = node_id;
+      loop.rgba = rgba;
+      loop.points = final_poly;
+      loops.push_back(std::move(loop));
+    }
+  };
 
   for (const auto& [key, raw_segs] : grouped) {
     const uint32_t node_id = key.first;
@@ -366,6 +426,7 @@ std::vector<CutSectionLoop> stitchCutLoops(
       adj[quantize(segs[i].b)].push_back(i);
     }
 
+    std::vector<std::vector<std::array<double, 2>>> open_chains;
     std::vector<uint8_t> used(segs.size(), 0);
     for (size_t start_idx = 0; start_idx < segs.size(); ++start_idx) {
       if (used[start_idx]) continue;
@@ -413,31 +474,83 @@ std::vector<CutSectionLoop> stitchCutLoops(
       }
 
       if (closed && poly.size() >= 3) {
-        // Remove near-colinear consecutive vertices (< 0.05 mm perpendicular deviation)
-        std::vector<std::array<double, 2>> simplified;
-        simplified.reserve(poly.size());
-        const size_t n = poly.size();
-        for (size_t i = 0; i < n; ++i) {
-          const auto& prev = poly[(i + n - 1) % n];
-          const auto& cur = poly[i];
-          const auto& next = poly[(i + 1) % n];
-          const double vx = next[0] - prev[0];
-          const double vy = next[1] - prev[1];
-          const double vlen = std::hypot(vx, vy);
-          if (vlen > 1e-6) {
-            const double perp =
-                std::abs((cur[0] - prev[0]) * vy - (cur[1] - prev[1]) * vx) / vlen;
-            if (perp < 0.05) continue;
+        emitLoop(node_id, rgba, poly);
+      } else if (poly.size() >= 2) {
+        open_chains.push_back(std::move(poly));
+      }
+    }
+
+    // 0.15 mm spatial-tolerance fallback stitching for fragmented open chains
+    if (!open_chains.empty()) {
+      constexpr double kJoinTol2 = 0.15 * 0.15;
+      constexpr double kCloseTol2 = 0.25 * 0.25;
+      std::unordered_map<QPoint2, std::vector<std::pair<size_t, uint8_t>>, QPoint2Hash> end_grid;
+      end_grid.reserve(open_chains.size() * 2);
+      for (size_t ci = 0; ci < open_chains.size(); ++ci) {
+        end_grid[quantizeTol(open_chains[ci].front())].push_back({ci, 0});
+        end_grid[quantizeTol(open_chains[ci].back())].push_back({ci, 1});
+      }
+
+      std::vector<uint8_t> chain_used(open_chains.size(), 0);
+      for (size_t ci = 0; ci < open_chains.size(); ++ci) {
+        if (chain_used[ci]) continue;
+        chain_used[ci] = 1;
+        std::vector<std::array<double, 2>> merged = std::move(open_chains[ci]);
+        bool merged_closed = false;
+
+        while (true) {
+          if (merged.size() >= 3 && dist2(merged.front(), merged.back()) <= kJoinTol2) {
+            merged_closed = true;
+            break;
           }
-          simplified.push_back(cur);
+          const auto& tail = merged.back();
+          const QPoint2 tq = quantizeTol(tail);
+          double best_d2 = kJoinTol2 + 1e-12;
+          size_t best_ci = open_chains.size();
+          uint8_t best_end = 0;
+
+          for (int64_t dy = -1; dy <= 1; ++dy) {
+            for (int64_t dx = -1; dx <= 1; ++dx) {
+              auto it = end_grid.find({tq.x + dx, tq.y + dy});
+              if (it == end_grid.end()) continue;
+              for (const auto& [cand_ci, cand_end] : it->second) {
+                if (chain_used[cand_ci]) continue;
+                const auto& cand = open_chains[cand_ci];
+                const auto& ep = cand_end == 0 ? cand.front() : cand.back();
+                const double d2 = dist2(tail, ep);
+                if (d2 <= kJoinTol2 && d2 < best_d2) {
+                  best_d2 = d2;
+                  best_ci = cand_ci;
+                  best_end = cand_end;
+                }
+              }
+            }
+          }
+
+          if (best_ci == open_chains.size()) break;
+          chain_used[best_ci] = 1;
+          auto& next_chain = open_chains[best_ci];
+          if (best_end == 0) {
+            const size_t start_k = dist2(merged.back(), next_chain.front()) < 1e-6 ? 1 : 0;
+            for (size_t k = start_k; k < next_chain.size(); ++k) {
+              merged.push_back(next_chain[k]);
+            }
+          } else {
+            const size_t start_off = dist2(merged.back(), next_chain.back()) < 1e-6 ? 1 : 0;
+            for (size_t k = start_off; k < next_chain.size(); ++k) {
+              merged.push_back(next_chain[next_chain.size() - 1 - k]);
+            }
+          }
         }
-        const auto& final_poly = simplified.size() >= 3 ? simplified : poly;
-        if (std::abs(computePolygonArea(final_poly)) > 1e-2) {
-          CutSectionLoop loop;
-          loop.node_id = node_id;
-          loop.rgba = rgba;
-          loop.points = final_poly;
-          loops.push_back(std::move(loop));
+
+        if (merged.size() < 3) continue;
+        const double end_dx = std::abs(merged.front()[0] - merged.back()[0]);
+        const double end_dy = std::abs(merged.front()[1] - merged.back()[1]);
+        const bool close_gap = dist2(merged.front(), merged.back()) <= kCloseTol2;
+        const bool clip_boundary = (end_dx < 0.25 || end_dy < 0.25) &&
+                                   std::abs(computePolygonArea(merged)) > 1e-2;
+        if (merged_closed || close_gap || clip_boundary) {
+          emitLoop(node_id, rgba, merged);
         }
       }
     }
@@ -614,27 +727,46 @@ std::unordered_set<uint32_t> buildHiddenNodeSet(
   return propagateHidden(scene.nodes, explicit_hidden);
 }
 
-void ensurePrototypeMeshed(const TopoDS_Shape& shape,
-                           double lin_def,
-                           double ang_def,
-                           bool large_assembly) {
+namespace {
+
+void ensurePrototypeMeshedImpl(const TopoDS_Shape& shape,
+                               const BBox3D* local_bbox,
+                               double lin_def,
+                               double ang_def,
+                               bool large_assembly,
+                               bool* out_has_curved,
+                               bool* out_curved_scanned,
+                               double* out_eff_lin) {
+  if (out_curved_scanned != nullptr) *out_curved_scanned = false;
   if (shape.IsNull()) return;
   bool needs_mesh = false;
+  try {
+    for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
+      const TopoDS_Face face = TopoDS::Face(exp.Current());
+      TopLoc_Location loc;
+      auto tri = BRep_Tool::Triangulation(face, loc);
+      if (tri.IsNull() || tri->NbTriangles() == 0) {
+        needs_mesh = true;
+        break;
+      }
+    }
+  } catch (const Standard_Failure&) {
+    return;
+  }
+  if (!needs_mesh) {
+    if (out_eff_lin != nullptr) *out_eff_lin = std::max(0.0, lin_def);
+    return;
+  }
+
   bool has_curved = false;
   bool has_organic = false;
   double min_curved_radius = std::numeric_limits<double>::infinity();
   constexpr double kTwoPi = 6.28318530717958647692;
+  bool scanned_all_faces = true;
 
   try {
     for (TopExp_Explorer exp(shape, TopAbs_FACE); exp.More(); exp.Next()) {
       const TopoDS_Face face = TopoDS::Face(exp.Current());
-      if (!needs_mesh) {
-        TopLoc_Location loc;
-        auto tri = BRep_Tool::Triangulation(face, loc);
-        if (tri.IsNull() || tri->NbTriangles() == 0) {
-          needs_mesh = true;
-        }
-      }
       try {
         BRepAdaptor_Surface surf(face, Standard_False);
         const GeomAbs_SurfaceType stype = surf.GetType();
@@ -683,36 +815,51 @@ void ensurePrototypeMeshed(const TopoDS_Shape& shape,
           }
         }
       } catch (const Standard_Failure&) {
+        scanned_all_faces = false;
         continue;
       }
     }
   } catch (const Standard_Failure&) {
-    return;
+    scanned_all_faces = false;
   }
-  if (!needs_mesh) return;
+
+  if (scanned_all_faces) {
+    if (out_has_curved != nullptr) *out_has_curved = has_curved;
+    if (out_curved_scanned != nullptr) *out_curved_scanned = true;
+  }
 
   double eff_lin = lin_def;
   if (eff_lin <= 0.0) {
     double diag = 500.0;
-    try {
-      Bnd_Box box;
-      BRepBndLib::Add(shape, box, Standard_False);
-      if (!box.IsVoid()) {
-        Standard_Real xmin, ymin, zmin, xmax, ymax, zmax;
-        box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
-        const double d = std::sqrt((xmax - xmin) * (xmax - xmin) +
-                                   (ymax - ymin) * (ymax - ymin) +
-                                   (zmax - zmin) * (zmax - zmin));
-        if (d > 1e-3) diag = d;
+    if (local_bbox != nullptr && local_bbox->valid) {
+      const double sx = local_bbox->max[0] - local_bbox->min[0];
+      const double sy = local_bbox->max[1] - local_bbox->min[1];
+      const double sz = local_bbox->max[2] - local_bbox->min[2];
+      const double d = std::sqrt(sx * sx + sy * sy + sz * sz);
+      if (std::isfinite(d) && d > 1e-3) diag = d;
+    } else {
+      try {
+        Bnd_Box box;
+        BRepBndLib::Add(shape, box, Standard_False);
+        if (!box.IsVoid()) {
+          Standard_Real xmin, ymin, zmin, xmax, ymax, zmax;
+          box.Get(xmin, ymin, zmin, xmax, ymax, zmax);
+          const double d = std::sqrt((xmax - xmin) * (xmax - xmin) +
+                                     (ymax - ymin) * (ymax - ymin) +
+                                     (zmax - zmin) * (zmax - zmin));
+          if (d > 1e-3) diag = d;
+        }
+      } catch (const Standard_Failure&) {
+        // Fallback to default diag
       }
-    } catch (const Standard_Failure&) {
-      // Fallback to default diag
     }
     const double diag_lin = large_assembly ? std::clamp(diag * 0.006, 0.35, 30.0)
                                            : std::clamp(diag * 0.004, 0.25, 25.0);
     if (has_curved) {
       if (std::isfinite(min_curved_radius) && min_curved_radius > 1e-3) {
-        const double r_lin = std::clamp(min_curved_radius * 0.05, 0.15, 2.5);
+        const double r_lin = large_assembly
+                                 ? std::clamp(min_curved_radius * 0.06, 0.25, 2.5)
+                                 : std::clamp(min_curved_radius * 0.05, 0.15, 2.5);
         eff_lin = std::min(diag_lin, r_lin);
       } else {
         eff_lin = std::min(diag_lin, large_assembly ? 2.0 : 1.0);
@@ -721,6 +868,9 @@ void ensurePrototypeMeshed(const TopoDS_Shape& shape,
       eff_lin = diag_lin;
     }
   }
+
+  eff_lin = std::max(0.05, eff_lin);
+  if (out_eff_lin != nullptr) *out_eff_lin = eff_lin;
 
   double default_ang = large_assembly ? 0.48 : 0.35;
   if (has_organic) {
@@ -731,7 +881,7 @@ void ensurePrototypeMeshed(const TopoDS_Shape& shape,
   const double eff_ang = std::max(0.1, ang_def > 0.0 ? ang_def : default_ang);
 
   try {
-    BRepMesh_IncrementalMesh mesher(shape, std::max(0.05, eff_lin),
+    BRepMesh_IncrementalMesh mesher(shape, eff_lin,
                                     Standard_False, eff_ang,
                                     Standard_True);
     (void)mesher;
@@ -767,6 +917,42 @@ void ensurePrototypeMeshed(const TopoDS_Shape& shape,
     }
   } catch (const Standard_Failure&) {
     // Leave whatever faces succeeded meshed intact
+  }
+}
+
+}  // namespace
+
+void ensurePrototypeMeshed(const TopoDS_Shape& shape,
+                           double lin_def,
+                           double ang_def,
+                           bool large_assembly) {
+  ensurePrototypeMeshedImpl(shape, nullptr, lin_def, ang_def, large_assembly, nullptr, nullptr,
+                            nullptr);
+}
+
+void ensurePrototypeMeshed(const ShapeProtoData& proto,
+                           double lin_def,
+                           double ang_def,
+                           bool large_assembly) {
+  if (proto.shape.IsNull()) return;
+  if (proto.mesh_attempted &&
+      (lin_def <= 0.0 || (proto.meshed_lin_defl > 0.0 && proto.meshed_lin_defl <= lin_def + 1e-9))) {
+    return;
+  }
+  bool has_curved_val = proto.has_curved_faces;
+  bool* has_curved_ptr = proto.curved_checked ? nullptr : &has_curved_val;
+  bool curved_scanned = false;
+  double eff_lin = 0.0;
+  ensurePrototypeMeshedImpl(proto.shape, &proto.local_bbox, lin_def, ang_def, large_assembly,
+                            has_curved_ptr, &curved_scanned, &eff_lin);
+  if (has_curved_ptr != nullptr && !proto.curved_checked && curved_scanned) {
+    proto.has_curved_faces = has_curved_val;
+    proto.curved_checked = true;
+  }
+  proto.mesh_attempted = true;
+  if (eff_lin > 0.0) {
+    proto.meshed_lin_defl =
+        proto.meshed_lin_defl > 0.0 ? std::min(proto.meshed_lin_defl, eff_lin) : eff_lin;
   }
 }
 
@@ -1188,7 +1374,7 @@ bool runSectionProjection(const CachedScene& scene,
       if (proto.shape.IsNull()) continue;
       if (!instanceStraddlesAnySectionPlane(proto.local_bbox, inst.matrix.data(), planes)) continue;
       if (meshed_protos.insert(inst.proto_id).second) {
-        ensurePrototypeMeshed(proto.shape, 0.0, 0.0, large_assembly);
+        ensurePrototypeMeshed(proto, 0.0, 0.0, large_assembly);
       }
     }
 
@@ -1543,16 +1729,354 @@ bool runSectionProjection(const CachedScene& scene,
   return true;
 }
 
+namespace {
+
+struct BreakBand {
+  double lo;
+  double hi;
+  double shift;
+};
+
+std::vector<BreakBand> buildBreakBands(const BreakViewParams& brk) {
+  std::vector<BreakInterval> intervals;
+  intervals.reserve(brk.intervals.size());
+  for (const auto& iv : brk.intervals) {
+    if (std::isfinite(iv.start_mm) && std::isfinite(iv.end_mm) &&
+        iv.end_mm > iv.start_mm + 1e-6) {
+      intervals.push_back(iv);
+    }
+  }
+  if (intervals.empty()) return {};
+
+  std::sort(intervals.begin(), intervals.end(),
+            [](const BreakInterval& a, const BreakInterval& b) {
+              return a.start_mm < b.start_mm;
+            });
+
+  std::vector<BreakInterval> merged;
+  for (const auto& iv : intervals) {
+    if (merged.empty() || iv.start_mm > merged.back().end_mm) {
+      merged.push_back(iv);
+    } else {
+      merged.back().end_mm = std::max(merged.back().end_mm, iv.end_mm);
+    }
+  }
+
+  const double gap = std::max(0.0, brk.gap_mm);
+  const double neg_inf = -std::numeric_limits<double>::infinity();
+  const double pos_inf = std::numeric_limits<double>::infinity();
+  std::vector<BreakBand> bands;
+  bands.reserve(merged.size() + 1);
+
+  double cur_lo = neg_inf;
+  double cum_shift = 0.0;
+  for (const auto& iv : merged) {
+    bands.push_back({cur_lo, iv.start_mm, cum_shift});
+    cur_lo = iv.end_mm;
+    const double eff_gap = std::min(gap, iv.end_mm - iv.start_mm);
+    cum_shift += (iv.end_mm - iv.start_mm) - eff_gap;
+  }
+  bands.push_back({cur_lo, pos_inf, cum_shift});
+  return bands;
+}
+
+}  // namespace
+
+void applyBreakViewCompressionToCutLoops(std::vector<CutSectionLoop>& loops,
+                                         const BreakViewParams& brk) {
+  if (brk.axis == BreakAxis::None || brk.intervals.empty() || loops.empty()) return;
+  const std::vector<BreakBand> bands = buildBreakBands(brk);
+  if (bands.empty()) return;
+
+  const int axis_idx = (brk.axis == BreakAxis::X) ? 0 : 1;
+
+  auto clipBandVec = [&](std::vector<std::array<double, 2>>& poly, double bound, bool keep_greater) {
+    if (poly.empty()) return;
+    std::vector<std::array<double, 2>> res;
+    res.reserve(poly.size() + 2);
+    auto eval = [&](const std::array<double, 2>& p) -> double {
+      return keep_greater ? (p[axis_idx] - bound) : (bound - p[axis_idx]);
+    };
+    auto prev = poly.back();
+    double prev_d = eval(prev);
+    bool prev_in = prev_d >= -1e-7;
+    for (const auto& cur : poly) {
+      const double cur_d = eval(cur);
+      const bool cur_in = cur_d >= -1e-7;
+      if (cur_in != prev_in) {
+        const double denom = prev_d - cur_d;
+        const double t = std::abs(denom) > 1e-12 ? std::clamp(prev_d / denom, 0.0, 1.0) : 0.0;
+        res.push_back({prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])});
+      }
+      if (cur_in) res.push_back(cur);
+      prev = cur;
+      prev_d = cur_d;
+      prev_in = cur_in;
+    }
+    poly.swap(res);
+  };
+
+  auto clipBandStack = [&](const std::array<double, 2>* src, size_t src_n,
+                           std::array<double, 2>* dst, size_t dst_cap,
+                           double bound, bool keep_greater, size_t& out_n) -> bool {
+    out_n = 0;
+    if (src_n == 0) return true;
+    auto eval = [&](const std::array<double, 2>& p) -> double {
+      return keep_greater ? (p[axis_idx] - bound) : (bound - p[axis_idx]);
+    };
+    auto prev = src[src_n - 1];
+    double prev_d = eval(prev);
+    bool prev_in = prev_d >= -1e-7;
+    for (size_t i = 0; i < src_n; ++i) {
+      const auto& cur = src[i];
+      const double cur_d = eval(cur);
+      const bool cur_in = cur_d >= -1e-7;
+      if (cur_in != prev_in) {
+        if (out_n >= dst_cap) return false;
+        const double denom = prev_d - cur_d;
+        const double t = std::abs(denom) > 1e-12 ? std::clamp(prev_d / denom, 0.0, 1.0) : 0.0;
+        dst[out_n++] = {prev[0] + t * (cur[0] - prev[0]), prev[1] + t * (cur[1] - prev[1])};
+      }
+      if (cur_in) {
+        if (out_n >= dst_cap) return false;
+        dst[out_n++] = cur;
+      }
+      prev = cur;
+      prev_d = cur_d;
+      prev_in = cur_in;
+    }
+    return true;
+  };
+
+  std::vector<CutSectionLoop> out;
+  out.reserve(loops.size());
+  for (const auto& loop : loops) {
+    if (loop.points.size() < 3) continue;
+    double lmin = loop.points[0][axis_idx];
+    double lmax = lmin;
+    for (const auto& p : loop.points) {
+      const double c = p[axis_idx];
+      if (c < lmin) lmin = c;
+      if (c > lmax) lmax = c;
+    }
+
+    for (const auto& b : bands) {
+      if (lmax < b.lo - 1e-7 || lmin > b.hi + 1e-7) continue;
+
+      if (loop.points.size() <= 64) {
+        std::array<double, 2> buf0[64];
+        std::array<double, 2> buf1[64];
+        size_t n = loop.points.size();
+        for (size_t i = 0; i < n; ++i) buf0[i] = loop.points[i];
+        std::array<double, 2>* cur = buf0;
+        std::array<double, 2>* nxt = buf1;
+        bool ok = true;
+        if (ok && std::isfinite(b.lo)) {
+          size_t nn = 0;
+          ok = clipBandStack(cur, n, nxt, 64, b.lo, true, nn);
+          n = nn;
+          std::swap(cur, nxt);
+        }
+        if (ok && std::isfinite(b.hi)) {
+          size_t nn = 0;
+          ok = clipBandStack(cur, n, nxt, 64, b.hi, false, nn);
+          n = nn;
+          std::swap(cur, nxt);
+        }
+        if (ok) {
+          if (n < 3) continue;
+          std::vector<std::array<double, 2>> clipped(n);
+          for (size_t i = 0; i < n; ++i) {
+            clipped[i] = cur[i];
+            clipped[i][axis_idx] -= b.shift;
+          }
+          if (std::abs(computePolygonArea(clipped)) > 1e-2) {
+            out.push_back({loop.node_id, loop.rgba, std::move(clipped)});
+          }
+          continue;
+        }
+      }
+
+      std::vector<std::array<double, 2>> poly = loop.points;
+      if (std::isfinite(b.lo)) clipBandVec(poly, b.lo, true);
+      if (std::isfinite(b.hi)) clipBandVec(poly, b.hi, false);
+      if (poly.size() < 3) continue;
+      for (auto& p : poly) p[axis_idx] -= b.shift;
+      if (std::abs(computePolygonArea(poly)) > 1e-2) {
+        out.push_back({loop.node_id, loop.rgba, std::move(poly)});
+      }
+    }
+  }
+  loops.swap(out);
+}
+
+void extractZCutLoops(const ProjectionOptions& options,
+                      const std::unordered_set<uint32_t>& hidden_set,
+                      const std::atomic<bool>& cancel_flag,
+                      std::vector<CutSectionLoop>& out_cut_loops,
+                      std::string& out_cut_loops_json) {
+  out_cut_loops.clear();
+  out_cut_loops_json.clear();
+  if (!options.z_cut.enabled || options.live_scene == nullptr) return;
+  if (cancel_flag.load(std::memory_order_relaxed)) return;
+
+  const auto& live = *options.live_scene;
+  if (live.instances.empty() || live.protos.empty()) return;
+
+  const double z_plane =
+      (std::isfinite(options.z_cut.z_max_mm) && options.z_cut.z_max_mm < 1e8)
+          ? options.z_cut.z_max_mm
+          : options.z_cut.z_min_mm;
+  if (!std::isfinite(z_plane)) return;
+
+  const Vec3 plane_origin{0.0, 0.0, z_plane};
+  const Vec3 plane_normal{0.0, 0.0, 1.0};
+  const bool large_assembly = live.instances.size() > 300;
+
+  std::vector<size_t> straddling;
+  straddling.reserve(live.instances.size());
+  std::unordered_set<uint32_t> meshed_protos;
+  for (size_t idx = 0; idx < live.instances.size(); ++idx) {
+    if (cancel_flag.load(std::memory_order_relaxed)) return;
+    const auto& inst = live.instances[idx];
+    if (hidden_set.count(inst.node_id) > 0 || inst.proto_id >= live.protos.size()) continue;
+    const auto& proto = live.protos[inst.proto_id];
+    if (proto.shape.IsNull()) continue;
+    if (proto.local_bbox.valid) {
+      Vec3 corners[8];
+      evalInstanceWorldCorners(proto.local_bbox, inst.matrix.data(), corners);
+      double zmin = corners[0][2], zmax = corners[0][2];
+      for (int c = 1; c < 8; ++c) {
+        zmin = std::min(zmin, corners[c][2]);
+        zmax = std::max(zmax, corners[c][2]);
+      }
+      if (zmax < z_plane - 1e-3 || zmin > z_plane + 1e-3) continue;
+    }
+    if (meshed_protos.insert(inst.proto_id).second) {
+      ensurePrototypeMeshed(proto, 0.0, 0.0, large_assembly);
+    }
+    straddling.push_back(idx);
+  }
+  if (straddling.empty() || cancel_flag.load(std::memory_order_relaxed)) return;
+
+  const double* vm = options.view_matrix.data();
+  std::vector<std::vector<RawCutSeg2D>> per_inst_cut(straddling.size());
+  tbb::parallel_for(
+      tbb::blocked_range<size_t>(0, straddling.size()),
+      [&](const tbb::blocked_range<size_t>& range) {
+        for (size_t si = range.begin(); si != range.end(); ++si) {
+          if (cancel_flag.load(std::memory_order_relaxed)) return;
+          const auto& inst = live.instances[straddling[si]];
+          const auto& proto = live.protos[inst.proto_id];
+          const double* m = inst.matrix.data();
+          auto& local_cuts = per_inst_cut[si];
+
+          auto intersectTri = [&](const Vec3& v0, const Vec3& v1, const Vec3& v2) {
+            Vec3 hp0{}, hp1{};
+            if (!intersectTriangleWithPlane(v0, v1, v2, plane_origin, plane_normal, hp0, hp1)) {
+              return;
+            }
+            const Vec3 p0 = transformPoint(vm, hp0[0], hp0[1], hp0[2]);
+            const Vec3 p1 = transformPoint(vm, hp1[0], hp1[1], hp1[2]);
+            local_cuts.push_back({{p0[0], p0[1]}, {p1[0], p1[1]}});
+          };
+
+          try {
+            for (TopExp_Explorer exp(proto.shape, TopAbs_FACE); exp.More(); exp.Next()) {
+              const TopoDS_Face face = TopoDS::Face(exp.Current());
+              try {
+                TopLoc_Location face_loc;
+                const auto tri = BRep_Tool::Triangulation(face, face_loc);
+                if (!tri.IsNull() && tri->NbTriangles() > 0 && tri->NbNodes() > 0) {
+                  const gp_Trsf face_trsf = face_loc.Transformation();
+                  const Standard_Integer nb_tris = tri->NbTriangles();
+                  const Standard_Integer nb_nodes = tri->NbNodes();
+                  for (Standard_Integer ti = 1; ti <= nb_tris; ++ti) {
+                    Standard_Integer i1 = 0, i2 = 0, i3 = 0;
+                    tri->Triangle(ti).Get(i1, i2, i3);
+                    if (i1 < 1 || i1 > nb_nodes || i2 < 1 || i2 > nb_nodes ||
+                        i3 < 1 || i3 > nb_nodes) {
+                      continue;
+                    }
+                    const gp_Pnt p1 = tri->Node(i1).Transformed(face_trsf);
+                    const gp_Pnt p2 = tri->Node(i2).Transformed(face_trsf);
+                    const gp_Pnt p3 = tri->Node(i3).Transformed(face_trsf);
+                    intersectTri(transformPoint(m, p1.X(), p1.Y(), p1.Z()),
+                                 transformPoint(m, p2.X(), p2.Y(), p2.Z()),
+                                 transformPoint(m, p3.X(), p3.Y(), p3.Z()));
+                  }
+                } else {
+                  std::vector<std::array<gp_Pnt, 3>> fb_tris;
+                  extractFaceFallbackTriangles(face, fb_tris);
+                  for (const auto& ft : fb_tris) {
+                    intersectTri(transformPoint(m, ft[0].X(), ft[0].Y(), ft[0].Z()),
+                                 transformPoint(m, ft[1].X(), ft[1].Y(), ft[1].Z()),
+                                 transformPoint(m, ft[2].X(), ft[2].Y(), ft[2].Z()));
+                  }
+                }
+              } catch (const Standard_Failure&) {
+                continue;
+              }
+            }
+          } catch (const Standard_Failure&) {
+            continue;
+          }
+        }
+      });
+
+  if (cancel_flag.load(std::memory_order_relaxed)) return;
+
+  std::map<std::pair<uint32_t, uint32_t>, std::vector<RawCutSeg2D>> cut_groups;
+  for (size_t si = 0; si < straddling.size(); ++si) {
+    if (per_inst_cut[si].empty()) continue;
+    const auto& inst = live.instances[straddling[si]];
+    auto& grp = cut_groups[{inst.node_id, inst.rgba}];
+    grp.insert(grp.end(), per_inst_cut[si].begin(), per_inst_cut[si].end());
+  }
+  if (cut_groups.empty()) return;
+
+  out_cut_loops = stitchCutLoops(cut_groups);
+  const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                          !options.break_view.intervals.empty());
+  if (!has_break && options.detail_clip.enabled && options.detail_clip.radius_mm > 1e-6 &&
+      !out_cut_loops.empty()) {
+    const double dcx = options.detail_clip.center_x_mm;
+    const double dcy = options.detail_clip.center_y_mm;
+    const double r = options.detail_clip.radius_mm;
+    std::vector<CutSectionLoop> kept;
+    kept.reserve(out_cut_loops.size());
+    for (auto& loop : out_cut_loops) {
+      if (loop.points.empty()) continue;
+      double lminx = loop.points[0][0], lmaxx = loop.points[0][0];
+      double lminy = loop.points[0][1], lmaxy = loop.points[0][1];
+      for (const auto& p : loop.points) {
+        lminx = std::min(lminx, p[0]);
+        lmaxx = std::max(lmaxx, p[0]);
+        lminy = std::min(lminy, p[1]);
+        lmaxy = std::max(lmaxy, p[1]);
+      }
+      if (lmaxx >= dcx - r && lminx <= dcx + r && lmaxy >= dcy - r && lminy <= dcy + r) {
+        kept.push_back(std::move(loop));
+      }
+    }
+    out_cut_loops.swap(kept);
+  }
+  out_cut_loops_json = serializeCutLoopsJson(out_cut_loops);
+}
+
 std::string serializeCutLoopsJson(const std::vector<CutSectionLoop>& loops) {
   if (loops.empty()) return "[]";
   constexpr size_t kMaxSerializedLoops = 2000;
   constexpr size_t kMaxSerializedVerts = 80000;
 
+  std::vector<double> areas(loops.size(), 0.0);
   std::vector<size_t> order(loops.size());
-  for (size_t i = 0; i < loops.size(); ++i) order[i] = i;
+  for (size_t i = 0; i < loops.size(); ++i) {
+    order[i] = i;
+    areas[i] = std::abs(computePolygonArea(loops[i].points));
+  }
   std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-    return std::abs(computePolygonArea(loops[a].points)) >
-           std::abs(computePolygonArea(loops[b].points));
+    return areas[a] > areas[b];
   });
 
   nlohmann::json arr = nlohmann::json::array();
@@ -1602,40 +2126,68 @@ void dedupAndWriteEd2d(uint32_t view_id,
                        const std::filesystem::path& output_ed2d_path,
                        ProjectionResult& result,
                        double elapsed_ms) {
-  std::unordered_set<DedupSegKey, DedupSegKeyHash> seen;
-  seen.reserve(segments.size());
+  struct SortEntry {
+    DedupSegKey key;
+    size_t idx;
+  };
+  std::vector<SortEntry> entries;
+  entries.reserve(segments.size());
+  for (size_t i = 0; i < segments.size(); ++i) {
+    const auto& s = segments[i];
+    const double dx = s.x1 - s.x0;
+    const double dy = s.y1 - s.y0;
+    if ((dx * dx + dy * dy) < 1e-4) continue;
+    entries.push_back({makeDedupKey(s), i});
+  }
 
-  std::vector<format::Segment2DRecord> deduped;
-  deduped.reserve(segments.size());
+  std::sort(entries.begin(), entries.end(), [](const SortEntry& a, const SortEntry& b) {
+    if (a.key.x0 != b.key.x0) return a.key.x0 < b.key.x0;
+    if (a.key.y0 != b.key.y0) return a.key.y0 < b.key.y0;
+    if (a.key.x1 != b.key.x1) return a.key.x1 < b.key.x1;
+    if (a.key.y1 != b.key.y1) return a.key.y1 < b.key.y1;
+    if (a.key.style_low != b.key.style_low) return a.key.style_low < b.key.style_low;
+    return a.idx < b.idx;
+  });
+
+  std::vector<size_t> kept_hidden;
+  std::vector<size_t> kept_visible;
+  std::vector<size_t> kept_section;
+  kept_hidden.reserve(entries.size() / 4 + 16);
+  kept_visible.reserve(entries.size());
+  kept_section.reserve(entries.size() / 8 + 16);
 
   double min_x = std::numeric_limits<double>::infinity();
   double min_y = std::numeric_limits<double>::infinity();
   double max_x = -std::numeric_limits<double>::infinity();
   double max_y = -std::numeric_limits<double>::infinity();
 
-  for (const auto& s : segments) {
-    const double dx = s.x1 - s.x0;
-    const double dy = s.y1 - s.y0;
-    if ((dx * dx + dy * dy) < 1e-4) continue;
-    if (!seen.insert(makeDedupKey(s)).second) continue;
-
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (i > 0 && entries[i].key == entries[i - 1].key) continue;
+    const size_t orig_idx = entries[i].idx;
+    const auto& s = segments[orig_idx];
     min_x = std::min({min_x, s.x0, s.x1});
     min_y = std::min({min_y, s.y0, s.y1});
     max_x = std::max({max_x, s.x0, s.x1});
     max_y = std::max({max_y, s.y0, s.y1});
-    deduped.push_back(s);
+    if ((s.style_flags & format::kStyleFlagHidden) != 0) {
+      kept_hidden.push_back(orig_idx);
+    } else if ((s.style_flags & format::kStyleFlagSectionCut) != 0) {
+      kept_section.push_back(orig_idx);
+    } else {
+      kept_visible.push_back(orig_idx);
+    }
   }
 
-  // Draw order: hidden edges first, visible edges next, section-cut edges on top so solid lines always paint cleanly over coincident dashes
-  std::stable_sort(deduped.begin(), deduped.end(),
-                   [](const format::Segment2DRecord& a, const format::Segment2DRecord& b) {
-                     const bool ah = (a.style_flags & format::kStyleFlagHidden) != 0;
-                     const bool bh = (b.style_flags & format::kStyleFlagHidden) != 0;
-                     if (ah != bh) return ah;
-                     const bool as = (a.style_flags & format::kStyleFlagSectionCut) != 0;
-                     const bool bs = (b.style_flags & format::kStyleFlagSectionCut) != 0;
-                     return !as && bs;
-                   });
+  // Deterministic draw order: hidden first, visible next, section-cut on top
+  std::sort(kept_hidden.begin(), kept_hidden.end());
+  std::sort(kept_visible.begin(), kept_visible.end());
+  std::sort(kept_section.begin(), kept_section.end());
+
+  std::vector<format::Segment2DRecord> deduped;
+  deduped.reserve(kept_hidden.size() + kept_visible.size() + kept_section.size());
+  for (size_t idx : kept_hidden) deduped.push_back(segments[idx]);
+  for (size_t idx : kept_visible) deduped.push_back(segments[idx]);
+  for (size_t idx : kept_section) deduped.push_back(segments[idx]);
 
   if (deduped.empty()) {
     min_x = min_y = max_x = max_y = 0.0;
@@ -1657,7 +2209,7 @@ void dedupAndWriteEd2d(uint32_t view_id,
   if (output_ed2d_path.has_parent_path()) {
     std::filesystem::create_directories(output_ed2d_path.parent_path(), ec);
   }
-  const std::filesystem::path tmp_path = output_ed2d_path.string() + ".tmp";
+  const std::filesystem::path tmp_path = makeUniqueTempPath(output_ed2d_path);
 
   {
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
@@ -1751,42 +2303,47 @@ void clipPoly3DHalfSpace(std::vector<Vec3>& poly,
   poly.swap(out);
 }
 
-// Sutherland-Hodgman clip a 2D+Z triangle against a regular 24-gon circumscribed around (cx, cy) with radius R
-void clipPoly2DCircleApprox(std::vector<Vec3>& poly, double cx, double cy, double r) {
+// Sutherland-Hodgman clip a 2D+Z polygon against a regular 24-gon circumscribed around (cx, cy) with radius R
+int clipPoly2DCircleApproxStack(Vec3 buf[2][32], int n, double cx, double cy, double r, int& out_slot) {
   constexpr int kSides = 24;
   constexpr double kPi = 3.14159265358979323846;
   const double apothem = r;
-  for (int i = 0; i < kSides && poly.size() >= 3; ++i) {
+  int cur_slot = 0;
+  for (int i = 0; i < kSides && n >= 3; ++i) {
     const double ang = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(kSides);
     const double nx = -std::cos(ang);
     const double ny = -std::sin(ang);
     const double px = cx + apothem * std::cos(ang);
     const double py = cy + apothem * std::sin(ang);
 
-    std::vector<Vec3> out;
-    out.reserve(poly.size() + 2);
-    Vec3 prev = poly.back();
+    const int nxt_slot = 1 - cur_slot;
+    int out_n = 0;
+    Vec3 prev = buf[cur_slot][n - 1];
     double prev_d = (prev[0] - px) * nx + (prev[1] - py) * ny;
     bool prev_in = prev_d >= -1e-7;
-    for (const auto& cur : poly) {
+    for (int k = 0; k < n; ++k) {
+      const Vec3& cur = buf[cur_slot][k];
       const double cur_d = (cur[0] - px) * nx + (cur[1] - py) * ny;
       const bool cur_in = cur_d >= -1e-7;
-      if (cur_in != prev_in) {
+      if (cur_in != prev_in && out_n < 32) {
         const double denom = prev_d - cur_d;
         const double t = std::abs(denom) > 1e-12 ? std::clamp(prev_d / denom, 0.0, 1.0) : 0.0;
-        out.push_back({
+        buf[nxt_slot][out_n++] = {
             prev[0] + t * (cur[0] - prev[0]),
             prev[1] + t * (cur[1] - prev[1]),
             prev[2] + t * (cur[2] - prev[2]),
-        });
+        };
       }
-      if (cur_in) out.push_back(cur);
+      if (cur_in && out_n < 32) buf[nxt_slot][out_n++] = cur;
       prev = cur;
       prev_d = cur_d;
       prev_in = cur_in;
     }
-    poly.swap(out);
+    cur_slot = nxt_slot;
+    n = out_n;
   }
+  out_slot = cur_slot;
+  return n;
 }
 
 uint32_t applyMatteLighting(uint32_t base_rgba, const Vec3& v0, const Vec3& v1, const Vec3& v2) {
@@ -1830,6 +2387,7 @@ void clipTrianglesDetailCircle(std::vector<RawShadeTri>& tris,
 
   std::vector<RawShadeTri> out;
   out.reserve(tris.size());
+  Vec3 buf[2][32];
   for (const auto& t : tris) {
     const double tminx = std::min({t.x0, t.x1, t.x2});
     const double tmaxx = std::max({t.x0, t.x1, t.x2});
@@ -1845,16 +2403,15 @@ void clipTrianglesDetailCircle(std::vector<RawShadeTri>& tris,
       out.push_back(t);
       continue;
     }
-    std::vector<Vec3> poly{
-        {t.x0, t.y0, t.z0},
-        {t.x1, t.y1, t.z1},
-        {t.x2, t.y2, t.z2},
-    };
-    clipPoly2DCircleApprox(poly, cx, cy, r);
-    for (size_t k = 1; k + 1 < poly.size(); ++k) {
-      const auto& a = poly[0];
-      const auto& b = poly[k];
-      const auto& c = poly[k + 1];
+    buf[0][0] = {t.x0, t.y0, t.z0};
+    buf[0][1] = {t.x1, t.y1, t.z1};
+    buf[0][2] = {t.x2, t.y2, t.z2};
+    int out_slot = 0;
+    const int n = clipPoly2DCircleApproxStack(buf, 3, cx, cy, r, out_slot);
+    for (int k = 1; k + 1 < n; ++k) {
+      const auto& a = buf[out_slot][0];
+      const auto& b = buf[out_slot][k];
+      const auto& c = buf[out_slot][k + 1];
       const double area2 =
           std::abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]));
       if (area2 < 1e-4) continue;
@@ -1868,82 +2425,40 @@ void clipTrianglesDetailCircle(std::vector<RawShadeTri>& tris,
 void applyBreakViewCompressionToTriangles(std::vector<RawShadeTri>& tris,
                                           const BreakViewParams& brk) {
   if (brk.axis == BreakAxis::None || brk.intervals.empty() || tris.empty()) return;
-
-  std::vector<BreakInterval> intervals;
-  intervals.reserve(brk.intervals.size());
-  for (const auto& iv : brk.intervals) {
-    if (std::isfinite(iv.start_mm) && std::isfinite(iv.end_mm) &&
-        iv.end_mm > iv.start_mm + 1e-6) {
-      intervals.push_back(iv);
-    }
-  }
-  if (intervals.empty()) return;
-
-  std::sort(intervals.begin(), intervals.end(),
-            [](const BreakInterval& a, const BreakInterval& b) {
-              return a.start_mm < b.start_mm;
-            });
-
-  std::vector<BreakInterval> merged;
-  for (const auto& iv : intervals) {
-    if (merged.empty() || iv.start_mm > merged.back().end_mm) {
-      merged.push_back(iv);
-    } else {
-      merged.back().end_mm = std::max(merged.back().end_mm, iv.end_mm);
-    }
-  }
-
-  struct Band {
-    double lo;
-    double hi;
-    double shift;
-  };
-  const double gap = std::max(0.0, brk.gap_mm);
-  const double neg_inf = -std::numeric_limits<double>::infinity();
-  const double pos_inf = std::numeric_limits<double>::infinity();
-  std::vector<Band> bands;
-  bands.reserve(merged.size() + 1);
-
-  double cur_lo = neg_inf;
-  double cum_shift = 0.0;
-  for (const auto& iv : merged) {
-    bands.push_back({cur_lo, iv.start_mm, cum_shift});
-    cur_lo = iv.end_mm;
-    const double eff_gap = std::min(gap, iv.end_mm - iv.start_mm);
-    cum_shift += (iv.end_mm - iv.start_mm) - eff_gap;
-  }
-  bands.push_back({cur_lo, pos_inf, cum_shift});
+  const std::vector<BreakBand> bands = buildBreakBands(brk);
+  if (bands.empty()) return;
 
   const int axis_idx = (brk.axis == BreakAxis::X) ? 0 : 1;
 
-  auto clipBand = [&](std::vector<Vec3>& poly, double bound, bool keep_greater) {
-    if (poly.empty()) return;
-    std::vector<Vec3> res;
-    res.reserve(poly.size() + 2);
+  auto clipBand = [&](const Vec3* src, int src_n, Vec3* dst, double bound, bool keep_greater) -> int {
+    if (src_n <= 0) return 0;
+    int out_n = 0;
     const auto eval = [&](const Vec3& p) -> double {
       return keep_greater ? (p[axis_idx] - bound) : (bound - p[axis_idx]);
     };
-    Vec3 prev = poly.back();
+    Vec3 prev = src[src_n - 1];
     double prev_d = eval(prev);
     bool prev_in = prev_d >= -1e-7;
-    for (const auto& cur : poly) {
+    for (int i = 0; i < src_n; ++i) {
+      const Vec3& cur = src[i];
       const double cur_d = eval(cur);
       const bool cur_in = cur_d >= -1e-7;
-      if (cur_in != prev_in) {
+      if (cur_in != prev_in && out_n < 32) {
         const double denom = prev_d - cur_d;
         const double t = std::abs(denom) > 1e-12 ? std::clamp(prev_d / denom, 0.0, 1.0) : 0.0;
-        res.push_back(add3(prev, scale3(sub3(cur, prev), t)));
+        dst[out_n++] = add3(prev, scale3(sub3(cur, prev), t));
       }
-      if (cur_in) res.push_back(cur);
+      if (cur_in && out_n < 32) dst[out_n++] = cur;
       prev = cur;
       prev_d = cur_d;
       prev_in = cur_in;
     }
-    poly.swap(res);
+    return out_n;
   };
 
   std::vector<RawShadeTri> out;
   out.reserve(tris.size());
+  Vec3 buf[2][32];
   for (const auto& t : tris) {
     const double c0 = axis_idx == 0 ? t.x0 : t.y0;
     const double c1 = axis_idx == 0 ? t.x1 : t.y1;
@@ -1953,19 +2468,25 @@ void applyBreakViewCompressionToTriangles(std::vector<RawShadeTri>& tris,
 
     for (const auto& b : bands) {
       if (tri_max < b.lo - 1e-7 || tri_min > b.hi + 1e-7) continue;
-      std::vector<Vec3> poly{
-          {t.x0, t.y0, t.z0},
-          {t.x1, t.y1, t.z1},
-          {t.x2, t.y2, t.z2},
-      };
-      if (std::isfinite(b.lo)) clipBand(poly, b.lo, true);
-      if (std::isfinite(b.hi)) clipBand(poly, b.hi, false);
-      if (poly.size() < 3) continue;
-      for (auto& v : poly) v[axis_idx] -= b.shift;
-      for (size_t k = 1; k + 1 < poly.size(); ++k) {
-        const auto& p0 = poly[0];
-        const auto& p1 = poly[k];
-        const auto& p2 = poly[k + 1];
+      int cur_slot = 0;
+      int n = 3;
+      buf[0][0] = {t.x0, t.y0, t.z0};
+      buf[0][1] = {t.x1, t.y1, t.z1};
+      buf[0][2] = {t.x2, t.y2, t.z2};
+      if (std::isfinite(b.lo)) {
+        n = clipBand(buf[cur_slot], n, buf[1 - cur_slot], b.lo, true);
+        cur_slot = 1 - cur_slot;
+      }
+      if (n >= 3 && std::isfinite(b.hi)) {
+        n = clipBand(buf[cur_slot], n, buf[1 - cur_slot], b.hi, false);
+        cur_slot = 1 - cur_slot;
+      }
+      if (n < 3) continue;
+      for (int i = 0; i < n; ++i) buf[cur_slot][i][axis_idx] -= b.shift;
+      for (int k = 1; k + 1 < n; ++k) {
+        const auto& p0 = buf[cur_slot][0];
+        const auto& p1 = buf[cur_slot][k];
+        const auto& p2 = buf[cur_slot][k + 1];
         const double area2 = std::abs(
             (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]));
         if (area2 < 1e-4) continue;
@@ -2000,7 +2521,7 @@ void buildShadedTriangles(const ProjectionOptions& options,
   }
   for (uint32_t pid : needed_protos) {
     if (cancel_flag.load(std::memory_order_relaxed)) return;
-    ensurePrototypeMeshed(scene.protos[pid].shape, 0.0, 0.0, large_assembly);
+    ensurePrototypeMeshed(scene.protos[pid], 0.0, 0.0, large_assembly);
   }
 
   const double* vm = options.view_matrix.data();
@@ -2015,6 +2536,13 @@ void buildShadedTriangles(const ProjectionOptions& options,
   // Optional true 3D section cutting planes (shared helper matching runSectionProjection)
   const auto& sec = options.section;
   const bool use_section = (sec.kind != SectionKind::None && sec.cutting_polyline.size() >= 2);
+  const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                          !options.break_view.intervals.empty());
+  const bool cull_detail = !use_section && !has_break && options.detail_clip.enabled &&
+                           options.detail_clip.radius_mm > 1e-6;
+  const double dcx = options.detail_clip.center_x_mm;
+  const double dcy = options.detail_clip.center_y_mm;
+  const double dcr = options.detail_clip.radius_mm;
   const bool sec_has_depth = sec.depth_mm > 1e-6;
   const bool is_half = (sec.kind == SectionKind::Half);
   const double sec_x_sign = sec.flip ? -1.0 : 1.0;
@@ -2071,16 +2599,34 @@ void buildShadedTriangles(const ProjectionOptions& options,
     const auto& proto = scene.protos[inst.proto_id];
     if (proto.shape.IsNull()) continue;
 
-    if (!use_section && options.z_cut.enabled && proto.local_bbox.valid) {
+    if ((!use_section && (options.z_cut.enabled || cull_detail)) && proto.local_bbox.valid) {
       Vec3 corners[8];
       evalInstanceWorldCorners(proto.local_bbox, inst.matrix.data(), corners);
-      double zmin = corners[0][2];
-      double zmax = corners[0][2];
-      for (int c = 1; c < 8; ++c) {
-        zmin = std::min(zmin, corners[c][2]);
-        zmax = std::max(zmax, corners[c][2]);
+      if (options.z_cut.enabled) {
+        double zmin = corners[0][2];
+        double zmax = corners[0][2];
+        for (int c = 1; c < 8; ++c) {
+          zmin = std::min(zmin, corners[c][2]);
+          zmax = std::max(zmax, corners[c][2]);
+        }
+        if (zmax < options.z_cut.z_min_mm || zmin > options.z_cut.z_max_mm) continue;
       }
-      if (zmax < options.z_cut.z_min_mm || zmin > options.z_cut.z_max_mm) continue;
+      if (cull_detail) {
+        double pminx = std::numeric_limits<double>::infinity();
+        double pmaxx = -std::numeric_limits<double>::infinity();
+        double pminy = std::numeric_limits<double>::infinity();
+        double pmaxy = -std::numeric_limits<double>::infinity();
+        for (int c = 0; c < 8; ++c) {
+          const Vec3 vp = xform(vm, corners[c][0], corners[c][1], corners[c][2]);
+          pminx = std::min(pminx, vp[0]);
+          pmaxx = std::max(pmaxx, vp[0]);
+          pminy = std::min(pminy, vp[1]);
+          pmaxy = std::max(pmaxy, vp[1]);
+        }
+        if (pmaxx < dcx - dcr || pminx > dcx + dcr || pmaxy < dcy - dcr || pminy > dcy + dcr) {
+          continue;
+        }
+      }
     }
 
     if (use_section && !sec_planes.empty() &&
@@ -2353,6 +2899,15 @@ void extractCurvedSilhouettes(
   }
   const bool is_multi_seg = sec_planes.size() > 1;
 
+  const bool has_break = (options.break_view.axis != BreakAxis::None &&
+                          !options.break_view.intervals.empty());
+  const bool cull_detail = !use_section && !has_break && options.detail_clip.enabled &&
+                           options.detail_clip.radius_mm > 1e-6;
+  const double dcx = options.detail_clip.center_x_mm;
+  const double dcy = options.detail_clip.center_y_mm;
+  const double dcr = options.detail_clip.radius_mm;
+  const double* vm = options.view_matrix.data();
+
   // Gather active visible instances and their unique prototypes
   std::vector<size_t> active_indices;
   active_indices.reserve(only_instance_indices ? only_instance_indices->size()
@@ -2364,17 +2919,36 @@ void extractCurvedSilhouettes(
     if (hidden_set.count(inst.node_id) > 0 || inst.proto_id >= scene.protos.size()) continue;
     const auto& proto = scene.protos[inst.proto_id];
     if (proto.shape.IsNull()) continue;
+    if (proto.curved_checked && !proto.has_curved_faces) continue;
 
-    if (!use_section && options.z_cut.enabled && proto.local_bbox.valid) {
+    if ((!use_section && (options.z_cut.enabled || cull_detail)) && proto.local_bbox.valid) {
       Vec3 corners[8];
       evalInstanceWorldCorners(proto.local_bbox, inst.matrix.data(), corners);
-      double zmin = corners[0][2];
-      double zmax = corners[0][2];
-      for (int c = 1; c < 8; ++c) {
-        zmin = std::min(zmin, corners[c][2]);
-        zmax = std::max(zmax, corners[c][2]);
+      if (options.z_cut.enabled) {
+        double zmin = corners[0][2];
+        double zmax = corners[0][2];
+        for (int c = 1; c < 8; ++c) {
+          zmin = std::min(zmin, corners[c][2]);
+          zmax = std::max(zmax, corners[c][2]);
+        }
+        if (zmax < options.z_cut.z_min_mm || zmin > options.z_cut.z_max_mm) continue;
       }
-      if (zmax < options.z_cut.z_min_mm || zmin > options.z_cut.z_max_mm) continue;
+      if (cull_detail) {
+        double pminx = std::numeric_limits<double>::infinity();
+        double pmaxx = -std::numeric_limits<double>::infinity();
+        double pminy = std::numeric_limits<double>::infinity();
+        double pmaxy = -std::numeric_limits<double>::infinity();
+        for (int c = 0; c < 8; ++c) {
+          const Vec3 vp = transformPoint(vm, corners[c][0], corners[c][1], corners[c][2]);
+          pminx = std::min(pminx, vp[0]);
+          pmaxx = std::max(pmaxx, vp[0]);
+          pminy = std::min(pminy, vp[1]);
+          pmaxy = std::max(pmaxy, vp[1]);
+        }
+        if (pmaxx < dcx - dcr || pminx > dcx + dcr || pmaxy < dcy - dcr || pminy > dcy + dcr) {
+          continue;
+        }
+      }
     }
 
     if (use_section && !sec_planes.empty() &&
@@ -2391,7 +2965,7 @@ void extractCurvedSilhouettes(
   std::vector<uint32_t> proto_list(needed_protos.begin(), needed_protos.end());
   for (uint32_t pid : proto_list) {
     if (cancel_flag.load(std::memory_order_relaxed)) return;
-    ensurePrototypeMeshed(scene.protos[pid].shape, 0.0, 0.0, large_assembly);
+    ensurePrototypeMeshed(scene.protos[pid], 0.0, 0.0, large_assembly);
   }
 
   struct CurvedProtoMesh {
@@ -2404,127 +2978,181 @@ void extractCurvedSilhouettes(
     int64_t x = 0;
     int64_t y = 0;
     int64_t z = 0;
+    bool operator<(const WeldKey& o) const {
+      if (x != o.x) return x < o.x;
+      if (y != o.y) return y < o.y;
+      return z < o.z;
+    }
     bool operator==(const WeldKey& o) const {
       return x == o.x && y == o.y && z == o.z;
     }
   };
-  struct WeldKeyHash {
-    size_t operator()(const WeldKey& k) const {
-      size_t h = std::hash<int64_t>{}(k.x);
-      h ^= std::hash<int64_t>{}(k.y) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-      h ^= std::hash<int64_t>{}(k.z) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
-      return h;
+
+  // Reuse cached smooth angle-weighted curved-surface meshes or build missing ones in parallel
+  std::vector<std::shared_ptr<CurvedProtoMesh>> proto_meshes(proto_list.size());
+  std::vector<size_t> missing_proto_indices;
+  missing_proto_indices.reserve(proto_list.size());
+  for (size_t i = 0; i < proto_list.size(); ++i) {
+    const auto& proto = scene.protos[proto_list[i]];
+    if (proto.cached_curved_mesh) {
+      proto_meshes[i] = std::static_pointer_cast<CurvedProtoMesh>(proto.cached_curved_mesh);
+    } else {
+      missing_proto_indices.push_back(i);
     }
-  };
+  }
 
-  // Build smooth angle-weighted curved-surface meshes per unique prototype in parallel
-  std::vector<CurvedProtoMesh> proto_meshes(proto_list.size());
-  tbb::parallel_for(
-      tbb::blocked_range<size_t>(0, proto_list.size()),
-      [&](const tbb::blocked_range<size_t>& range) {
-        for (size_t pi = range.begin(); pi != range.end(); ++pi) {
-          if (cancel_flag.load(std::memory_order_relaxed)) return;
-          const auto& proto = scene.protos[proto_list[pi]];
-          auto& mesh = proto_meshes[pi];
-          std::unordered_map<WeldKey, std::vector<uint32_t>, WeldKeyHash> weld_map;
+  if (!missing_proto_indices.empty()) {
+    tbb::parallel_for(
+        tbb::blocked_range<size_t>(0, missing_proto_indices.size()),
+        [&](const tbb::blocked_range<size_t>& range) {
+          for (size_t mi = range.begin(); mi != range.end(); ++mi) {
+            if (cancel_flag.load(std::memory_order_relaxed)) return;
+            const size_t pi = missing_proto_indices[mi];
+            const auto& proto = scene.protos[proto_list[pi]];
+            auto mesh = std::make_shared<CurvedProtoMesh>();
 
-          auto weldVertex = [&](const Vec3& p, const Vec3& tri_n, double angle) -> uint32_t {
-            const WeldKey key{
-                static_cast<int64_t>(std::llround(p[0] * 100.0)),
-                static_cast<int64_t>(std::llround(p[1] * 100.0)),
-                static_cast<int64_t>(std::llround(p[2] * 100.0)),
+            struct RawCorner {
+              WeldKey key;
+              uint32_t tri_idx;
+              uint8_t corner;
+              Vec3 pos;
+              Vec3 tri_n;
+              double angle;
             };
-            auto& bucket = weld_map[key];
-            for (uint32_t vid : bucket) {
-              const Vec3 unit_acc = normalize3(mesh.normals[vid], tri_n);
-              if (dot3(tri_n, unit_acc) > 0.5) {
-                mesh.normals[vid] = add3(mesh.normals[vid], scale3(tri_n, angle));
-                return vid;
-              }
-            }
-            const uint32_t vid = static_cast<uint32_t>(mesh.positions.size());
-            mesh.positions.push_back(p);
-            mesh.normals.push_back(scale3(tri_n, angle));
-            bucket.push_back(vid);
-            return vid;
-          };
+            std::vector<RawCorner> corners;
+            size_t tri_count = 0;
 
-          try {
-            for (TopExp_Explorer exp(proto.shape, TopAbs_FACE); exp.More(); exp.Next()) {
-              const TopoDS_Face face = TopoDS::Face(exp.Current());
-              try {
-                BRepAdaptor_Surface surf(face, Standard_False);
-                if (surf.GetType() == GeomAbs_Plane) continue;
+            try {
+              for (TopExp_Explorer exp(proto.shape, TopAbs_FACE); exp.More(); exp.Next()) {
+                const TopoDS_Face face = TopoDS::Face(exp.Current());
+                try {
+                  BRepAdaptor_Surface surf(face, Standard_False);
+                  if (surf.GetType() == GeomAbs_Plane) continue;
 
-                TopLoc_Location face_loc;
-                const auto tri = BRep_Tool::Triangulation(face, face_loc);
-                if (tri.IsNull() || tri->NbTriangles() == 0 || tri->NbNodes() == 0) continue;
+                  TopLoc_Location face_loc;
+                  const auto tri = BRep_Tool::Triangulation(face, face_loc);
+                  if (tri.IsNull() || tri->NbTriangles() == 0 || tri->NbNodes() == 0) continue;
 
-                const gp_Trsf face_trsf = face_loc.Transformation();
-                const bool reversed = (face.Orientation() == TopAbs_REVERSED);
-                const Standard_Integer n_tri = tri->NbTriangles();
-                const Standard_Integer n_nodes = tri->NbNodes();
+                  const gp_Trsf face_trsf = face_loc.Transformation();
+                  const bool reversed = (face.Orientation() == TopAbs_REVERSED);
+                  const Standard_Integer n_tri = tri->NbTriangles();
+                  const Standard_Integer n_nodes = tri->NbNodes();
 
-                for (Standard_Integer t = 1; t <= n_tri; ++t) {
-                  Standard_Integer n1 = 0, n2 = 0, n3 = 0;
-                  tri->Triangle(t).Get(n1, n2, n3);
-                  if (reversed) std::swap(n2, n3);
-                  if (n1 < 1 || n1 > n_nodes || n2 < 1 || n2 > n_nodes || n3 < 1 || n3 > n_nodes) {
-                    continue;
+                  for (Standard_Integer t = 1; t <= n_tri; ++t) {
+                    Standard_Integer n1 = 0, n2 = 0, n3 = 0;
+                    tri->Triangle(t).Get(n1, n2, n3);
+                    if (reversed) std::swap(n2, n3);
+                    if (n1 < 1 || n1 > n_nodes || n2 < 1 || n2 > n_nodes || n3 < 1 || n3 > n_nodes) {
+                      continue;
+                    }
+                    const gp_Pnt gp0 = tri->Node(n1).Transformed(face_trsf);
+                    const gp_Pnt gp1 = tri->Node(n2).Transformed(face_trsf);
+                    const gp_Pnt gp2 = tri->Node(n3).Transformed(face_trsf);
+                    const Vec3 p0{gp0.X(), gp0.Y(), gp0.Z()};
+                    const Vec3 p1{gp1.X(), gp1.Y(), gp1.Z()};
+                    const Vec3 p2{gp2.X(), gp2.Y(), gp2.Z()};
+
+                    const Vec3 e01 = sub3(p1, p0);
+                    const Vec3 e02 = sub3(p2, p0);
+                    const Vec3 raw_n = cross3(e01, e02);
+                    const double nlen = norm3(raw_n);
+                    if (nlen < 1e-9) continue;
+                    const Vec3 tri_n = scale3(raw_n, 1.0 / nlen);
+
+                    const Vec3 u01 = normalize3(e01, {1.0, 0.0, 0.0});
+                    const Vec3 u02 = normalize3(e02, {0.0, 1.0, 0.0});
+                    const Vec3 u12 = normalize3(sub3(p2, p1), {0.0, 1.0, 0.0});
+                    const double a0 = std::acos(std::clamp(dot3(u01, u02), -1.0, 1.0));
+                    const double a1 = std::acos(std::clamp(dot3(scale3(u01, -1.0), u12), -1.0, 1.0));
+                    const double a2 = std::max(0.0, 3.14159265358979323846 - a0 - a1);
+
+                    const uint32_t ti = static_cast<uint32_t>(tri_count++);
+                    auto pushCorner = [&](uint8_t c, const Vec3& p, double ang) {
+                      const WeldKey key{
+                          static_cast<int64_t>(std::llround(p[0] * 100.0)),
+                          static_cast<int64_t>(std::llround(p[1] * 100.0)),
+                          static_cast<int64_t>(std::llround(p[2] * 100.0)),
+                      };
+                      corners.push_back({key, ti, c, p, tri_n, std::max(ang, 1e-6)});
+                    };
+                    pushCorner(0, p0, a0);
+                    pushCorner(1, p1, a1);
+                    pushCorner(2, p2, a2);
                   }
-                  const gp_Pnt gp0 = tri->Node(n1).Transformed(face_trsf);
-                  const gp_Pnt gp1 = tri->Node(n2).Transformed(face_trsf);
-                  const gp_Pnt gp2 = tri->Node(n3).Transformed(face_trsf);
-                  const Vec3 p0{gp0.X(), gp0.Y(), gp0.Z()};
-                  const Vec3 p1{gp1.X(), gp1.Y(), gp1.Z()};
-                  const Vec3 p2{gp2.X(), gp2.Y(), gp2.Z()};
-
-                  const Vec3 e01 = sub3(p1, p0);
-                  const Vec3 e02 = sub3(p2, p0);
-                  const Vec3 raw_n = cross3(e01, e02);
-                  const double nlen = norm3(raw_n);
-                  if (nlen < 1e-9) continue;
-                  const Vec3 tri_n = scale3(raw_n, 1.0 / nlen);
-
-                  const Vec3 u01 = normalize3(e01, {1.0, 0.0, 0.0});
-                  const Vec3 u02 = normalize3(e02, {0.0, 1.0, 0.0});
-                  const Vec3 u12 = normalize3(sub3(p2, p1), {0.0, 1.0, 0.0});
-                  const double a0 = std::acos(std::clamp(dot3(u01, u02), -1.0, 1.0));
-                  const double a1 = std::acos(std::clamp(dot3(scale3(u01, -1.0), u12), -1.0, 1.0));
-                  const double a2 = std::max(0.0, 3.14159265358979323846 - a0 - a1);
-
-                  const uint32_t v0 = weldVertex(p0, tri_n, std::max(a0, 1e-6));
-                  const uint32_t v1 = weldVertex(p1, tri_n, std::max(a1, 1e-6));
-                  const uint32_t v2 = weldVertex(p2, tri_n, std::max(a2, 1e-6));
-                  mesh.tris.push_back({v0, v1, v2});
+                } catch (const Standard_Failure&) {
+                  continue;
                 }
-              } catch (const Standard_Failure&) {
-                continue;
+              }
+            } catch (const Standard_Failure&) {
+              corners.clear();
+              tri_count = 0;
+            }
+
+            if (tri_count > 0) {
+              std::vector<size_t> order(corners.size());
+              for (size_t k = 0; k < corners.size(); ++k) order[k] = k;
+              std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return corners[a].key < corners[b].key;
+              });
+
+              mesh->tris.resize(tri_count);
+              mesh->positions.reserve(corners.size() / 3 + 16);
+              mesh->normals.reserve(corners.size() / 3 + 16);
+
+              std::vector<uint32_t> bucket;
+              size_t pos = 0;
+              while (pos < order.size()) {
+                const WeldKey cur_key = corners[order[pos]].key;
+                bucket.clear();
+                while (pos < order.size() && corners[order[pos]].key == cur_key) {
+                  const auto& rc = corners[order[pos]];
+                  uint32_t chosen = UINT32_MAX;
+                  for (uint32_t vid : bucket) {
+                    const Vec3 unit_acc = normalize3(mesh->normals[vid], rc.tri_n);
+                    if (dot3(rc.tri_n, unit_acc) > 0.5) {
+                      mesh->normals[vid] = add3(mesh->normals[vid], scale3(rc.tri_n, rc.angle));
+                      chosen = vid;
+                      break;
+                    }
+                  }
+                  if (chosen == UINT32_MAX) {
+                    chosen = static_cast<uint32_t>(mesh->positions.size());
+                    mesh->positions.push_back(rc.pos);
+                    mesh->normals.push_back(scale3(rc.tri_n, rc.angle));
+                    bucket.push_back(chosen);
+                  }
+                  mesh->tris[rc.tri_idx][rc.corner] = chosen;
+                  ++pos;
+                }
+              }
+
+              for (auto& n : mesh->normals) {
+                const double len = norm3(n);
+                if (len > 1e-12) {
+                  n = scale3(n, 1.0 / len);
+                } else {
+                  n = {0.0, 0.0, 0.0};
+                }
               }
             }
-          } catch (const Standard_Failure&) {
-            mesh.positions.clear();
-            mesh.normals.clear();
-            mesh.tris.clear();
+            proto_meshes[pi] = std::move(mesh);
           }
+        });
 
-          for (auto& n : mesh.normals) {
-            const double len = norm3(n);
-            if (len > 1e-12) {
-              n = scale3(n, 1.0 / len);
-            } else {
-              n = {0.0, 0.0, 0.0};
-            }
-          }
-        }
-      });
+    if (cancel_flag.load(std::memory_order_relaxed)) return;
+    for (size_t pi : missing_proto_indices) {
+      if (proto_meshes[pi]) {
+        scene.protos[proto_list[pi]].cached_curved_mesh = proto_meshes[pi];
+      }
+    }
+  }
 
   if (cancel_flag.load(std::memory_order_relaxed)) return;
 
   std::unordered_map<uint32_t, size_t> proto_to_mesh_idx;
   proto_to_mesh_idx.reserve(proto_list.size());
   for (size_t i = 0; i < proto_list.size(); ++i) {
-    if (!proto_meshes[i].tris.empty()) {
+    if (proto_meshes[i] && !proto_meshes[i]->tris.empty()) {
       proto_to_mesh_idx[proto_list[i]] = i;
     }
   }
@@ -2611,24 +3239,24 @@ void extractCurvedSilhouettes(
     return true;
   };
 
-  const double* vm = options.view_matrix.data();
   const Vec3 normal_view_w = normalize3({vm[8], vm[9], vm[10]}, {0.0, 0.0, 1.0});
 
   std::vector<std::vector<SegmentWithZ>> per_active(active_indices.size());
   tbb::parallel_for(
       tbb::blocked_range<size_t>(0, active_indices.size()),
       [&](const tbb::blocked_range<size_t>& range) {
+        thread_local std::vector<double> f;
         for (size_t ai = range.begin(); ai != range.end(); ++ai) {
           if (cancel_flag.load(std::memory_order_relaxed)) return;
           const auto& inst = scene.instances[active_indices[ai]];
           auto mit = proto_to_mesh_idx.find(inst.proto_id);
           if (mit == proto_to_mesh_idx.end()) continue;
-          const auto& mesh = proto_meshes[mit->second];
+          const auto& mesh = *proto_meshes[mit->second];
           auto& out_vec = per_active[ai];
 
           auto runPass = [&](const Vec3& view_w, const SectionPlaneSeg* sec_pl) {
             const Vec3 d_local = transformDirInverse(inst.matrix.data(), view_w);
-            std::vector<double> f(mesh.normals.size(), 0.0);
+            f.resize(mesh.normals.size());
             for (size_t v = 0; v < mesh.normals.size(); ++v) {
               f[v] = dot3(mesh.normals[v], d_local);
             }
@@ -2730,8 +3358,8 @@ void extractCurvedSilhouettes(
                 seg.layer_id = inst.layer_id;
                 seg.entity_id = inst.node_id;
                 seg.style_flags = format::kStyleFlagSilhouette |
-                                  (3u << format::kStyleLineweightShift) |
-                                  (cut_clipped ? format::kStyleFlagSectionCut : 0u);
+                                  (3u << format::kStyleLineweightShift);
+                (void)cut_clipped;
                 out_vec.push_back({seg, v0[2], v1[2], 0.0, 0.0});
               }
             }
@@ -2911,57 +3539,81 @@ void classifyHiddenSegmentsWithZBuffer(
     return true;
   };
 
-  for (const auto& swz : segs_with_z) {
-    const auto& s = swz.seg;
-    if ((s.style_flags & format::kStyleFlagSectionCut) != 0) {
-      out_segments.push_back(s);
-      continue;
-    }
-    const bool is_sil = (s.style_flags & format::kStyleFlagSilhouette) != 0;
-    const double len_px = std::hypot((s.x1 - s.x0) * scale, (s.y1 - s.y0) * scale);
-    const int samples = std::clamp(static_cast<int>(std::ceil(len_px / 4.0)), 3, 32);
+  const size_t n_segs = segs_with_z.size();
+  const size_t n_chunks = std::min<size_t>(std::max<size_t>(1, n_segs / 256), 128);
+  const size_t chunk_size = (n_segs + n_chunks - 1) / n_chunks;
+  std::vector<std::vector<format::Segment2DRecord>> per_chunk(n_chunks);
 
-    bool run_hidden = isSampleHidden(
-        s.x0 + 0.5 / static_cast<double>(samples) * (s.x1 - s.x0),
-        s.y0 + 0.5 / static_cast<double>(samples) * (s.y1 - s.y0),
-        swz.z0 + 0.5 / static_cast<double>(samples) * (swz.z1 - swz.z0),
-        s.entity_id,
-        is_sil);
-    int run_start = 0;
+  tbb::parallel_for(tbb::blocked_range<size_t>(0, n_chunks),
+                    [&](const tbb::blocked_range<size_t>& range) {
+                      for (size_t ci = range.begin(); ci != range.end(); ++ci) {
+                        const size_t begin = ci * chunk_size;
+                        const size_t end = std::min(n_segs, begin + chunk_size);
+                        if (begin >= end) continue;
+                        auto& chunk_out = per_chunk[ci];
+                        chunk_out.reserve((end - begin) + (end - begin) / 4);
 
-    for (int i = 1; i < samples; ++i) {
-      const double tm = (static_cast<double>(i) + 0.5) / static_cast<double>(samples);
-      const bool h = isSampleHidden(
-          s.x0 + tm * (s.x1 - s.x0),
-          s.y0 + tm * (s.y1 - s.y0),
-          swz.z0 + tm * (swz.z1 - swz.z0),
-          s.entity_id,
-          is_sil);
-      if (h != run_hidden) {
-        const double t0 = static_cast<double>(run_start) / static_cast<double>(samples);
-        const double t1 = static_cast<double>(i) / static_cast<double>(samples);
-        format::Segment2DRecord piece = s;
-        piece.x0 = s.x0 + t0 * (s.x1 - s.x0);
-        piece.y0 = s.y0 + t0 * (s.y1 - s.y0);
-        piece.x1 = s.x0 + t1 * (s.x1 - s.x0);
-        piece.y1 = s.y0 + t1 * (s.y1 - s.y0);
-        if (run_hidden) piece.style_flags |= format::kStyleFlagHidden;
-        else piece.style_flags &= ~format::kStyleFlagHidden;
-        out_segments.push_back(piece);
-        run_start = i;
-        run_hidden = h;
-      }
-    }
+                        for (size_t si = begin; si < end; ++si) {
+                          const auto& swz = segs_with_z[si];
+                          const auto& s = swz.seg;
+                          if ((s.style_flags & format::kStyleFlagSectionCut) != 0) {
+                            chunk_out.push_back(s);
+                            continue;
+                          }
+                          const bool is_sil = (s.style_flags & format::kStyleFlagSilhouette) != 0;
+                          const double len_px = std::hypot((s.x1 - s.x0) * scale, (s.y1 - s.y0) * scale);
+                          const int samples = std::clamp(static_cast<int>(std::ceil(len_px / 4.0)), 3, 32);
 
-    const double t0 = static_cast<double>(run_start) / static_cast<double>(samples);
-    format::Segment2DRecord piece = s;
-    piece.x0 = s.x0 + t0 * (s.x1 - s.x0);
-    piece.y0 = s.y0 + t0 * (s.y1 - s.y0);
-    piece.x1 = s.x1;
-    piece.y1 = s.y1;
-    if (run_hidden) piece.style_flags |= format::kStyleFlagHidden;
-    else piece.style_flags &= ~format::kStyleFlagHidden;
-    out_segments.push_back(piece);
+                          bool run_hidden = isSampleHidden(
+                              s.x0 + 0.5 / static_cast<double>(samples) * (s.x1 - s.x0),
+                              s.y0 + 0.5 / static_cast<double>(samples) * (s.y1 - s.y0),
+                              swz.z0 + 0.5 / static_cast<double>(samples) * (swz.z1 - swz.z0),
+                              s.entity_id,
+                              is_sil);
+                          int run_start = 0;
+
+                          for (int i = 1; i < samples; ++i) {
+                            const double tm = (static_cast<double>(i) + 0.5) / static_cast<double>(samples);
+                            const bool h = isSampleHidden(
+                                s.x0 + tm * (s.x1 - s.x0),
+                                s.y0 + tm * (s.y1 - s.y0),
+                                swz.z0 + tm * (swz.z1 - swz.z0),
+                                s.entity_id,
+                                is_sil);
+                            if (h != run_hidden) {
+                              const double t0 = static_cast<double>(run_start) / static_cast<double>(samples);
+                              const double t1 = static_cast<double>(i) / static_cast<double>(samples);
+                              format::Segment2DRecord piece = s;
+                              piece.x0 = s.x0 + t0 * (s.x1 - s.x0);
+                              piece.y0 = s.y0 + t0 * (s.y1 - s.y0);
+                              piece.x1 = s.x0 + t1 * (s.x1 - s.x0);
+                              piece.y1 = s.y0 + t1 * (s.y1 - s.y0);
+                              if (run_hidden) piece.style_flags |= format::kStyleFlagHidden;
+                              else piece.style_flags &= ~format::kStyleFlagHidden;
+                              chunk_out.push_back(piece);
+                              run_start = i;
+                              run_hidden = h;
+                            }
+                          }
+
+                          const double t0 = static_cast<double>(run_start) / static_cast<double>(samples);
+                          format::Segment2DRecord piece = s;
+                          piece.x0 = s.x0 + t0 * (s.x1 - s.x0);
+                          piece.y0 = s.y0 + t0 * (s.y1 - s.y0);
+                          piece.x1 = s.x1;
+                          piece.y1 = s.y1;
+                          if (run_hidden) piece.style_flags |= format::kStyleFlagHidden;
+                          else piece.style_flags &= ~format::kStyleFlagHidden;
+                          chunk_out.push_back(piece);
+                        }
+                      }
+                    });
+
+  size_t total_out = 0;
+  for (const auto& c : per_chunk) total_out += c.size();
+  out_segments.reserve(total_out);
+  for (const auto& c : per_chunk) {
+    out_segments.insert(out_segments.end(), c.begin(), c.end());
   }
 }
 
@@ -2981,18 +3633,25 @@ void writeShadedMeshFromTriangles(uint32_t view_id,
   double max_y = -std::numeric_limits<double>::infinity();
   double min_z = std::numeric_limits<double>::infinity();
   double max_z = -std::numeric_limits<double>::infinity();
-  for (const auto& t : tris) {
+  std::vector<std::pair<float, uint32_t>> order;
+  order.reserve(tris.size());
+  for (size_t i = 0; i < tris.size(); ++i) {
+    const auto& t = tris[i];
     min_x = std::min({min_x, t.x0, t.x1, t.x2});
     min_y = std::min({min_y, t.y0, t.y1, t.y2});
     max_x = std::max({max_x, t.x0, t.x1, t.x2});
     max_y = std::max({max_y, t.y0, t.y1, t.y2});
     min_z = std::min({min_z, t.z0, t.z1, t.z2});
     max_z = std::max({max_z, t.z0, t.z1, t.z2});
+    order.emplace_back(static_cast<float>(t.z_avg), static_cast<uint32_t>(i));
   }
 
-  // Painter's order: farthest (smallest view Z) first -> nearest last (for clean translucent blending)
-  std::sort(tris.begin(), tris.end(),
-            [](const RawShadeTri& a, const RawShadeTri& b) { return a.z_avg < b.z_avg; });
+  // Always preserve back-to-front painter's order (used by PDF/SVG shaded export & runtime translucency overrides)
+  // while sorting compact 8-byte index pairs instead of moving 88-byte RawShadeTri structs.
+  std::sort(order.begin(), order.end(),
+            [](const std::pair<float, uint32_t>& a, const std::pair<float, uint32_t>& b) {
+              return a.first < b.first;
+            });
 
   const double ox = 0.5 * (min_x + max_x);
   const double oy = 0.5 * (min_y + max_y);
@@ -3012,7 +3671,8 @@ void writeShadedMeshFromTriangles(uint32_t view_id,
 
   std::vector<ShadeTriRecordV2> packed;
   packed.reserve(tris.size());
-  for (const auto& t : tris) {
+  for (const auto& entry : order) {
+    const auto& t = tris[entry.second];
     packed.push_back({
         static_cast<float>(t.x0 - ox), static_cast<float>(t.y0 - oy), normZ(t.z0),
         static_cast<float>(t.x1 - ox), static_cast<float>(t.y1 - oy), normZ(t.z1),
@@ -3021,7 +3681,7 @@ void writeShadedMeshFromTriangles(uint32_t view_id,
     });
   }
 
-  const std::filesystem::path tmp_path = shade_path.string() + ".tmp";
+  const std::filesystem::path tmp_path = makeUniqueTempPath(shade_path);
   {
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) return;

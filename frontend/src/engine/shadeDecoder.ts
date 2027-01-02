@@ -53,7 +53,47 @@ export function decodeShadeBuffer(buffer: ArrayBuffer): ShadedMesh2D | null {
   const entityIds = new Uint32Array(triangleCount);
   const layerIds = new Uint32Array(triangleCount);
 
-  if (version === SHADE_VERSION_V2 && zRelF32) {
+  const isLittleEndian =
+    new Uint8Array(new Uint16Array([0x00ff]).buffer)[0] === 0xff;
+  const aligned = isLittleEndian;
+
+  if (aligned && version === SHADE_VERSION_V2 && zRelF32) {
+    const f32 = new Float32Array(buffer, SHADE_HEADER_BYTES, triangleCount * 12);
+    const u32 = new Uint32Array(buffer, SHADE_HEADER_BYTES, triangleCount * 12);
+    for (let i = 0; i < triangleCount; i++) {
+      const b = i * 12;
+      const c = i * 6;
+      const z = i * 3;
+      coordsRelF32[c + 0] = f32[b + 0];
+      coordsRelF32[c + 1] = f32[b + 1];
+      zRelF32[z + 0] = f32[b + 2];
+      coordsRelF32[c + 2] = f32[b + 3];
+      coordsRelF32[c + 3] = f32[b + 4];
+      zRelF32[z + 1] = f32[b + 5];
+      coordsRelF32[c + 4] = f32[b + 6];
+      coordsRelF32[c + 5] = f32[b + 7];
+      zRelF32[z + 2] = f32[b + 8];
+      rgba[i] = u32[b + 9];
+      entityIds[i] = u32[b + 10];
+      layerIds[i] = u32[b + 11];
+    }
+  } else if (aligned && version === SHADE_VERSION) {
+    const f32 = new Float32Array(buffer, SHADE_HEADER_BYTES, triangleCount * 9);
+    const u32 = new Uint32Array(buffer, SHADE_HEADER_BYTES, triangleCount * 9);
+    for (let i = 0; i < triangleCount; i++) {
+      const b = i * 9;
+      const c = i * 6;
+      coordsRelF32[c + 0] = f32[b + 0];
+      coordsRelF32[c + 1] = f32[b + 1];
+      coordsRelF32[c + 2] = f32[b + 2];
+      coordsRelF32[c + 3] = f32[b + 3];
+      coordsRelF32[c + 4] = f32[b + 4];
+      coordsRelF32[c + 5] = f32[b + 5];
+      rgba[i] = u32[b + 6];
+      entityIds[i] = u32[b + 7];
+      layerIds[i] = u32[b + 8];
+    }
+  } else if (version === SHADE_VERSION_V2 && zRelF32) {
     for (let i = 0; i < triangleCount; i++) {
       const base = SHADE_HEADER_BYTES + i * SHADE_TRI_RECORD_V2_BYTES;
       const c = i * 6;

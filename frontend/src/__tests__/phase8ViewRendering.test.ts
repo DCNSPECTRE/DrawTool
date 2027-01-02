@@ -309,7 +309,7 @@ describe("Phase 8 — view rendering, alignment, section, detail & break", () =>
     expect(payload.extraViews?.[0]?.viewTransform.rotCenterMm).toEqual([500, 250]);
     // Non-active section view cutLoop polygon + break zigzag polylines emitted in dark ink
     expect(payload.polygons.length).toBeGreaterThan(0);
-    expect(payload.polylines.some((pl) => pl.points.length === 6 && pl.rgba === 0xff0f172a)).toBe(true);
+    expect(payload.polylines.some((pl) => pl.points.length === 6 && pl.rgba === 0xff2a170f)).toBe(true);
   });
 
   it("persists labelOffsetMm and calloutLabelOffsetMm across undo/redo, serialization, and vector exports", () => {

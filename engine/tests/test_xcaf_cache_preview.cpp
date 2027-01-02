@@ -709,7 +709,7 @@ int main() {
   CHECK(p6_pdf_text.find("[10 3] 0 d") != std::string::npos);
   CHECK(p6_pdf_text.find("[5 2.5] 0 d") != std::string::npos);
   CHECK(p6_pdf_text.find("/F8 ") != std::string::npos);
-  CHECK(p6_pdf_text.find("/BaseFont /Times-BoldOblique") != std::string::npos);
+  CHECK(p6_pdf_text.find("/BaseFont /Times-BoldItalic") != std::string::npos);
 
   // 16) Phase 8: Section handedness/HLR, upright vertical cut, break shade gap, stale .shade removal & Continuous section cut export
   {
@@ -1643,6 +1643,225 @@ int main() {
         CHECK(lname.size() <= 31);
       }
       scan_pos += 7;
+    }
+  }
+
+  // 18) Phase 11: PDF exporter (fonts, transparency, GD&T vector glyph, raster XObject, null JSON),
+  // Z-cut cut_loops, mirrored HLR meshing, and ensurePrototypeMeshed caching/large-diag floor
+  {
+    auto slurp11 = [](const std::filesystem::path& p) -> std::string {
+      std::ifstream ifs(p, std::ios::binary);
+      return std::string((std::istreambuf_iterator<char>(ifs)),
+                         std::istreambuf_iterator<char>());
+    };
+
+    nlohmann::json p11_ov = {
+        {"sheet", {{"widthMm", 297.0}, {"heightMm", 210.0}}},
+        {"layers", nlohmann::json::array({
+            {{"id", 0}, {"name", "Default"}, {"visible", true}, {"lineweightMm", 0.25}, {"linetype", "Continuous"}, {"opacity", 0.6}},
+            {{"id", 1}, {"name", "Section"}, {"visible", true}, {"lineweightMm", 0.50}, {"linetype", "Section"}, {"opacity", 1.0}},
+            {{"id", 2}, {"name", "NullTest"}, {"visible", true}, {"colorOverrideRgba", nullptr}, {"lineweightMm", nullptr}, {"linetype", nullptr}},
+        })},
+        {"viewPlacement", {{"originMm", {20.0, 20.0}}, {"scale", 1.0}}},
+        {"lines", nlohmann::json::array({
+            {{"x0", 10.0}, {"y0", 10.0}, {"x1", 90.0}, {"y1", 10.0}, {"rgba", 0xFF0F172Au}, {"layerId", 1}, {"lineweightMm", 0.50}, {"linetype", "Section"}},
+            {{"x0", 10.0}, {"y0", 20.0}, {"x1", 90.0}, {"y1", 20.0}, {"rgba", 0x8022AA44u}, {"layerId", 0}, {"lineweightMm", 0.25}, {"linetype", "Continuous"}},
+        })},
+        {"polygons", nlohmann::json::array({
+            {{"points", nlohmann::json::array({{15.0, 15.0}, {45.0, 15.0}, {45.0, 35.0}, {15.0, 35.0}})}, {"fillRgba", 0x6094A3B8u}, {"strokeRgba", 0xFF000000u}, {"layerId", 0}},
+        })},
+        {"texts", nlohmann::json::array({
+            {{"x", 20.0}, {"y", 180.0}, {"text", "Bold Italic Note"}, {"heightMm", 5.0}, {"fontFamily", "Times New Roman"}, {"bold", true}, {"italic", true}, {"vAlign", "middle"}, {"rgba", 0xFF000000u}},
+            {{"x", 20.0}, {"y", 170.0}, {"text", "Dia \xC3\x98" "25 \xC2\xB1" "0.1 \xE2\x8C\x96" "0.05"}, {"heightMm", 4.0}, {"fontFamily", "Arial"}, {"rgba", 0xFF000000u}},
+            {{"x", 20.0}, {"y", 160.0}, {"text", nullptr}, {"heightMm", nullptr}, {"rotationDeg", nullptr}},
+        })},
+        {"images", nlohmann::json::array({
+            {{"x", 200.0}, {"y", 150.0}, {"width", 20.0}, {"height", 20.0},
+             {"format", "rgb_flate"}, {"pixelWidth", 1}, {"pixelHeight", 1},
+             {"dataBase64", "/wAA"}},
+        })},
+        {"pdfOptions", {{"quality", "high"}, {"compress", false}, {"includeShading", true}}},
+    };
+
+    const auto p11_pdf = work_dir / "phase11.pdf";
+    auto p11_res = drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Pdf, p11_pdf, p11_ov.dump());
+    CHECK(p11_res.ok);
+    const std::string p11_text = slurp11(p11_pdf);
+    CHECK(p11_text.find("/BaseFont /Times-BoldItalic") != std::string::npos);
+    CHECK(p11_text.find("/Type /Group /S /Transparency") != std::string::npos);
+    CHECK(p11_text.find("1 J 1 j") != std::string::npos);
+    CHECK(p11_text.find("[12 3.5 2 3.5] 0 d") != std::string::npos);
+    CHECK(p11_text.find("/Subtype /Image") != std::string::npos);
+    CHECK(p11_text.find("/GSf") != std::string::npos || p11_text.find("/GSs") != std::string::npos);
+
+    // Z-cut cut_loops extraction on live scene (horizontal slice mid-height through boxes)
+    const double z_mid = 0.5 * (imported.scene.bbox.min[2] + imported.scene.bbox.max[2]);
+    drawtool::ProjectionOptions zcut_opts = top_opts;
+    zcut_opts.view_id = 110;
+    zcut_opts.tier = drawtool::ProjectionTier::FastPreview;
+    zcut_opts.live_scene = &imported.scene;
+    zcut_opts.z_cut = {true, imported.scene.bbox.min[2] - 1.0, z_mid};
+    const auto ed2d_zcut_loops = work_dir / "phase11_zcut_loops.ed2d";
+    auto proj_zc_loops = drawtool::projectSceneToEd2d(in_mem_cached, zcut_opts, ed2d_zcut_loops, cancel);
+    CHECK(proj_zc_loops.ok);
+    CHECK(!proj_zc_loops.cut_loops.empty());
+    CHECK(!proj_zc_loops.cut_loops_json.empty());
+    const auto parsed_zc = nlohmann::json::parse(proj_zc_loops.cut_loops_json, nullptr, false);
+    CHECK(!parsed_zc.is_discarded());
+    CHECK(parsed_zc.is_array() && !parsed_zc.empty());
+
+    // Mirrored instance (det < 0) in HlrPoly
+    drawtool::XcafScene mirror_scene;
+    drawtool::XcafNodeData mn;
+    mn.node_id = 1;
+    mn.name = "MirroredBox";
+    mn.rgba = 0xFF336699u;
+    mirror_scene.nodes.push_back(mn);
+    drawtool::ShapeProtoData mp;
+    mp.proto_id = 0;
+    mp.shape = BRepPrimAPI_MakeBox(20.0, 30.0, 40.0).Shape();
+    mp.local_bbox.expand(0.0, 0.0, 0.0);
+    mp.local_bbox.expand(20.0, 30.0, 40.0);
+    mirror_scene.protos.push_back(mp);
+    drawtool::SceneInstanceData mi;
+    mi.proto_id = 0;
+    mi.node_id = 1;
+    mi.rgba = 0xFF336699u;
+    mi.matrix = {-1.0, 0.0, 0.0, 0.0,
+                 0.0, 1.0, 0.0, 0.0,
+                 0.0, 0.0, 1.0, 0.0,
+                 0.0, 0.0, 0.0, 1.0};
+    mirror_scene.instances.push_back(mi);
+    mirror_scene.bbox.expand(-20.0, 0.0, 0.0);
+    mirror_scene.bbox.expand(0.0, 30.0, 40.0);
+
+    drawtool::ProjectionOptions mirror_opts = top_opts;
+    mirror_opts.view_id = 111;
+    mirror_opts.tier = drawtool::ProjectionTier::HlrPoly;
+    mirror_opts.live_scene = &mirror_scene;
+    const auto ed2d_mirror = work_dir / "phase11_mirror.ed2d";
+    auto proj_mirror = drawtool::projectSceneToEd2d(in_mem_cached, mirror_opts, ed2d_mirror, cancel);
+    CHECK(proj_mirror.ok);
+    CHECK(proj_mirror.segment_count > 0);
+    CHECK(mirror_scene.protos[0].mesh_attempted);
+
+    // ensurePrototypeMeshed caching & deflection (curved keeps r_lin, planar scales with diag)
+    drawtool::XcafScene large_scene;
+    large_scene.nodes.push_back(mn);
+    drawtool::XcafNodeData bn;
+    bn.node_id = 2;
+    bn.name = "LargePlanarBox";
+    bn.rgba = 0xFF8899AAu;
+    large_scene.nodes.push_back(bn);
+
+    drawtool::ShapeProtoData lp;
+    lp.proto_id = 0;
+    lp.shape = BRepPrimAPI_MakeCylinder(15.0, 2000.0).Shape();
+    lp.local_bbox.expand(-15.0, -15.0, 0.0);
+    lp.local_bbox.expand(15.0, 15.0, 2000.0);
+    large_scene.protos.push_back(lp);
+
+    drawtool::ShapeProtoData bp;
+    bp.proto_id = 1;
+    bp.shape = BRepPrimAPI_MakeBox(2000.0, 500.0, 500.0).Shape();
+    bp.local_bbox.expand(0.0, 0.0, 0.0);
+    bp.local_bbox.expand(2000.0, 500.0, 500.0);
+    large_scene.protos.push_back(bp);
+
+    drawtool::SceneInstanceData li;
+    li.proto_id = 0;
+    li.node_id = 1;
+    li.rgba = 0xFF8899AAu;
+    large_scene.instances.push_back(li);
+
+    drawtool::SceneInstanceData bi;
+    bi.proto_id = 1;
+    bi.node_id = 2;
+    bi.rgba = 0xFF8899AAu;
+    bi.matrix = {1.0, 0.0, 0.0, 100.0,
+                 0.0, 1.0, 0.0, 0.0,
+                 0.0, 0.0, 1.0, 0.0,
+                 0.0, 0.0, 0.0, 1.0};
+    large_scene.instances.push_back(bi);
+
+    large_scene.bbox = lp.local_bbox;
+    large_scene.bbox.expand(2100.0, 500.0, 500.0);
+
+    drawtool::ProjectionOptions large_opts = top_opts;
+    large_opts.view_id = 112;
+    large_opts.tier = drawtool::ProjectionTier::HlrPoly;
+    large_opts.live_scene = &large_scene;
+    const auto ed2d_large = work_dir / "phase11_large.ed2d";
+    auto proj_large = drawtool::projectSceneToEd2d(in_mem_cached, large_opts, ed2d_large, cancel);
+    CHECK(proj_large.ok);
+    CHECK(large_scene.protos[0].mesh_attempted);
+    CHECK(large_scene.protos[0].curved_checked);
+    CHECK(large_scene.protos[0].has_curved_faces);
+    CHECK(large_scene.protos[0].meshed_lin_defl > 0.0 && large_scene.protos[0].meshed_lin_defl <= 1.0);
+    CHECK(large_scene.protos[1].mesh_attempted);
+    CHECK(large_scene.protos[1].curved_checked);
+    CHECK(!large_scene.protos[1].has_curved_faces);
+    CHECK(large_scene.protos[1].meshed_lin_defl >= 2.0);
+
+    // Embedded subsetted TrueType Type0/CIDFontType2 font & clipRectMm verification
+    nlohmann::json font_ov = {
+        {"mode", "sheet"},
+        {"sheet", {{"widthMm", 297.0}, {"heightMm", 210.0}}},
+        {"layers", nlohmann::json::array({
+            {{"id", 0}, {"name", "Default"}, {"visible", true}, {"lineweightMm", 0.25}, {"linetype", "Continuous"}, {"opacity", 1.0}},
+        })},
+        {"texts", nlohmann::json::array({
+            {{"x", 20.0}, {"y", 180.0}, {"text", "Sans Reg \xC3\x98" "25 \xC2\xB1" "0.1 \xE2\x89\xA4 0.5 \xCE\xA9 \xE2\x8C\x96"}, {"heightMm", 4.0}, {"fontFamily", "Arial, Helvetica, sans-serif"}, {"bold", false}, {"italic", false}, {"vAlign", "middle"}, {"rgba", 0xFF000000u}, {"clipRectMm", nlohmann::json::array({10.0, 10.0, 50.0, 10.0})}},
+            {{"x", 20.0}, {"y", 165.0}, {"text", "Serif Bold"}, {"heightMm", 4.5}, {"fontFamily", "'Times New Roman', Georgia, serif"}, {"bold", true}, {"italic", false}, {"rgba", 0xFF000000u}},
+            {{"x", 20.0}, {"y", 150.0}, {"text", "Mono Italic"}, {"heightMm", 4.0}, {"fontFamily", "'Courier New', Courier, monospace"}, {"bold", false}, {"italic", true}, {"rgba", 0xFF000000u}},
+            {{"x", 20.0}, {"y", 135.0}, {"text", "Alt BoldItalic"}, {"heightMm", 4.0}, {"fontFamily", "DejaVu Sans, Georgia, sans-serif"}, {"bold", true}, {"italic", true}, {"rgba", 0xFF000000u}},
+        })},
+        {"pdfOptions", {{"quality", "high"}, {"compress", false}, {"includeShading", false}}},
+    };
+    const auto p11_fonts_pdf = work_dir / "phase11_fonts.pdf";
+    auto pf_res = drawtool::exportEd2dToVector(ed2d_poly_top, drawtool::VectorFormat::Pdf, p11_fonts_pdf, font_ov.dump());
+    CHECK(pf_res.ok);
+    const std::string pf_text = slurp11(p11_fonts_pdf);
+    CHECK(pf_text.find("/Subtype /Type0") != std::string::npos);
+    CHECK(pf_text.find("/Subtype /CIDFontType2") != std::string::npos);
+    CHECK(pf_text.find("/Encoding /Identity-H") != std::string::npos);
+    CHECK(pf_text.find("/CIDToGIDMap /Identity") != std::string::npos);
+    CHECK(pf_text.find("/FontFile2") != std::string::npos);
+    CHECK(pf_text.find("/ToUnicode") != std::string::npos);
+    CHECK(pf_text.find("/W [") != std::string::npos);
+    CHECK(pf_text.find("re W n") != std::string::npos);
+    CHECK(pf_text.find("/E1 ") != std::string::npos);
+    CHECK(pf_text.find("/E2 ") != std::string::npos);
+    CHECK(pf_text.find("/E3 ") != std::string::npos);
+    CHECK(pf_text.find("/E4 ") != std::string::npos);
+#if !defined(__APPLE__) && !defined(_WIN32)
+    CHECK(pf_text.find("LiberationSans") != std::string::npos);
+    CHECK(pf_text.find("LiberationSerif") != std::string::npos);
+    CHECK(pf_text.find("LiberationMono") != std::string::npos);
+    CHECK(pf_text.find("DejaVuSans") != std::string::npos);
+#endif
+
+    // Validate every non-free xref entry points directly to "<obj_num> 0 obj "
+    const size_t xref_pos = pf_text.rfind("xref\n0 ");
+    CHECK(xref_pos != std::string::npos);
+    std::istringstream xss(pf_text.substr(xref_pos));
+    std::string kw;
+    int first_obj = 0, obj_count = 0;
+    xss >> kw >> first_obj >> obj_count;
+    CHECK(kw == "xref" && first_obj == 0 && obj_count >= 38);
+    for (int oi = 0; oi < obj_count; ++oi) {
+      size_t off = 0;
+      int gen = 0;
+      std::string flag;
+      xss >> off >> gen >> flag;
+      if (oi == 0) {
+        CHECK(flag == "f");
+      } else {
+        CHECK(flag == "n");
+        const std::string hdr = std::to_string(oi) + " 0 obj ";
+        CHECK(off + hdr.size() <= pf_text.size());
+        CHECK(pf_text.compare(off, hdr.size(), hdr) == 0);
+      }
     }
   }
 

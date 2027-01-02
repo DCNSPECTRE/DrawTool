@@ -3908,5 +3908,55 @@ button.tb-preset-card {
   flex-shrink: 0;
 }
 
+/* ==========================================================================
+   Fusion / Inventor-style Pickable Non-View Entity Hover Shadow & Drag UX
+   (Pure CSS :hover avoids React re-renders on pointer move)
+   ========================================================================== */
+
+.cad-pickable {
+  cursor: grab;
+  transition: filter 75ms ease-out;
+}
+
+.cad-pickable:hover {
+  filter: drop-shadow(0 0 3.5px rgba(6, 150, 215, 0.85))
+    drop-shadow(0 2px 5px rgba(15, 23, 42, 0.36));
+}
+
+[data-theme="dark"] .cad-pickable:hover {
+  filter: drop-shadow(0 0 4.5px rgba(56, 189, 248, 0.92))
+    drop-shadow(0 2px 7px rgba(0, 0, 0, 0.72));
+}
+
+.cad-pickable:active,
+.cad-pickable.is-dragging {
+  cursor: grabbing;
+}
+
+.cad-pickable.is-dragging {
+  filter: drop-shadow(0 0 4px rgba(6, 150, 215, 0.75))
+    drop-shadow(0 4px 10px rgba(15, 23, 42, 0.34));
+}
+
+.cad-pickable .cad-hit-halo {
+  stroke: transparent;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: stroke 75ms ease-out;
+}
+
+.cad-pickable:hover .cad-hit-halo {
+  stroke: rgba(6, 150, 215, 0.22);
+}
+
+[data-theme="dark"] .cad-pickable:hover .cad-hit-halo {
+  stroke: rgba(56, 189, 248, 0.28);
+}
+
+.cad-pickable.is-selected .cad-hit-halo {
+  stroke: rgba(6, 150, 215, 0.16);
+}
+
 
 

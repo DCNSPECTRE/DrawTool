@@ -157,27 +157,39 @@ export function AssemblyTreePanel() {
     return merged;
   }, [hiddenNodeIds, overrideScope, activeView?.hiddenNodeIds]);
 
-  const collectSubtreeIds = (rootId: number): number[] => {
-    const out: number[] = [];
-    const stack = [rootId];
-    while (stack.length > 0) {
-      const cur = stack.pop()!;
-      out.push(cur);
-      const kids = childrenMap.get(cur);
-      if (kids) {
-        for (const k of kids) stack.push(k.nodeId);
-      }
+  const searchHaystackMap = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const n of nodes) {
+      map.set(n.nodeId, `${n.name} ${n.partNumber ?? ""} ${n.material ?? ""}`.toLowerCase());
     }
-    return out;
-  };
+    return map;
+  }, [nodes]);
 
-  const collectMultiSubtreeIds = (ids: readonly number[]): number[] => {
-    const seen = new Set<number>();
-    for (const id of ids) {
-      for (const sid of collectSubtreeIds(id)) seen.add(sid);
-    }
-    return Array.from(seen);
-  };
+  const collectSubtreeIds = useMemo(() => {
+    return (rootId: number): number[] => {
+      const out: number[] = [];
+      const stack = [rootId];
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        out.push(cur);
+        const kids = childrenMap.get(cur);
+        if (kids) {
+          for (const k of kids) stack.push(k.nodeId);
+        }
+      }
+      return out;
+    };
+  }, [childrenMap]);
+
+  const collectMultiSubtreeIds = useMemo(() => {
+    return (ids: readonly number[]): number[] => {
+      const seen = new Set<number>();
+      for (const id of ids) {
+        for (const sid of collectSubtreeIds(id)) seen.add(sid);
+      }
+      return Array.from(seen);
+    };
+  }, [collectSubtreeIds]);
 
   const flatRows = useMemo<FlatTreeRow[]>(() => {
     const q = filterText.trim().toLowerCase();
@@ -186,7 +198,7 @@ export function AssemblyTreePanel() {
     if (q.length > 0) {
       const visibleSet = new Set<number>();
       for (const n of nodes) {
-        const hay = `${n.name} ${n.partNumber ?? ""} ${n.material ?? ""}`.toLowerCase();
+        const hay = searchHaystackMap.get(n.nodeId) ?? "";
         if (hay.includes(q)) {
           let cur: XcafTreeNode | undefined = n;
           while (cur && !visibleSet.has(cur.nodeId)) {
@@ -225,7 +237,7 @@ export function AssemblyTreePanel() {
     };
     for (const r of roots) walk(r, 0);
     return rows;
-  }, [nodes, roots, childrenMap, nodeMap, expandedIds, filterText]);
+  }, [nodes, roots, childrenMap, nodeMap, expandedIds, filterText, searchHaystackMap]);
 
   useEffect(() => {
     if (viewportRef.current) {
@@ -250,6 +262,11 @@ export function AssemblyTreePanel() {
   }, [selectedTreeIds, selectedEntityId, nodeMap]);
 
   const effectiveSelectedSet = useMemo(() => new Set(effectiveSelectedIds), [effectiveSelectedIds]);
+
+  const selectedSubtrees = useMemo(
+    () => collectMultiSubtreeIds(effectiveSelectedIds),
+    [collectMultiSubtreeIds, effectiveSelectedIds]
+  );
 
   const handleSelectRow = (
     e: React.MouseEvent<HTMLLIElement>,
@@ -293,7 +310,7 @@ export function AssemblyTreePanel() {
 
   const handleIsolateSelected = () => {
     if (effectiveSelectedIds.length === 0) return;
-    isolateNodes(collectMultiSubtreeIds(effectiveSelectedIds));
+    isolateNodes(selectedSubtrees, scopeViewId);
   };
 
   const totalCount = flatRows.length;
@@ -338,8 +355,12 @@ export function AssemblyTreePanel() {
           </button>
           <button
             className="btn-mini"
-            disabled={hiddenNodeIds.length === 0 && (activeView?.hiddenNodeIds?.length ?? 0) === 0}
-            onClick={() => showAllNodes()}
+            disabled={
+              scopeViewId !== undefined
+                ? (activeView?.hiddenNodeIds?.length ?? 0) === 0
+                : hiddenNodeIds.length === 0
+            }
+            onClick={() => showAllNodes(scopeViewId)}
             title="Show all hidden parts"
           >
             Show All
@@ -355,7 +376,7 @@ export function AssemblyTreePanel() {
         onChange={(e) => setFilterText(e.target.value)}
       />
       {primaryId !== null && primaryNode && (() => {
-        const allSubtrees = collectMultiSubtreeIds(effectiveSelectedIds);
+        const allSubtrees = selectedSubtrees;
         const effColor =
           (overrideScope === "view" ? activeView?.nodeColorOverrides?.[primaryId] : undefined) ??
           nodeColorOverrides[primaryId];

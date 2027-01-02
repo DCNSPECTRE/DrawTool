@@ -104,20 +104,41 @@ pub fn read_xcaf_tree_from_cache(cache_path: &Path) -> Result<Vec<XcafNodeDto>, 
     let mut instance_counts: HashMap<u32, u32> = HashMap::new();
     let inst_base = header.instances_offset as usize;
     let inst_size = std::mem::size_of::<crate::cache_format::InstanceRecord>();
+    let node_id_off = std::mem::offset_of!(crate::cache_format::InstanceRecord, node_id);
     for i in 0..header.instance_count as usize {
-        let rec: crate::cache_format::InstanceRecord =
-            read_unaligned_struct(&mmap, inst_base + i * inst_size)?;
-        *instance_counts.entry(rec.node_id).or_insert(0) += 1;
+        let off = inst_base
+            .checked_add(i.checked_mul(inst_size).ok_or(CacheMmapError::CorruptBounds)?)
+            .and_then(|base| base.checked_add(node_id_off))
+            .ok_or(CacheMmapError::CorruptBounds)?;
+        let end = off.checked_add(4).ok_or(CacheMmapError::CorruptBounds)?;
+        if end > mmap.len() {
+            return Err(CacheMmapError::CorruptBounds);
+        }
+        let node_id = u32::from_le_bytes([mmap[off], mmap[off + 1], mmap[off + 2], mmap[off + 3]]);
+        *instance_counts.entry(node_id).or_insert(0) += 1;
     }
 
     let mut bom_nodes = load_bom_sidecar(cache_path);
 
     let node_base = header.nodes_offset as usize;
     let node_size = std::mem::size_of::<XcafNodeRecord>();
-    let mut nodes = Vec::with_capacity(header.node_count as usize);
+    let node_count = header.node_count as usize;
+    let node_bytes = node_count
+        .checked_mul(node_size)
+        .ok_or(CacheMmapError::CorruptBounds)?;
+    let node_end = node_base
+        .checked_add(node_bytes)
+        .ok_or(CacheMmapError::CorruptBounds)?;
+    if node_end > mmap.len() {
+        return Err(CacheMmapError::CorruptBounds);
+    }
+    let mut nodes = Vec::with_capacity(node_count);
 
-    for i in 0..header.node_count as usize {
-        let rec: XcafNodeRecord = read_unaligned_struct(&mmap, node_base + i * node_size)?;
+    for i in 0..node_count {
+        let off = node_base
+            .checked_add(i.checked_mul(node_size).ok_or(CacheMmapError::CorruptBounds)?)
+            .ok_or(CacheMmapError::CorruptBounds)?;
+        let rec: XcafNodeRecord = read_unaligned_struct(&mmap, off)?;
         let read_utf8 = |off: u32, len: u32| -> String {
             let s = off as usize;
             let e = s.saturating_add(len as usize);
@@ -169,6 +190,7 @@ pub fn read_xcaf_tree_from_cache(cache_path: &Path) -> Result<Vec<XcafNodeDto>, 
 }
 
 pub fn read_ed2d_bytes_mmap(ed2d_path: &Path) -> Result<Vec<u8>, CacheMmapError> {
+    const MAX_ED2D_BYTES: usize = 512 * 1024 * 1024;
     let file = File::open(ed2d_path)?;
     // SAFETY: ED2D buffers are written atomically via temp-file + rename before signaling ready.
     let mmap = unsafe { Mmap::map(&file)? };
@@ -186,7 +208,7 @@ pub fn read_ed2d_bytes_mmap(ed2d_path: &Path) -> Result<Vec<u8>, CacheMmapError>
         )
         .ok_or(CacheMmapError::CorruptBounds)?;
 
-    if mmap.len() < expected_bytes {
+    if expected_bytes > MAX_ED2D_BYTES || mmap.len() < expected_bytes {
         return Err(CacheMmapError::CorruptBounds);
     }
 
