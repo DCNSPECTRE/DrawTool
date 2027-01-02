@@ -196,8 +196,15 @@ impl SidecarManager {
             }
         }
 
-        let child = cmd.spawn()?;
-        let client = IpcClient::connect_with_retry(&endpoint, Duration::from_secs(5))?;
+        let mut child = cmd.spawn()?;
+        let client = match IpcClient::connect_with_retry(&endpoint, Duration::from_secs(5)) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
+            }
+        };
         *self.active_endpoint.lock().unwrap_or_else(|e| e.into_inner()) = Some(endpoint.clone());
         Ok(SidecarSession {
             child,

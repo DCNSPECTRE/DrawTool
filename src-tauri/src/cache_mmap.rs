@@ -122,10 +122,23 @@ pub fn read_xcaf_tree_from_cache(cache_path: &Path) -> Result<Vec<XcafNodeDto>, 
 
     let node_base = header.nodes_offset as usize;
     let node_size = std::mem::size_of::<XcafNodeRecord>();
-    let mut nodes = Vec::with_capacity(header.node_count as usize);
+    let node_count = header.node_count as usize;
+    let node_bytes = node_count
+        .checked_mul(node_size)
+        .ok_or(CacheMmapError::CorruptBounds)?;
+    let node_end = node_base
+        .checked_add(node_bytes)
+        .ok_or(CacheMmapError::CorruptBounds)?;
+    if node_end > mmap.len() {
+        return Err(CacheMmapError::CorruptBounds);
+    }
+    let mut nodes = Vec::with_capacity(node_count);
 
-    for i in 0..header.node_count as usize {
-        let rec: XcafNodeRecord = read_unaligned_struct(&mmap, node_base + i * node_size)?;
+    for i in 0..node_count {
+        let off = node_base
+            .checked_add(i.checked_mul(node_size).ok_or(CacheMmapError::CorruptBounds)?)
+            .ok_or(CacheMmapError::CorruptBounds)?;
+        let rec: XcafNodeRecord = read_unaligned_struct(&mmap, off)?;
         let read_utf8 = |off: u32, len: u32| -> String {
             let s = off as usize;
             let e = s.saturating_add(len as usize);

@@ -388,11 +388,12 @@ export function CadViewport({
     );
     const activeViewId = lockedToolViewIdRef.current ?? docStore.doc.activeViewId;
     const activeView = docStore.doc.views.find((v) => v.id === activeViewId);
+    const combinedHiddenIds =
+      activeView?.hiddenNodeIds && activeView.hiddenNodeIds.length > 0
+        ? [...docStore.doc.hiddenNodeIds, ...activeView.hiddenNodeIds]
+        : docStore.doc.hiddenNodeIds;
     const hiddenExpanded = new Set<number>(
-      expandHiddenNodes(docStore.doc.xcafNodes, [
-        ...docStore.doc.hiddenNodeIds,
-        ...(activeView?.hiddenNodeIds ?? []),
-      ])
+      expandHiddenNodes(docStore.doc.xcafNodes, combinedHiddenIds)
     );
     const isSheet = vp.workspaceMode === "sheet";
     const sheetCtx = isSheet
@@ -416,9 +417,7 @@ export function CadViewport({
           activeViewId,
           geometryStore.getViewSnapshot(activeViewId)
         );
-        const hit = idx.hitTest(pt, tolMm, enabled);
-        if (hit !== null && hiddenExpanded.has(hit)) return null;
-        return hit;
+        return idx.hitTest(pt, tolMm, enabled, hiddenExpanded);
       },
       getActiveLayerId: () => useViewportStore.getState().activeLayerId,
       getActiveViewId: () => lockedToolViewIdRef.current ?? useDocumentStore.getState().doc.activeViewId,
@@ -1084,16 +1083,34 @@ export function CadViewport({
     const viewRotDeg = effView?.rotationDeg ?? 0;
     const pt = screenToModelMm(clientX, clientY, effectiveViewId);
 
+    const isSelectOrPan = vp.activeTool === "select" || vp.activeTool === "pan";
+    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
+
+    if (isSelectOrPan) {
+      return {
+        camPt,
+        hitView,
+        targetViewId,
+        effectiveViewId,
+        pt,
+        snap: null,
+        snapViewId: null,
+        effectivePt: rawTarget,
+        isSheetSpace,
+      };
+    }
+
     const enabled = new Set<number>(
       Object.values(doc.layers)
         .filter((l) => l.visible && !l.frozen)
         .map((l) => l.id)
     );
+    const combinedHiddenIds =
+      effView?.hiddenNodeIds && effView.hiddenNodeIds.length > 0
+        ? [...doc.hiddenNodeIds, ...effView.hiddenNodeIds]
+        : doc.hiddenNodeIds;
     const hiddenEntityIds = new Set<number>(
-      expandHiddenNodes(doc.xcafNodes, [
-        ...doc.hiddenNodeIds,
-        ...(effView?.hiddenNodeIds ?? []),
-      ])
+      expandHiddenNodes(doc.xcafNodes, combinedHiddenIds)
     );
 
     let snap: SnapCandidate | null = null;
@@ -1121,7 +1138,6 @@ export function CadViewport({
       if (snap) snapViewId = effView.id;
     }
 
-    const rawTarget = isSheetSpace ? { x: pt.sheetX, y: pt.sheetY } : { x: pt.x, y: pt.y };
     const effectivePt =
       !isSheetSpace && snap ? snap.pointMm : applyGridAndOrtho(rawTarget, shiftKey, isSheetSpace, viewRotDeg);
 
@@ -1190,7 +1206,7 @@ export function CadViewport({
         clickViewId = hitView.id;
       } else if (!hitView && vp.activeTool === "select") {
         vp.clearSelection();
-        setPreviewAnnotations([]);
+        setPreviewAnnotations((prev) => (prev.length === 0 ? prev : []));
         scheduleRenderRef.current();
         return;
       } else if (vp.activeTool !== "select" && !isSheetSpace && !lockedToolViewIdRef.current && !hatchSheetModeRef.current) {
@@ -1230,7 +1246,7 @@ export function CadViewport({
       hatchSheetModeRef.current = false;
       setToolTargetViewId(null);
     }
-    setPreviewAnnotations(nextPreview);
+    setPreviewAnnotations((prev) => (prev.length === 0 && nextPreview.length === 0 ? prev : nextPreview));
     scheduleRenderRef.current();
   };
 
@@ -1409,19 +1425,20 @@ export function CadViewport({
           .filter((l) => l.visible && !l.frozen)
           .map((l) => l.id)
       );
+      const combinedHiddenIds =
+        hitView.hiddenNodeIds && hitView.hiddenNodeIds.length > 0
+          ? [...docStore.doc.hiddenNodeIds, ...hitView.hiddenNodeIds]
+          : docStore.doc.hiddenNodeIds;
       const hiddenExpanded = new Set<number>(
-        expandHiddenNodes(docStore.doc.xcafNodes, [
-          ...docStore.doc.hiddenNodeIds,
-          ...(hitView.hiddenNodeIds ?? []),
-        ])
+        expandHiddenNodes(docStore.doc.xcafNodes, combinedHiddenIds)
       );
       const tolMm = 10 / Math.max(vp.pxPerMm * pt.effScale, 1e-6);
       const hitIdx = getSpatialIndexForView(
         hitView.id,
         geometryStore.getViewSnapshot(hitView.id)
       );
-      const hitNode = hitIdx.hitTest({ x: pt.x, y: pt.y }, tolMm, enabled);
-      if (hitNode !== null && !hiddenExpanded.has(hitNode)) {
+      const hitNode = hitIdx.hitTest({ x: pt.x, y: pt.y }, tolMm, enabled, hiddenExpanded);
+      if (hitNode !== null) {
         vp.setSelectedEntityId(hitNode);
         vp.setHighlightedNodeIds([]);
         setContextMenu({

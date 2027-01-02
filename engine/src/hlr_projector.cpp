@@ -666,10 +666,16 @@ ProjectionResult PolyHlrProjector::projectToBuffer(
                                  false, /*apply_post_clips=*/false);
     supplementMissingHlrGeometry(scene, options, hidden_set, missing_sil_indices,
                                  fallback_inst_indices, cancel_flag, shaded_tris, segments);
-    if (options.z_cut.enabled && options.live_scene != nullptr) {
+    if (options.z_cut.enabled && options.live_scene != nullptr &&
+        !cancel_flag.load(std::memory_order_relaxed)) {
       detail::extractZCutLoops(options, hidden_set, cancel_flag,
                                result.cut_loops, result.cut_loops_json);
     }
+  }
+  if (cancel_flag.load(std::memory_order_relaxed)) {
+    result.cancelled = true;
+    result.ok = false;
+    return result;
   }
 
   detail::applyBreakViewCompression(segments, options.break_view);
@@ -916,10 +922,25 @@ ProjectionResult ExactHlrProjector::projectToBuffer(
                                  false, /*apply_post_clips=*/false);
     supplementMissingHlrGeometry(scene, options, hidden_set, missing_sil_indices,
                                  fallback_inst_indices, cancel_flag, shaded_tris, segments);
+    if (options.z_cut.enabled && options.live_scene != nullptr &&
+        !cancel_flag.load(std::memory_order_relaxed)) {
+      detail::extractZCutLoops(options, hidden_set, cancel_flag,
+                               result.cut_loops, result.cut_loops_json);
+    }
+  }
+  if (cancel_flag.load(std::memory_order_relaxed)) {
+    result.cancelled = true;
+    result.ok = false;
+    return result;
   }
 
   detail::applyBreakViewCompression(segments, options.break_view);
   detail::clipSegmentsDetailCircle(segments, options.detail_clip);
+  if (!result.cut_loops.empty() && options.break_view.axis != BreakAxis::None &&
+      !options.break_view.intervals.empty()) {
+    detail::applyBreakViewCompressionToCutLoops(result.cut_loops, options.break_view);
+    result.cut_loops_json = detail::serializeCutLoopsJson(result.cut_loops);
+  }
   detail::applyBreakViewCompressionToTriangles(shaded_tris, options.break_view);
   detail::clipTrianglesDetailCircle(shaded_tris, options.detail_clip);
 

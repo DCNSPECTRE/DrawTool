@@ -89,23 +89,20 @@ export function mirrorSketchEntity(
         center: mirrorPointAcrossLine(entity.center, axisA, axisB),
       };
     case "arc": {
-      const sPt = {
-        x: entity.center.x + entity.radiusMm * Math.cos(entity.startAngleRad),
-        y: entity.center.y + entity.radiusMm * Math.sin(entity.startAngleRad),
-      };
       const ePt = {
         x: entity.center.x + entity.radiusMm * Math.cos(entity.endAngleRad),
         y: entity.center.y + entity.radiusMm * Math.sin(entity.endAngleRad),
       };
       const mc = mirrorPointAcrossLine(entity.center, axisA, axisB);
-      const ms = mirrorPointAcrossLine(sPt, axisA, axisB);
       const me = mirrorPointAcrossLine(ePt, axisA, axisB);
+      const nextStart = Math.atan2(me.y - mc.y, me.x - mc.x);
+      const origSweep = entity.endAngleRad - entity.startAngleRad;
       return {
         ...entity,
         id: newId,
         center: mc,
-        startAngleRad: Math.atan2(me.y - mc.y, me.x - mc.x),
-        endAngleRad: Math.atan2(ms.y - mc.y, ms.x - mc.x),
+        startAngleRad: nextStart,
+        endAngleRad: nextStart + origSweep,
       };
     }
     case "spline":
@@ -468,6 +465,11 @@ export function filletTwoLines(
   const center = { x: corner.x + (bx / bLen) * cDist, y: corner.y + (by / bLen) * cDist };
   const nextA = distA0 > distA1 ? { ...a, p1: ta } : { ...a, p0: ta };
   const nextB = distB0 > distB1 ? { ...b, p1: tb } : { ...b, p0: tb };
+  const startAngleRad = Math.atan2(ta.y - center.y, ta.x - center.x);
+  let endAngleRad = Math.atan2(tb.y - center.y, tb.x - center.x);
+  const delta = endAngleRad - startAngleRad;
+  if (delta > Math.PI) endAngleRad -= 2 * Math.PI;
+  else if (delta < -Math.PI) endAngleRad += 2 * Math.PI;
   return {
     a: nextA,
     b: nextB,
@@ -478,8 +480,8 @@ export function filletTwoLines(
       viewId: a.viewId,
       center,
       radiusMm: effR,
-      startAngleRad: Math.atan2(ta.y - center.y, ta.x - center.x),
-      endAngleRad: Math.atan2(tb.y - center.y, tb.x - center.x),
+      startAngleRad,
+      endAngleRad,
     },
   };
 }
@@ -503,9 +505,11 @@ export class RotateSketchTool implements ICadTool {
   readonly label = "Rotate Sketch";
   readonly shortcut = "Shift+E";
   private pivot: Point2DMm | null = null;
+  private current: Point2DMm | null = null;
 
   onActivate(ctx: ToolContext): void {
     this.pivot = null;
+    this.current = null;
     ctx.setStatusMessage?.("Rotate: select a sketch entity, click pivot, then click direction (+45° default)");
   }
 
@@ -518,6 +522,7 @@ export class RotateSketchTool implements ICadTool {
     }
     if (!this.pivot) {
       this.pivot = { ...ev.worldMm };
+      this.current = { ...ev.worldMm };
       ctx.setStatusMessage?.("Rotate: click reference angle point around pivot");
       return;
     }
@@ -528,7 +533,27 @@ export class RotateSketchTool implements ICadTool {
       ctx.updateSketchEntity?.(selId, rot);
     }
     this.pivot = null;
+    this.current = null;
     ctx.requestRender?.();
+  }
+
+  onPointerMove(ev: PointerEventMm): void {
+    if (!this.pivot) return;
+    this.current = { ...ev.worldMm };
+  }
+
+  onKeyDown(ev: KeyEventInfo): boolean {
+    if (ev.key === "Escape" && this.pivot) {
+      this.pivot = null;
+      this.current = null;
+      return true;
+    }
+    return false;
+  }
+
+  getOverlaySegments(): ToolOverlaySegment[] {
+    if (!this.pivot || !this.current) return [];
+    return [{ p0: this.pivot, p1: this.current, rgba: 0xff0ea5e9, dashed: true }];
   }
 }
 

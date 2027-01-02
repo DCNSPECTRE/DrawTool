@@ -54,7 +54,9 @@ import {
   computeDetailFrameSizeForScale,
   computeSheetLayout,
   computeViewFrameSizeForScale,
+  computeViewSheetRects,
   resizeViewRectKeepingCenter,
+  type SheetRectMm,
 } from "@/engine/sheetLayout";
 
 /**
@@ -3064,6 +3066,12 @@ export const useDocumentStore = create<DocumentStoreState>()(
             height: Math.max(40, H - mT - mB - tbH - 12),
           };
         })();
+        const autoRects = (() => {
+          if (!sheet) return new Map<number, SheetRectMm>();
+          const sheetViews = state.doc.views.filter((v) => v.sheetId === sheet.id && !v.suppressed);
+          const layout = computeSheetLayout(sheet, state.doc, target);
+          return computeViewSheetRects(layout, sheetViews.length > 0 ? sheetViews : [target]);
+        })();
 
         // Collect target + any alignment-locked orthogonal children transitively
         const movedIds: number[] = [viewId];
@@ -3092,7 +3100,7 @@ export const useDocumentStore = create<DocumentStoreState>()(
         });
         const nextRects = movedIds.map((id) => {
           const v = state.doc.views.find((x) => x.id === id)!;
-          const base = v.viewportRectMm ?? fallbackRect;
+          const base = v.viewportRectMm ?? autoRects.get(id) ?? fallbackRect;
           const d = deltas.get(id)!;
           return {
             id,
